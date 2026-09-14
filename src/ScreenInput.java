@@ -19,7 +19,31 @@ final class ScreenInput {
     }
 
     static final int BTN_LEFT = 0x110, BTN_RIGHT = 0x111, BTN_MIDDLE = 0x112;
-    static final double STICK_MAX_SPEED = 2400, STICK_TIMEOUT = .3, STICK_HZ = 120;
+    static final double STICK_TIMEOUT = .3, STICK_HZ = 120;
+    /** Speed grows with this power of the deflection: slow and precise near the centre, fast only at the rim. */
+    static final double STICK_EXPONENT = 2.5, STICK_FACTOR_MIN = .25, STICK_FACTOR_MAX = 4;
+
+    /**
+     * The Pointer speed setting: the stick's top speed in px/s. The device is a relative pointer, so the desktop's own
+     * pointer acceleration comes on top (with libinput's default about 1.2 to 1.5 times at these speeds).
+     */
+    enum PointerSpeed {
+        SLOW("slow", "Slow", 450), NORMAL("normal", "Normal", 900), FAST("fast", "Fast", 1800);
+
+        final String id, label;
+        final double topSpeed;
+
+        PointerSpeed(String id, String label, double topSpeed) {
+            this.id = id;
+            this.label = label;
+            this.topSpeed = topSpeed;
+        }
+
+        static PointerSpeed parse(String id) {
+            for (PointerSpeed s : values()) if (s.id.equalsIgnoreCase(String.valueOf(id).strip())) return s;
+            return NORMAL;
+        }
+    }
     static final int TEXT_MAX = 1000, ABS_MAX = 65535;
     /** Pause between key events while typing text, so applications see every press. */
     static final long TYPE_GAP_NANOS = 4_000_000L;
@@ -95,6 +119,8 @@ final class ScreenInput {
     /** Keys and buttons this input holds down, in press order. */
     private final LinkedHashSet<Integer> keysHeld = new LinkedHashSet<>(), buttonsHeld = new LinkedHashSet<>();
     private double stickX, stickY, stickAt = Double.NEGATIVE_INFINITY, carryX, carryY, moveCarryX, moveCarryY, wheelCarryV, wheelCarryH;
+    private double stickFactor = 1;
+    private volatile double topSpeed = PointerSpeed.NORMAL.topSpeed;
     private volatile boolean gliding;
     private Thread glider;
     private final Object glideLock = new Object();
@@ -110,6 +136,11 @@ final class ScreenInput {
         this.glide = glide;
     }
 
+    /** The stick's top speed in px/s (the Pointer speed setting). */
+    void setTopSpeed(double pxPerSecond) { topSpeed = Math.max(50, Math.min(10_000, pxPerSecond)); }
+
+    double topSpeed() { return topSpeed; }
+
     /** When an event last arrived (epoch ms), for the snapshot's {@code control}. */
     long lastInputMillis() { return lastInputMillis; }
 
@@ -122,8 +153,10 @@ final class ScreenInput {
         lastInputMillis = System.currentTimeMillis();
         switch (t) {
             case "stick" -> {
-                Double x = Json.num(e, "x"), y = Json.num(e, "y");
+                Double x = Json.num(e, "x"), y = Json.num(e, "y"), speed = Json.num(e, "speed");
                 if (x == null || y == null || !Double.isFinite(x) || !Double.isFinite(y)) return false;
+                double factor = speed == null || !Double.isFinite(speed) ? 1 : clamp(speed, STICK_FACTOR_MIN, STICK_FACTOR_MAX);
+                synchronized (this) { stickFactor = factor; }
                 stick(clamp(x, -1, 1), clamp(y, -1, 1));
                 return true;
             }
@@ -274,11 +307,14 @@ final class ScreenInput {
         }
     }
 
-    /** Pointer velocity in px/s for a deflection: the square of its length times the top speed, along its direction. */
-    static double[] velocity(double x, double y) {
+    /**
+     * Pointer velocity in px/s for a deflection: its length (at most 1) to the power {@link #STICK_EXPONENT} times
+     * {@code top}, along its direction.
+     */
+    static double[] velocity(double x, double y, double top) {
         double length = Math.hypot(x, y);
         if (length < 1e-6) return new double[]{0, 0};
-        double m = Math.min(1, length), speed = STICK_MAX_SPEED * m * m;
+        double m = Math.min(1, length), speed = top * Math.pow(m, STICK_EXPONENT);
         return new double[]{x / length * speed, y / length * speed};
     }
 
@@ -291,7 +327,7 @@ final class ScreenInput {
             carryX = carryY = 0;
             return new int[]{0, 0};
         }
-        double[] v = velocity(stickX, stickY);
+        double[] v = velocity(stickX, stickY, topSpeed * stickFactor);
         carryX += v[0] * dt;
         carryY += v[1] * dt;
         int ix = (int) carryX, iy = (int) carryY;

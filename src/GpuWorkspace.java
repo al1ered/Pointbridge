@@ -2291,16 +2291,20 @@ final class GpuWorkspace {
         ScreenShare share = remote.screen();
         share.setSize(3840, 2400);
         for (int i = 0; i < 100 && !share.ready(); i++) Thread.sleep(10);
+        remote.notices.load(Map.of("100.101.102.103", "pixel-8"));
         overlays.phone();
         smokeFrame(2.97);
         smokeFrame(2.98);
         written.add(capture("out/gpu-smoke-phone-screen.png"));
         overlays.closeNow();
+        remote.notices.begin("100.126.117.50", true); // a phone in a session that isn't trusted: the pill offers Trust
         share.input().apply(Map.of("t", "move", "dx", 1.0, "dy", 0.0));
         smokeFrame(2.99);
         smokeFrame(2.995);
         written.add(capture("out/gpu-smoke-screen-pill.png"));
         if (!share.session() || !share.control()) throw new IllegalStateException("smoke: input should start a screen session with control");
+        remote.notices.end("100.126.117.50");
+        remote.notices.load(Map.of());
         remote.setScreenEnabled(false);
         smokeFrame(2.996);
     }

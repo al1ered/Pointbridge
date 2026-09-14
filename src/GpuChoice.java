@@ -29,6 +29,9 @@ final class GpuChoice {
     }
 
     /** The environment that makes GLFW's EGL (Wayland) or GLX (X11) context render on the NVIDIA GPU. */
+    /** The variables {@link #offloadEnvironment} sets that make a process render on NVIDIA (helpers that must not render there remove them). */
+    static final List<String> OFFLOAD_VARIABLES = List.of("__NV_PRIME_RENDER_OFFLOAD", "__EGL_VENDOR_LIBRARY_FILENAMES", "__GLX_VENDOR_LIBRARY_NAME", "__VK_LAYER_NV_optimus");
+
     static Map<String, String> offloadEnvironment(Path vendor) {
         Map<String, String> env = new HashMap<>();
         env.put("__NV_PRIME_RENDER_OFFLOAD", "1");

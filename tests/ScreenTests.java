@@ -27,9 +27,11 @@ public class ScreenTests {
         typing();
         stickMath();
         stickGlide();
+        phoneNotices();
         share();
         endpoints();
-        System.out.println("PASS: NAL parsing, relay late join and config, backlog skipping, input events, keys with and without down, typing, stick speed curve, integration and dead-man, share start/stop, screen endpoints and the switch");
+        captureHelper();
+        System.out.println("PASS: NAL parsing, relay late join and config, backlog skipping, input events, keys with and without down, typing, stick speed curve and pointer speeds, integration and dead-man, phone notifications (sessions, grace, rate limit, trust), share start/stop, screen endpoints and the switch, capture helper sources and stream");
     }
 
     // ── Synthetic H.264 ───────────────────────────────────────────────────
@@ -207,19 +209,39 @@ public class ScreenTests {
     }
 
     static void stickMath() {
-        double[] full = ScreenInput.velocity(1, 0), half = ScreenInput.velocity(0, -.5), diag = ScreenInput.velocity(1, 1);
-        check(Math.abs(full[0] - 2400) < 1e-9 && full[1] == 0, "full deflection is 2400 px/s");
-        check(Math.abs(half[1] + 600) < 1e-9, "half deflection is a quarter of the speed, upward");
-        check(Math.abs(Math.hypot(diag[0], diag[1]) - 2400) < 1e-6 && Math.abs(diag[0] - diag[1]) < 1e-9, "a corner is clamped to full speed along the diagonal");
-        check(ScreenInput.velocity(0, 0)[0] == 0, "centred stick is still");
+        double top = ScreenInput.PointerSpeed.NORMAL.topSpeed;
+        double[] full = ScreenInput.velocity(1, 0, top), half = ScreenInput.velocity(0, -.5, top), diag = ScreenInput.velocity(1, 1, top);
+        check(top == 900 && Math.abs(full[0] - 900) < 1e-9 && full[1] == 0, "full deflection is 900 px/s at Normal");
+        check(Math.abs(half[1] + 900 * Math.pow(.5, 2.5)) < 1e-9 && half[1] > -160, "half deflection is under a fifth of the speed (about 159 px/s), upward: " + half[1]);
+        check(Math.abs(ScreenInput.velocity(.1, 0, top)[0] - 900 * Math.pow(.1, 2.5)) < 1e-9 && ScreenInput.velocity(.1, 0, top)[0] < 3, "a light touch creeps (under 3 px/s)");
+        check(Math.abs(Math.hypot(diag[0], diag[1]) - 900) < 1e-6 && Math.abs(diag[0] - diag[1]) < 1e-9, "a corner is clamped to full speed along the diagonal");
+        check(ScreenInput.velocity(0, 0, top)[0] == 0, "centred stick is still");
+        check(ScreenInput.PointerSpeed.parse("FAST") == ScreenInput.PointerSpeed.FAST && ScreenInput.PointerSpeed.parse("nonsense") == ScreenInput.PointerSpeed.NORMAL
+                && ScreenInput.PointerSpeed.SLOW.topSpeed < top && ScreenInput.PointerSpeed.FAST.topSpeed > top, "pointer speeds parse, Normal by default");
 
         Recorder r = new Recorder();
         ScreenInput in = new ScreenInput(r, false);
-        in.apply(event("{\"t\":\"stick\",\"x\":0.1,\"y\":0}")); // 24 px/s
-        double t0 = ScreenInput.now();
+        in.apply(event("{\"t\":\"stick\",\"x\":0.4,\"y\":0}"));
+        double t0 = ScreenInput.now(), expected = ScreenInput.velocity(.4, 0, top)[0] * 24 / 120.0;
         int total = 0;
         for (int i = 1; i <= 24; i++) total += in.step(t0 + i / 120.0 * 0.01, 1 / 120.0)[0];
-        check(total == 4, "sub-pixel carry adds up (0.2 px a step over 24 steps is 4 px): " + total);
+        check(Math.abs(total - Math.floor(expected)) <= 1, "sub-pixel carry adds up (" + expected + " px over 24 steps): " + total);
+
+        in.apply(event("{\"t\":\"stick\",\"x\":1,\"y\":0,\"speed\":0.5}"));
+        int halfSpeed = 0;
+        for (int i = 1; i <= 12; i++) halfSpeed += in.step(ScreenInput.now(), 1 / 120.0)[0];
+        check(Math.abs(halfSpeed - 45) <= 1, "speed 0.5 halves the stick (450 px/s for 0.1 s): " + halfSpeed);
+        in.apply(event("{\"t\":\"stick\",\"x\":1,\"y\":0,\"speed\":100}"));
+        int clamped = 0;
+        for (int i = 1; i <= 12; i++) clamped += in.step(ScreenInput.now(), 1 / 120.0)[0];
+        check(Math.abs(clamped - 360) <= 1, "speed is clamped to 4 times: " + clamped);
+        in.setTopSpeed(ScreenInput.PointerSpeed.SLOW.topSpeed);
+        in.apply(event("{\"t\":\"stick\",\"x\":1,\"y\":0}"));
+        int slow = 0;
+        for (int i = 1; i <= 12; i++) slow += in.step(ScreenInput.now(), 1 / 120.0)[0];
+        check(Math.abs(slow - 45) <= 1, "Slow is 450 px/s and a stick without speed is back to 1: " + slow);
+        in.apply(event("{\"t\":\"stick\",\"x\":0.1,\"y\":0}"));
+        t0 = ScreenInput.now();
         int[] late = in.step(t0 + ScreenInput.STICK_TIMEOUT + .05, 1 / 120.0);
         check(late[0] == 0 && late[1] == 0, "the stick stops 300 ms after its last event");
         in.close();
@@ -235,12 +257,71 @@ public class ScreenTests {
         }
         Thread.sleep(450);
         int moved = r.events.stream().mapToInt(e -> Integer.parseInt(e.split(" ")[1])).sum();
-        check(moved > 400 && moved < 1500, "the glide moves about 2400 px/s for a quarter second plus the dead-man: " + moved);
+        check(moved > 200 && moved < 700, "the glide moves about 900 px/s for a quarter second plus the dead-man: " + moved);
         int count = r.events.size();
         Thread.sleep(200);
         check(r.events.size() == count, "then it stops by itself");
         check(r.events.stream().allMatch(e -> e.startsWith("move ") && e.endsWith(" 0")), "horizontal only");
         in.close();
+    }
+
+    // ── Notifications ─────────────────────────────────────────────────────
+
+    static void phoneNotices() {
+        long[] now = {1_000_000};
+        List<String> shown = new ArrayList<>();
+        List<Runnable> trusts = new ArrayList<>();
+        PhoneNotices n = new PhoneNotices(() -> now[0], (address, control, trust) -> { shown.add(address + (control ? " control" : " watch")); trusts.add(trust); });
+        int[] saved = {0};
+        n.changed = () -> saved[0]++;
+        String phone = "100.126.117.50", other = "100.64.0.9";
+
+        n.begin(phone, false);
+        check(shown.equals(List.of(phone + " watch")), "the first stream notifies: " + shown);
+        n.begin(phone, true);
+        now[0] += 10 * 60_000;
+        n.end(phone);
+        n.end(phone);
+        check(shown.size() == 1, "input during the stream is the same session");
+        for (int i = 0; i < 12; i++) { // the phone app retrying a failing stream every 5 s for a minute
+            now[0] += 5_000;
+            n.begin(phone, false);
+            n.end(phone);
+        }
+        check(shown.size() == 1, "retries within the grace period are the same session: " + shown);
+        check(phone.equals(n.untrustedInSession()), "the indicator can offer Trust for it");
+
+        now[0] += PhoneNotices.GRACE_MS + 1;
+        check(n.untrustedInSession() == null, "no session after the grace period");
+        n.begin(phone, false);
+        n.end(phone);
+        check(shown.size() == 1, "a new session within 30 minutes of the last notification stays quiet: " + shown);
+        n.begin(other, true);
+        n.end(other);
+        check(shown.size() == 2 && shown.get(1).equals(other + " control"), "another phone notifies on its own: " + shown);
+
+        now[0] += PhoneNotices.MIN_GAP_MS + PhoneNotices.GRACE_MS;
+        n.begin(phone, false);
+        n.end(phone);
+        check(shown.size() == 3, "after 30 minutes a new session notifies again: " + shown);
+
+        trusts.get(2).run(); // Trust this phone on that notification
+        check(n.trusted(phone) && n.trustedPhones().get(phone).equals(phone) && saved[0] == 1, "trusting from the notification saves it: " + n.trustedPhones());
+        n.trust(phone, "nx809j");
+        check(n.trustedPhones().get(phone).equals("nx809j") && saved[0] == 2, "a later trust with a name renames it");
+        n.trust(phone, null);
+        check(n.trustedPhones().get(phone).equals("nx809j") && saved[0] == 2, "trusting again without a name keeps it and saves nothing");
+        now[0] += PhoneNotices.MIN_GAP_MS + PhoneNotices.GRACE_MS;
+        n.begin(phone, true);
+        check(shown.size() == 3 && n.untrustedInSession() == null, "a trusted phone never notifies, and the indicator offers no Trust");
+        n.end(phone);
+
+        n.forget(phone);
+        check(!n.trusted(phone) && saved[0] == 3, "Forget removes it");
+        n.load(Map.of(phone, "nx809j"));
+        check(n.trusted(phone) && saved[0] == 3, "loading from the settings file doesn't save");
+        n.forgetAll();
+        check(n.trustedPhones().isEmpty() && saved[0] == 4, "Reset pairing forgets every phone");
     }
 
     // ── Share ─────────────────────────────────────────────────────────────
@@ -302,8 +383,6 @@ public class ScreenTests {
         FakeBackend backend = new FakeBackend();
         backend.permitted = false;
         ScreenShare share = new ScreenShare(backend, null);
-        List<String> notices = new CopyOnWriteArrayList<>();
-        share.notifier = notices::add;
         waitFor(() -> share.reason() == null || share.reason().contains("Set up"), "probe");
         check(!share.ready() && share.reason().contains("Set up screen sharing"), "without the permission it isn't ready: " + share.reason());
         try {
@@ -327,7 +406,6 @@ public class ScreenTests {
         ScreenRelay.Viewer viewer = watching.get(5, TimeUnit.SECONDS);
         check(types(viewer.take(1000)).subList(0, 4).equals(List.of(9, 7, 8, 5)), "the viewer starts at the IDR");
         check(share.live() && share.viewers() == 1 && share.session() && share.width() == 2560, "live, one viewer, a session, the captured size");
-        check(notices.size() == 1, "one desktop notification per session: " + notices);
 
         ScreenInput input = share.input();
         input.apply(event("{\"t\":\"key\",\"key\":\"KEY_LEFTSHIFT\",\"down\":true}"));
@@ -411,6 +489,16 @@ public class ScreenTests {
             List<String> ev = backend.device.events;
             check(ev.getFirst().equals("key 125 1") && ev.contains("key 30 1") && ev.contains("wheel 120 0") && ev.getLast().equals("key 125 0"), "input reached the device and the held key was released: " + ev);
 
+            // The phone is known by its address; trusting it takes it off the indicator's Trust; pointer speed is in the snapshot.
+            check("127.0.0.1".equals(rig.server.untrustedPhone()), "the watching phone is in a session: " + rig.server.untrustedPhone());
+            rig.server.trustPhone("127.0.0.1");
+            check(rig.server.untrustedPhone() == null && "An emulator on this laptop".equals(rig.server.trustedPhones().get("127.0.0.1")), "trusted by name: " + rig.server.trustedPhones());
+            check("normal".equals(((Map<String, Object>) rig.json(rig.get("/v1/state")).get("screen")).get("pointerSpeed")), "Normal pointer speed in the snapshot");
+            rig.ui(() -> { rig.server.setPointerSpeed(ScreenInput.PointerSpeed.FAST); return null; });
+            waitFor(() -> {
+                try { return "fast".equals(((Map<String, Object>) rig.json(rig.get("/v1/state")).get("screen")).get("pointerSpeed")); } catch (Exception e) { return false; }
+            }, "Fast pointer speed in the snapshot");
+
             // Turning the switch off ends the stream and refuses again.
             rig.ui(() -> { rig.server.setScreenEnabled(false); return null; });
             long until = System.currentTimeMillis() + 5000;
@@ -428,6 +516,109 @@ public class ScreenTests {
             rig.ui(() -> { rig.server.setScreenEnabled(true); return null; });
             check(http.send(HttpRequest.newBuilder(URI.create(rig.base + "/v1/screen/stop")).header("Authorization", "Bearer " + RemoteTests.TOKEN)
                     .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString()).statusCode() == 200, "stop answers ok while on");
+            rig.ui(() -> { rig.server.resetPairing(); return null; });
+            check(rig.server.trustedPhones().isEmpty(), "Reset pairing forgets trusted phones");
         }
+    }
+
+    // ── Capture helper ────────────────────────────────────────────────────
+
+    /**
+     * assets/screen/capture.py without a screen: its source choice for what a compositor offers (niri offers only
+     * DMA-BUF, others shared memory), the order after a crash or a success, dropping PRIME offload variables, and a
+     * test-pattern stream that must keep the phone's H.264 contract. Skipped without Python's GStreamer bindings.
+     */
+    static void captureHelper() throws Exception {
+        java.nio.file.Path script = Assets.root().resolve("screen").resolve("capture.py");
+        String py = """
+                import importlib.util, json, sys
+                sys.dont_write_bytecode = True
+                spec = importlib.util.spec_from_file_location("capture", sys.argv[1])
+                c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
+                def check(ok, what):
+                    if not ok: raise SystemExit("FAIL: " + what)
+                niri = [{"id": 7, "info": {"params": {"EnumFormat": [{"mediaType": "video", "mediaSubtype": "raw", "format": "BGRx",
+                    "modifier": {"default": 0, "alt1": 0, "alt2": 72057594037927937, "alt3": 72057594037927945, "alt4": 72057594037927949,
+                                 "alt5": 72057594037927951, "alt6": 72057594037927935}, "size": {"width": 3840, "height": 2400}}]}}},
+                    {"id": 8, "info": {"params": {"EnumFormat": []}}}]
+                offers = c.parse_offers(niri, 7)
+                check(offers == [{"format": "BGRx", "modifiers": [0, 72057594037927937, 72057594037927945, 72057594037927949, 72057594037927951, 72057594037927935]}], "niri's offer parses: %r" % offers)
+                keys = [k for k, _, _ in c.source_candidates(offers)]
+                check(keys == ["dmabuf:XR24:0x0100000000000009", "dmabuf:XR24:0x0100000000000001", "dmabuf:XR24"], "4-tiled first, X-tiled, linear last; no CCS, no invalid, no shared memory: %r" % keys)
+                gnome = [{"id": 3, "info": {"params": {"EnumFormat": [{"mediaType": "video", "mediaSubtype": "raw", "format": "BGRx"},
+                    {"mediaType": "video", "mediaSubtype": "raw", "format": {"default": "BGRx", "alt1": "RGBx"}, "modifier": [0]}]}}}]
+                keys = [k for k, _, _ in c.source_candidates(c.parse_offers(gnome, 3))]
+                check(keys == ["shm", "dmabuf:XR24", "dmabuf:XB24"], "shared memory first when offered: %r" % keys)
+                check([k for k, _, _ in c.source_candidates(None)][0] == "shm", "a guess without pw-dump starts with shared memory")
+                cands = c.source_candidates(offers)
+                check([k for k, _, _ in c.ordered(cands, {"good": "dmabuf:XR24"})][0] == "dmabuf:XR24", "the source that worked last goes first")
+                check([k for k, _, _ in c.ordered(cands, {"trying": "dmabuf:XR24:0x0100000000000009"})][-1] == "dmabuf:XR24:0x0100000000000009", "one that crashed goes last")
+                env = c.without_offload({"__NV_PRIME_RENDER_OFFLOAD": "1", "__GLX_VENDOR_LIBRARY_NAME": "nvidia", "__VK_LAYER_NV_optimus": "NVIDIA_only",
+                                         "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json", "HOME": "/h"})
+                check(env == {"HOME": "/h"}, "PRIME offload variables are dropped: %r" % env)
+                check(c.without_offload({"__EGL_VENDOR_LIBRARY_FILENAMES": "/x/50_mesa.json"}) == {"__EGL_VENDOR_LIBRARY_FILENAMES": "/x/50_mesa.json"}, "a Mesa EGL choice is kept")
+                d = c.capture_description("dmabuf", "XR24:0x0100000000000009", 5, 7, 1920, 1200)
+                check("drm-format=XR24:0x0100000000000009" in d and "glupload" in d and "format=NV12,width=1920,height=1200" in d and "always-copy" not in d, "the DMA-BUF pipeline imports with OpenGL")
+                check("always-copy=true ! videoconvert" in c.capture_description("shm", None, 5, 7, 1280, 800), "the shared memory pipeline copies")
+                print("ok")
+                """;
+        Process check;
+        try {
+            check = new ProcessBuilder("python3", "-c", py, script.toString()).redirectErrorStream(true).start();
+        } catch (IOException e) {
+            System.out.println("skip: no python3 for the capture helper checks");
+            return;
+        }
+        String out = new String(check.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        check.waitFor(30, TimeUnit.SECONDS);
+        if (out.contains("No module named 'gi'") || out.contains("Namespace Gst not available")) {
+            System.out.println("skip: capture helper checks need PyGObject with GStreamer");
+            return;
+        }
+        check(out.endsWith("ok"), "capture helper source choice: " + out);
+
+        // The test pattern through the real pacer and encoder: an AUD opening every unit, SPS and PPS with IDRs every second.
+        java.nio.file.Path state = java.nio.file.Files.createTempDirectory("pointbridge-capture-");
+        Process stream = new ProcessBuilder("python3", script.toString(), "stream", "--state", state.toString(), "--test", "--max", "640").start();
+        List<Map<String, Object>> events = new CopyOnWriteArrayList<>();
+        Thread errors = Thread.ofVirtual().start(() -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(stream.getErrorStream(), StandardCharsets.UTF_8))) {
+                for (String line; (line = r.readLine()) != null; ) if (line.startsWith("{")) events.add(Json.object(line));
+            } catch (IOException ignored) { }
+        });
+        List<Integer> idrAt = new ArrayList<>();
+        int units = 0;
+        boolean audFirst = true;
+        long started = System.nanoTime();
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(stream.getInputStream()))) {
+            while (units < 75 && System.nanoTime() - started < 15_000_000_000L) {
+                byte[] unit = new byte[in.readInt()];
+                in.readFully(unit);
+                List<Integer> types = types(unit);
+                audFirst &= !types.isEmpty() && types.getFirst() == 9;
+                if (types.contains(5)) {
+                    check(types.contains(7) && types.contains(8), "SPS and PPS come with every IDR: " + types);
+                    idrAt.add(units);
+                }
+                units++;
+            }
+        } catch (EOFException e) {
+            // the helper exited: reported below
+        } finally {
+            stream.getOutputStream().close();
+            if (!stream.waitFor(5, TimeUnit.SECONDS)) stream.destroyForcibly();
+            errors.join(2000);
+            Attachments.deleteTree(state);
+        }
+        if (units == 0 && events.stream().anyMatch(e -> String.valueOf(e.get("message")).contains("No H.264 encoder"))) {
+            System.out.println("skip: no H.264 encoder for the capture helper stream");
+            return;
+        }
+        double seconds = (System.nanoTime() - started) / 1e9;
+        check(units == 75, "the test stream runs: " + units + " units, events " + events);
+        check(audFirst, "every access unit opens with an AUD");
+        check(idrAt.size() >= 2 && idrAt.get(1) - idrAt.get(0) == 30, "an IDR every 30 frames: " + idrAt);
+        check(seconds < 6, "about 30 frames a second: 75 in " + seconds + " s");
+        check(events.stream().anyMatch(e -> "ready".equals(e.get("event")) && "test".equals(e.get("source")) && e.get("encoder") != null), "ready names the source and encoder: " + events);
     }
 }

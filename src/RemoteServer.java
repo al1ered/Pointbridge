@@ -119,6 +119,12 @@ final class RemoteServer {
     private volatile boolean screenEnabled;
     /** Created when the Screen switch first goes on. */
     private volatile ScreenShare screen;
+    /** The stick's top speed for every phone (Connect phone, Pointer speed). */
+    private volatile ScreenInput.PointerSpeed pointerSpeed = ScreenInput.PointerSpeed.NORMAL;
+    /** Notifications about phones watching or controlling the laptop, and the phones trusted not to notify. */
+    final PhoneNotices notices = new PhoneNotices(System::currentTimeMillis, this::notifyDesktop);
+    /** Phone names by address, from Tailscale, for notifications and the indicator. */
+    private final Map<String, String> phoneNames = new ConcurrentHashMap<>();
     /** Replaces the real capture and input helpers (tests); set before the Screen switch goes on. */
     volatile ScreenShare.Backend screenBackend;
     private volatile String token = "";
@@ -157,6 +163,7 @@ final class RemoteServer {
         this.instance = HexFormat.of().formatHex(id);
         if (options.token() != null) token = options.token();
         if (options.persist()) load();
+        notices.changed = () -> app.post(this::save);
         if (token.isEmpty()) token = newToken();
         if (options.hosts() != null) tailscaleHosts = List.copyOf(options.hosts());
         hostname = readHostname();
@@ -189,6 +196,12 @@ final class RemoteServer {
             token = p.getProperty("token", "").strip();
             port = Integer.parseInt(p.getProperty("port", Integer.toString(DEFAULT_PORT)).strip());
             if (port <= 0 || port > 65535) port = DEFAULT_PORT;
+            pointerSpeed = ScreenInput.PointerSpeed.parse(p.getProperty("pointerSpeed", "normal"));
+            Map<String, String> trusted = new TreeMap<>();
+            for (String key : p.stringPropertyNames()) {
+                if (key.startsWith(TRUSTED_PREFIX) && key.length() > TRUSTED_PREFIX.length()) trusted.put(key.substring(TRUSTED_PREFIX.length()), p.getProperty(key).strip());
+            }
+            notices.load(trusted);
         } catch (IOException | NumberFormatException e) {
             System.err.println("Pointbridge remote: could not read " + file + ": " + e.getMessage());
         }
@@ -210,6 +223,8 @@ final class RemoteServer {
             p.setProperty("screen", Boolean.toString(screenEnabled));
             p.setProperty("token", token);
             p.setProperty("port", Integer.toString(port));
+            p.setProperty("pointerSpeed", pointerSpeed.id);
+            notices.trustedPhones().forEach((address, name) -> p.setProperty(TRUSTED_PREFIX + address, name));
             try (Writer w = Files.newBufferedWriter(file)) { p.store(w, "Pointbridge phone remote (keep private: the token controls this PC)"); }
             try {
                 Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
@@ -227,6 +242,9 @@ final class RemoteServer {
         file = next;
         if (!Files.exists(next)) save();
     }
+
+    /** remote.properties keys of trusted phones: {@code trusted.<address>=<name>}. */
+    private static final String TRUSTED_PREFIX = "trusted.";
 
     static String newToken() {
         byte[] bytes = new byte[24];
@@ -289,7 +307,7 @@ final class RemoteServer {
             }
             s = new ScreenShare(backend, () -> app.post(() -> { }));
             if (saved != null) s.setSize(saved[0], saved[1]);
-            s.notifier = RemoteServer::notifyDesktop;
+            s.setPointerSpeed(pointerSpeed);
             screen = s;
             return s;
         }
@@ -298,23 +316,105 @@ final class RemoteServer {
     /** The screen share if it exists (the desktop indicator), without creating it. */
     ScreenShare screenIfStarted() { return screen; }
 
-    /** One desktop notification per session, so a phone watching never goes unnoticed. */
-    private static void notifyDesktop(String text) {
+    /**
+     * A desktop notification that {@code address} is watching or controlling this laptop, with a Trust this phone
+     * action (see {@link PhoneNotices} for when one is shown). Off the calling thread.
+     */
+    private void notifyDesktop(String address, boolean control, Runnable trust) {
+        if (!options.persist()) return; // demos and tests don't notify the real desktop
         Thread.ofVirtual().start(() -> {
+            String name = phoneName(address);
+            String title = name + (control ? " has control of this laptop" : " is watching this laptop");
+            String body = "Stop it from the pill at the top of Pointbridge, or trust this phone so it doesn't notify you again";
             try {
-                Process p = new ProcessBuilder("notify-send", "-a", "Pointbridge", "-u", "normal", text, "Stop it from the pill at the top of Pointbridge")
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                long started = System.nanoTime();
+                Process p = new ProcessBuilder("notify-send", "-a", "Pointbridge", "-u", "normal", "-A", "trust=Trust this phone", title, body)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
                 p.getOutputStream().close();
-                p.waitFor(5, TimeUnit.SECONDS);
+                // With an action notify-send waits until the notification is closed and prints the action picked.
+                String picked;
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    Thread killer = Thread.ofVirtual().start(() -> {
+                        try { if (!p.waitFor(30, TimeUnit.MINUTES)) p.destroy(); } catch (InterruptedException ignored) { p.destroy(); }
+                    });
+                    picked = r.readLine();
+                    killer.interrupt();
+                }
+                boolean quick = System.nanoTime() - started < 3_000_000_000L;
+                if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() != 0 && picked == null && quick) {
+                    // an older notify-send without actions refuses at once: a plain notification instead
+                    new ProcessBuilder("notify-send", "-a", "Pointbridge", "-u", "normal", title, "Stop it from the pill at the top of Pointbridge")
+                            .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start().waitFor(5, TimeUnit.SECONDS);
+                    return;
+                }
+                if ("trust".equals(picked == null ? null : picked.strip())) {
+                    notices.trust(address, name);
+                    app.post(() -> { if (app.overlays != null) app.overlays.toast("Trusted “" + name + "”: it won't notify you again", Overlays.OK); });
+                }
             } catch (IOException | InterruptedException ignored) {
                 // no notification daemon: the in-app pill still shows
             }
         });
     }
 
+    /** The phone's name from Tailscale (its machine name), else its address; loopback is an emulator. Blocks up to 3 s once per address. */
+    String phoneName(String address) {
+        String known = phoneNames.get(address);
+        if (known != null) return known;
+        String name = address;
+        try {
+            InetAddress ip = InetAddress.getByName(address);
+            if (ip.isLoopbackAddress()) name = "An emulator on this laptop";
+            else {
+                Process p = new ProcessBuilder("tailscale", "whois", "--json", address).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                p.getOutputStream().close();
+                byte[] out = p.getInputStream().readNBytes(256_000);
+                if (p.waitFor(3, TimeUnit.SECONDS)) {
+                    Map<String, Object> who = Json.object(new String(out, StandardCharsets.UTF_8));
+                    String computed = who == null ? "" : Json.strOr(who, "", "Node", "ComputedName");
+                    if (computed.isBlank() && who != null) computed = Json.strOr(who, "", "Node", "Hostinfo", "Hostname");
+                    if (!computed.isBlank()) name = computed.strip();
+                } else p.destroyForcibly();
+            }
+        } catch (IOException | InterruptedException | RuntimeException ignored) {
+            // no Tailscale CLI: the address it is
+        }
+        phoneNames.put(address, name);
+        return name;
+    }
+
+    /** Looks the phone's name up in the background the first time it's seen, for the indicator. */
+    private void learnPhoneName(String address) {
+        if (options.persist() && !phoneNames.containsKey(address)) Thread.ofVirtual().start(() -> phoneName(address));
+    }
+
+    /** The phone's name if already known, else its address (never blocks: the indicator draws with it). */
+    String phoneLabel(String address) { return phoneNames.getOrDefault(address, address); }
+
+    /** A phone in a watching or control session that isn't trusted, or null (the indicator's Trust). */
+    String untrustedPhone() { return notices.untrustedInSession(); }
+
+    void trustPhone(String address) { notices.trust(address, phoneName(address)); }
+
+    void forgetPhone(String address) { notices.forget(address); }
+
+    Map<String, String> trustedPhones() { return notices.trustedPhones(); }
+
+    ScreenInput.PointerSpeed pointerSpeed() { return pointerSpeed; }
+
+    /** The Pointer speed setting: saved and applied to the stick at once. UI thread. */
+    void setPointerSpeed(ScreenInput.PointerSpeed speed) {
+        if (speed == pointerSpeed) return;
+        pointerSpeed = speed;
+        save();
+        ScreenShare s = screen;
+        if (s != null) s.setPointerSpeed(speed);
+    }
+
     /** Issues a new token: every paired phone has to scan the new code. UI thread. */
     void resetPairing() {
         token = newToken();
+        notices.forgetAll();
         save();
         disconnectAll();
     }
@@ -780,6 +880,9 @@ final class RemoteServer {
     private void screenStream(HttpExchange ex, Map<String, String> query) {
         ScreenShare share = screen();
         ScreenRelay.Viewer viewer = null;
+        String phone = clientAddress(ex);
+        learnPhoneName(phone);
+        notices.begin(phone, false);
         try {
             int max = ScreenShare.DEFAULT_MAX;
             try { if (query.containsKey("max")) max = Integer.parseInt(query.get("max")); } catch (NumberFormatException ignored) { }
@@ -810,12 +913,29 @@ final class RemoteServer {
             Thread.currentThread().interrupt();
         } finally {
             if (viewer != null) share.leave(viewer);
+            notices.end(phone);
             ex.close();
         }
     }
 
+    private static String clientAddress(HttpExchange ex) {
+        InetSocketAddress remote = ex.getRemoteAddress();
+        return remote == null || remote.getAddress() == null ? "unknown" : remote.getAddress().getHostAddress();
+    }
+
     /** POST /v1/screen/input: newline-delimited events applied as they arrive; everything held is released at the end. */
     private void screenInput(HttpExchange ex) throws IOException {
+        String phone = clientAddress(ex);
+        learnPhoneName(phone);
+        notices.begin(phone, true);
+        try {
+            screenInput(ex, phone);
+        } finally {
+            notices.end(phone);
+        }
+    }
+
+    private void screenInput(HttpExchange ex, String phone) throws IOException {
         ScreenInput input;
         try {
             input = screen().input();
@@ -1070,7 +1190,7 @@ final class RemoteServer {
         out.key("screen").begin().key("enabled").value(screenEnabled).key("ready").value(on && s.ready())
                 .key("live").value(on && s.live()).key("viewers").value(on ? s.viewers() : 0).key("control").value(on && s.control())
                 .key("width").value(s == null ? 0 : s.width()).key("height").value(s == null ? 0 : s.height())
-                .key("reason").value(reason).end();
+                .key("pointerSpeed").value(pointerSpeed.id).key("reason").value(reason).end();
     }
 
     /** The snapshot REMOTE.md describes; without {@code positions} the x/y fields are left out (for change detection). UI thread. */

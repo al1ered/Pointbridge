@@ -57,8 +57,7 @@ final class ScreenShare {
     private ScreenInput input;
     private ScreenInput.Device device;
     private volatile long inputOpenedAt;
-    /** Called once per session with a line for a desktop notification. */
-    Consumer<String> notifier = text -> { };
+    private volatile ScreenInput.PointerSpeed pointerSpeed = ScreenInput.PointerSpeed.NORMAL;
 
     ScreenShare(Backend backend, Runnable changed) {
         this.backend = backend;
@@ -121,10 +120,7 @@ final class ScreenShare {
             if (capture != null && (!capture.alive() || (relay.viewers() == 0 && max != captureMax))) stopCaptureLocked();
             if (capture == null) startCaptureLocked(max);
             viewer = relay.join();
-            if (sessionStarted == 0) {
-                sessionStarted = System.currentTimeMillis();
-                notifier.accept("A phone is watching this laptop");
-            }
+            if (sessionStarted == 0) sessionStarted = System.currentTimeMillis();
         }
         changed.run();
         long until = System.currentTimeMillis() + START_TIMEOUT_MS;
@@ -257,12 +253,17 @@ final class ScreenShare {
             throw new Unavailable("Input can't be injected: " + e.getMessage());
         }
         input = new ScreenInput(device);
+        input.setTopSpeed(pointerSpeed.topSpeed);
         inputOpenedAt = System.currentTimeMillis();
-        if (sessionStarted == 0) {
-            sessionStarted = System.currentTimeMillis();
-            notifier.accept("A phone has control of this laptop");
-        }
+        if (sessionStarted == 0) sessionStarted = System.currentTimeMillis();
         return input;
+    }
+
+    /** The Pointer speed setting, applied to the stick at once. */
+    void setPointerSpeed(ScreenInput.PointerSpeed speed) {
+        pointerSpeed = speed;
+        ScreenInput in = input;
+        if (in != null) in.setTopSpeed(speed.topSpeed);
     }
 
     private void closeInputLocked() {
@@ -365,7 +366,11 @@ final class ScreenShare {
             List<String> command = new ArrayList<>(List.of("python3", scripts.resolve("capture.py").toString(), "stream",
                     "--state", state.toString(), "--max", Integer.toString(max)));
             if (test) command.add("--test");
-            Process p = new ProcessBuilder(command).start();
+            ProcessBuilder builder = new ProcessBuilder(command);
+            // PRIME offload (Graphics: NVIDIA) would make the helper's OpenGL NVIDIA's, which can't import the
+            // compositor's buffers from the integrated GPU; capture.py drops these too.
+            builder.environment().keySet().removeAll(GpuChoice.OFFLOAD_VARIABLES);
+            Process p = builder.start();
             Thread.ofVirtual().start(() -> lines(p.getErrorStream(), events));
             return new Capture() {
                 public InputStream frames() { return p.getInputStream(); }

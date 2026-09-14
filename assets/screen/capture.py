@@ -13,9 +13,14 @@ setup   Asks the desktop portal for a monitor (the user picks it at the laptop),
         screen size in DIR, and exits.
 probe   Reports which pieces are installed.
 
-Progress goes to stderr as one JSON object per line: {"event": "ready", "width", "height", "encoder"},
+Progress goes to stderr as one JSON object per line: {"event": "ready", "width", "height", "encoder", "source"},
 {"event": "saved", "width", "height"}, {"event": "error", "message"}, {"event": "probe", ...}. Closing stdin
 stops a stream.
+
+The stream is two pipelines joined by a pacer. The capture pipeline turns the screen cast into NV12 frames at the
+stream size, either from shared memory (compositors that offer it) or from DMA-BUF buffers imported with OpenGL
+(compositors that only offer those, like niri). The pacer feeds the newest frame to the encoder pipeline at a steady
+rate, repeating it while the screen is still, because such compositors only send a frame when something changes.
 """
 
 import argparse
@@ -23,7 +28,28 @@ import json
 import os
 import secrets
 import struct
+import subprocess
 import sys
+import threading
+import time
+
+# Pointbridge may run on the NVIDIA GPU through PRIME offload, and these variables are inherited. They would make
+# OpenGL load NVIDIA's EGL, which can't import the compositor's buffers when it draws on the integrated GPU; the
+# encoders don't need them (NVENC goes through CUDA).
+OFFLOAD_VARIABLES = ("__NV_PRIME_RENDER_OFFLOAD", "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__GLX_VENDOR_LIBRARY_NAME",
+                     "__VK_LAYER_NV_optimus")
+
+
+def without_offload(env):
+    """The environment minus PRIME offload settings (a new dict)."""
+    clean = {k: v for k, v in env.items() if k not in OFFLOAD_VARIABLES}
+    if "nvidia" in clean.get("__EGL_VENDOR_LIBRARY_FILENAMES", ""):
+        del clean["__EGL_VENDOR_LIBRARY_FILENAMES"]
+    return clean
+
+
+for _name in set(os.environ) - set(without_offload(os.environ)):
+    del os.environ[_name]
 
 import gi
 
@@ -165,23 +191,170 @@ class Portal:
         self.session = None
 
 
-# ── Pipeline ──────────────────────────────────────────────────────────────
+# ── Sources ───────────────────────────────────────────────────────────────
+
+
+PIPELINE_FILE = "screencast-pipeline"
+DRM_MOD_LINEAR = 0
+DRM_MOD_INVALID = 0x00FFFFFFFFFFFFFF
+INTEL = 0x01
+# Single-plane Intel layouts, best first: 4-tiled, Y-tiled, Yf-tiled, X-tiled. The CCS variants (4-8, 10-15) add an
+# auxiliary plane that OpenGL can't import from a screen cast.
+INTEL_SINGLE_PLANE = (9, 2, 3, 1)
+# PipeWire's video format names and the DRM fourcc codes GStreamer uses for DMA-BUF caps.
+DRM_FOURCC = {"BGRx": "XR24", "BGRA": "AR24", "RGBx": "XB24", "RGBA": "AB24", "xRGB": "BX24", "xBGR": "RX24",
+              "ARGB": "BA24", "ABGR": "RA24"}
+
+
+def modifier_values(value):
+    """A pw-dump modifier property (a number, or a choice {"default", "alt1", ...}) as a list without repeats."""
+    if isinstance(value, dict):
+        values = [v for k, v in value.items() if k != "min" and k != "max" and k != "step"]
+    elif isinstance(value, list):
+        values = value
+    else:
+        values = [value]
+    out = []
+    for v in values:
+        if isinstance(v, int) and v not in out:
+            out.append(v)
+    return out
+
+
+def parse_offers(dump, node):
+    """What node offers, from pw-dump's JSON: [{"format": "BGRx", "modifiers": [ints] or None}] (None: shared memory)."""
+    offers = []
+    for obj in dump:
+        if obj.get("id") != node:
+            continue
+        for param in (obj.get("info") or {}).get("params", {}).get("EnumFormat") or []:
+            if param.get("mediaType") != "video" or param.get("mediaSubtype") != "raw":
+                continue
+            formats = param.get("format")
+            if isinstance(formats, dict):
+                formats = list(formats.values())
+            elif not isinstance(formats, list):
+                formats = [formats]
+            mods = modifier_values(param["modifier"]) if "modifier" in param else None
+            for f in formats:
+                if isinstance(f, str):
+                    offers.append({"format": f, "modifiers": mods})
+    return offers
+
+
+def offers_of(node):
+    """The node's formats as the compositor offers them, or None when pw-dump can't tell."""
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5).stdout
+        offers = parse_offers(json.loads(out), node)
+        return offers or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def modifier_rank(modifier):
+    """Lower is tried first; None when this modifier is never tried."""
+    if modifier == DRM_MOD_INVALID:
+        return None
+    vendor, code = modifier >> 56, modifier & 0x00FFFFFFFFFFFFFF
+    if modifier == DRM_MOD_LINEAR:
+        return 10
+    if vendor == INTEL:
+        return INTEL_SINGLE_PLANE.index(code) if code in INTEL_SINGLE_PLANE else None
+    return 20
+
+
+def drm_format(fourcc, modifier):
+    return fourcc if modifier == DRM_MOD_LINEAR else "%s:0x%016x" % (fourcc, modifier)
+
+
+def source_candidates(offers):
+    """
+    The ways to read the cast, best first, as (key, kind, drm-format): shared memory when offered, then each DMA-BUF
+    format and single-plane modifier. Without offers (pw-dump missing) it guesses: shared memory, then BGRx buffers in
+    the common layouts.
+    """
+    if offers is None:
+        offers = [{"format": "BGRx", "modifiers": None},
+                  {"format": "BGRx", "modifiers": [0x0100000000000009, 0x0100000000000002, DRM_MOD_LINEAR]}]
+    shm, dmabuf = [], []
+    for offer in offers:
+        if offer["modifiers"] is None:
+            if not shm:
+                shm.append(("shm", "shm", None))
+            continue
+        fourcc = DRM_FOURCC.get(offer["format"])
+        if fourcc is None:
+            continue
+        for mod in offer["modifiers"]:
+            rank = modifier_rank(mod)
+            if rank is None:
+                continue
+            key = "dmabuf:" + drm_format(fourcc, mod)
+            if all(k != key for _, k, _ in dmabuf):
+                dmabuf.append((rank, key, drm_format(fourcc, mod)))
+    dmabuf.sort(key=lambda c: c[0])
+    return shm + [(key, "dmabuf", fmt) for _, key, fmt in dmabuf]
+
+
+def read_memory(state):
+    try:
+        with open(os.path.join(state, PIPELINE_FILE)) as f:
+            memory = json.load(f)
+        return memory if isinstance(memory, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_memory(state, memory):
+    try:
+        write_private(os.path.join(state, PIPELINE_FILE), json.dumps(memory))
+    except OSError:
+        pass
+
+
+def ordered(candidates, memory):
+    """
+    Candidates reordered by what happened last time: the source that last worked first; one that was being tried when
+    the helper died (a crash in a driver can't be caught) last.
+    """
+    good = memory.get("good")
+    crashed = memory.get("trying") if memory.get("trying") != good else None
+    first = [c for c in candidates if c[0] == good]
+    last = [c for c in candidates if c[0] == crashed]
+    rest = [c for c in candidates if c[0] != good and c[0] != crashed]
+    return first + rest + last
+
+
+# ── Pipelines ─────────────────────────────────────────────────────────────
 
 
 def element_exists(name):
     return Gst.ElementFactory.find(name) is not None
 
 
-def encoder_chain(bitrate, fps):
+def encoder_chains(bitrate, fps):
+    """Installed H.264 encoders, best first, as (name, chain from NV12 frames): the integrated GPU's VA-API encoder
+    (the compositor's GPU on a laptop, so the discrete one stays asleep), NVENC, then x264 on the CPU. Each makes
+    Constrained Baseline or Main without B-frames, an access unit delimiter per frame and an IDR every second."""
     gop = max(1, fps)
+    chains = []
+    if element_exists("vah264enc") and element_exists("vapostproc"):
+        chains.append(("vah264enc", "vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! vah264enc rate-control=cbr "
+                                    "bitrate=%d key-int-max=%d b-frames=0 ref-frames=1 aud=true target-usage=7 ! "
+                                    "video/x-h264,profile=main" % (bitrate, gop)))
     if element_exists("nvh264enc") and element_exists("cudaupload"):
-        # BGRx goes up as is: the GPU converts colour and encodes.
-        return "nvh264enc", ("cudaupload ! nvh264enc preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate=%d gop-size=%d "
-                             "bframes=0 zerolatency=true aud=true" % (bitrate, gop))
+        chains.append(("nvh264enc", "cudaupload ! nvh264enc preset=p1 tune=ultra-low-latency rc-mode=cbr bitrate=%d "
+                                    "gop-size=%d bframes=0 zerolatency=true aud=true" % (bitrate, gop)))
     if element_exists("x264enc"):
-        return "x264enc", ("videoconvert ! video/x-raw,format=I420 ! x264enc tune=zerolatency speed-preset=ultrafast "
-                           "bitrate=%d key-int-max=%d bframes=0 aud=true byte-stream=true" % (bitrate, gop))
-    return None, None
+        chains.append(("x264enc", "x264enc tune=zerolatency speed-preset=ultrafast bitrate=%d key-int-max=%d bframes=0 "
+                                  "aud=true byte-stream=true" % (bitrate, gop)))
+    return chains
+
+
+def encoder_chain(bitrate, fps):
+    chains = encoder_chains(bitrate, fps)
+    return chains[0] if chains else (None, None)
 
 
 def scaled(width, height, longest):
@@ -193,39 +366,69 @@ def scaled(width, height, longest):
     return max(2, w), max(2, h)
 
 
-def run_pipeline(source, width, height, args, encoder, chain):
+FRAMES_SINK = "appsink name=frames emit-signals=true sync=false max-buffers=1 drop=true"
+
+
+def capture_description(kind, fmt, fd, node, out_w, out_h, fps=30):
+    """The capture pipeline for a source candidate, ending in NV12 frames at the stream size."""
+    nv12 = "video/x-raw,format=NV12,width=%d,height=%d,pixel-aspect-ratio=1/1" % (out_w, out_h)
+    if kind == "test":
+        return ("videotestsrc pattern=ball is-live=true motion=sweep ! video/x-raw,format=BGRx,width=1920,height=1200,"
+                "framerate=%d/1 ! videoconvert ! videoscale ! %s ! %s" % (fps, nv12, FRAMES_SINK))
+    source = "pipewiresrc fd=%d path=%d do-timestamp=true" % (fd, node)
+    if kind == "shm":
+        return "%s always-copy=true ! videoconvert ! videoscale ! %s ! %s" % (source, nv12, FRAMES_SINK)
+    return ("%s ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=%s ! glupload ! glcolorconvert ! glcolorscale ! "
+            "video/x-raw(memory:GLMemory),format=RGBA,width=%d,height=%d,pixel-aspect-ratio=1/1 ! glcolorconvert ! "
+            "video/x-raw(memory:GLMemory),format=NV12 ! gldownload ! %s ! %s" % (source, fmt, out_w, out_h, nv12, FRAMES_SINK))
+
+
+def encode_description(chain, out_w, out_h, fps):
+    return ("appsrc name=raw is-live=true format=time do-timestamp=false max-buffers=2 leaky-type=downstream "
+            "caps=video/x-raw,format=NV12,width=%d,height=%d,pixel-aspect-ratio=1/1,framerate=%d/1 ! %s ! "
+            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! "
+            "appsink name=out emit-signals=true sync=false max-buffers=8 drop=false" % (out_w, out_h, fps, chain))
+
+
+SOURCE_FAILED = 2
+START_SECONDS = 8
+
+
+def run_stream(kind, fmt, fd, node, width, height, args, encoders, on_first_frame=None):
+    """
+    Captures and encodes until stdin closes or something fails. Returns 0 when stopped, SOURCE_FAILED when the source
+    failed before its first frame (the caller may try another), 1 otherwise. An encoder that fails before its first
+    access unit is replaced by the next one.
+    """
     out_w, out_h = scaled(width, height, args.max)
-    description = (
-        "%s ! videoscale ! video/x-raw,width=%d,height=%d,pixel-aspect-ratio=1/1 ! videorate ! video/x-raw,framerate=%d/1 ! "
-        "%s ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! "
-        "appsink name=out emit-signals=true sync=false max-buffers=8 drop=false"
-        % (source, out_w, out_h, args.fps, chain)
-    )
-    pipeline = Gst.parse_launch(description)
+    capture = Gst.parse_launch(capture_description(kind, fmt, fd, node, out_w, out_h, args.fps))
     loop = GLib.MainLoop()
-    state = {"code": 0}
-
-    def on_message(bus, message):
-        if message.type == Gst.MessageType.ERROR:
-            err, _ = message.parse_error()
-            emit("error", message="Capture stopped: " + err.message)
-            state["code"] = 1
-            loop.quit()
-        elif message.type == Gst.MessageType.EOS:
-            emit("error", message="The screen cast ended")
-            state["code"] = 1
-            loop.quit()
-
-    def on_stdin(channel, condition):
-        # Pointbridge closed our stdin (or went away): stop. Anything written to stdin is ignored.
-        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR) or not os.read(0, 4096):
-            loop.quit()
-            return False
-        return True
-
+    state = {"code": 0, "frame": None, "frames": 0, "encoded": 0, "encoder": None, "pipeline": None, "src": None,
+             "next": 0, "t0": None, "last_n": -1, "error": None}
+    lock = threading.Lock()
+    pushed = {}
+    stats = {"since": time.monotonic(), "frames": 0, "units": 0, "delays": []}
+    duration = Gst.SECOND // args.fps
     out = sys.stdout.buffer
+    remaining = list(encoders)
 
-    def on_sample(sink):
+    def finish(code, message=None):
+        if message:
+            state["error"] = message
+        state["code"] = code
+        loop.quit()
+
+    def on_frame(sink):
+        sample = sink.emit("pull-sample")
+        with lock:
+            state["frame"] = sample.get_buffer()
+            state["frames"] += 1
+            first = state["frames"] == 1
+        if first:
+            GLib.idle_add(start_encoder)
+        return Gst.FlowReturn.OK
+
+    def on_access_unit(sink):
         sample = sink.emit("pull-sample")
         buffer = sample.get_buffer()
         ok, info = buffer.map(Gst.MapFlags.READ)
@@ -240,21 +443,140 @@ def run_pipeline(source, width, height, args, encoder, chain):
             return Gst.FlowReturn.EOS
         finally:
             buffer.unmap(info)
+        state["encoded"] += 1
+        stats["units"] += 1
+        if state["encoded"] == 1 and pushed:
+            state["pts_offset"] = buffer.pts - min(pushed)  # some encoders shift timestamps (VA-API by 1000 hours)
+        pushed_at = pushed.get(buffer.pts - state.get("pts_offset", 0))
+        if pushed_at is not None:
+            stats["delays"].append((time.monotonic() - pushed_at) * 1000)
+        if state["encoded"] == 1:
+            GLib.idle_add(lambda: emit("ready", width=width, height=height, streamWidth=out_w, streamHeight=out_h,
+                                       encoder=state["encoder"], source=kind if fmt is None else "%s %s" % (kind, fmt)) and False)
+            if on_first_frame:
+                GLib.idle_add(lambda: on_first_frame() and False)
         return Gst.FlowReturn.OK
 
-    pipeline.get_by_name("out").connect("new-sample", on_sample)
-    bus = pipeline.get_bus()
+    def stop_encoder():
+        pipeline = state["pipeline"]
+        state["pipeline"] = state["src"] = None
+        if pipeline is not None:
+            pipeline.get_bus().remove_signal_watch()
+            pipeline.set_state(Gst.State.NULL)
+
+    def start_encoder():
+        stop_encoder()
+        while remaining:
+            name, chain = remaining.pop(0)
+            try:
+                pipeline = Gst.parse_launch(encode_description(chain, out_w, out_h, args.fps))
+            except GLib.Error:
+                continue
+            pipeline.get_by_name("out").connect("new-sample", on_access_unit)
+            bus = pipeline.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message", on_encoder_message)
+            if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                pipeline.set_state(Gst.State.NULL)
+                continue
+            state["pipeline"], state["src"], state["encoder"] = pipeline, pipeline.get_by_name("raw"), name
+            state["encoded"] = 0
+            return False
+        finish(1, "No H.264 encoder could start")
+        return False
+
+    def on_encoder_message(bus, message):
+        if state["pipeline"] is None or bus is not state["pipeline"].get_bus():
+            return
+        if message.type == Gst.MessageType.ERROR:
+            err, _ = message.parse_error()
+            if state["encoded"] == 0 and remaining:
+                GLib.idle_add(start_encoder)
+            else:
+                finish(1, "Capture stopped: " + err.message)
+
+    def on_capture_message(bus, message):
+        if message.type == Gst.MessageType.ERROR:
+            err, _ = message.parse_error()
+            if state["frames"] == 0:
+                finish(SOURCE_FAILED, err.message)
+            else:
+                finish(1, "Capture stopped: " + err.message)
+        elif message.type == Gst.MessageType.EOS:
+            finish(1, "The screen cast ended")
+
+    def pace():
+        # The newest frame at a steady rate: repeated while the screen is still, so the phone keeps a live stream.
+        src = state["src"]
+        with lock:
+            frame = state["frame"]
+        if src is None or frame is None:
+            return True
+        now = time.monotonic()
+        if state["t0"] is None:
+            state["t0"] = now
+        n = int(round((now - state["t0"]) * args.fps))
+        if n == state["last_n"]:
+            return True
+        state["last_n"] = n
+        copy = frame.copy_region(Gst.BufferCopyFlags.FLAGS | Gst.BufferCopyFlags.META | Gst.BufferCopyFlags.MEMORY, 0, frame.get_size())
+        copy.pts = n * duration
+        copy.dts = Gst.CLOCK_TIME_NONE
+        copy.duration = duration
+        pushed[copy.pts] = now
+        if len(pushed) > 120:
+            pushed.pop(next(iter(pushed)))
+        src.emit("push-buffer", copy)
+        return True
+
+    def report():
+        # Every 10 s while streaming, for diagnosing a slow stream: frames from the compositor, encoded rate, delay.
+        delays = stats["delays"]
+        stats["delays"] = []
+        now = time.monotonic()
+        elapsed = max(1e-3, now - stats["since"])
+        emit("stats", encoder=state["encoder"], captured=round((state["frames"] - stats["frames"]) / elapsed, 1),
+             encoded=round((stats["units"]) / elapsed, 1), encodeMs=round(sorted(delays)[len(delays) // 2], 1) if delays else None)
+        stats.update(since=now, frames=state["frames"], units=0)
+        return True
+
+    def on_start_timeout():
+        if state["frames"] == 0:
+            finish(SOURCE_FAILED, "The screen cast sent no picture")
+        return False
+
+    def on_stdin(channel, condition):
+        # Pointbridge closed our stdin (or went away): stop. Anything written to stdin is ignored.
+        if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR) or not os.read(0, 4096):
+            finish(0)
+            return False
+        return True
+
+    capture.get_by_name("frames").connect("new-sample", on_frame)
+    bus = capture.get_bus()
     bus.add_signal_watch()
-    bus.connect("message", on_message)
-    GLib.io_add_watch(GLib.IOChannel.unix_new(0), GLib.PRIORITY_DEFAULT, GLib.IOCondition.HUP | GLib.IOCondition.IN | GLib.IOCondition.ERR, on_stdin)
-    if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-        fail("The capture pipeline couldn't start")
-    emit("ready", width=width, height=height, streamWidth=out_w, streamHeight=out_h, encoder=encoder)
+    bus.connect("message", on_capture_message)
+    watch = GLib.io_add_watch(GLib.IOChannel.unix_new(0), GLib.PRIORITY_DEFAULT, GLib.IOCondition.HUP | GLib.IOCondition.IN | GLib.IOCondition.ERR, on_stdin)
+    timer = GLib.timeout_add(max(1, 500 // args.fps), pace)
+    start_timer = GLib.timeout_add_seconds(START_SECONDS, on_start_timeout)
+    stats_timer = GLib.timeout_add_seconds(10, report)
     try:
+        if capture.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            return SOURCE_FAILED
         loop.run()
     finally:
-        pipeline.set_state(Gst.State.NULL)
+        for source_id in (watch, timer, start_timer, stats_timer):
+            if GLib.MainContext.default().find_source_by_id(source_id) is not None:
+                GLib.source_remove(source_id)
+        capture.set_state(Gst.State.NULL)
+        stop_encoder()
+    if state["code"] and state["error"] and state["code"] != SOURCE_FAILED:
+        emit("error", message=state["error"])
+    state_error[0] = state["error"]
     return state["code"]
+
+
+state_error = [None]
 
 
 # ── Commands ──────────────────────────────────────────────────────────────
@@ -268,7 +590,7 @@ def probe():
         "encoder": encoder,
         "h264parse": element_exists("h264parse"),
         "videoscale": element_exists("videoscale"),
-        "videorate": element_exists("videorate"),
+        "gl": element_exists("glupload") and element_exists("gldownload"),
     }
     try:
         import dbus  # noqa: F401
@@ -280,42 +602,69 @@ def probe():
 
 def stream(args):
     Gst.init(None)
-    encoder, chain = encoder_chain(args.bitrate, args.fps)
-    if encoder is None:
-        fail("No H.264 encoder: install GStreamer's nvcodec or x264 plugin")
+    encoders = encoder_chains(args.bitrate, args.fps)
+    if not encoders:
+        fail("No H.264 encoder: install GStreamer's VA-API, nvcodec or x264 plugin")
     if not element_exists("h264parse"):
         fail("GStreamer's h264parse (gst-plugins-bad) isn't installed")
     if args.test:
-        width, height = 1920, 1200
-        source = "videotestsrc pattern=ball is-live=true motion=sweep ! video/x-raw,format=BGRx,width=%d,height=%d,framerate=%d/1 ! timeoverlay font-desc=\"Sans 48\"" % (width, height, args.fps)
-        if not element_exists("timeoverlay"):
-            source = source.rsplit(" ! timeoverlay", 1)[0]
-        return run_pipeline(source, width, height, args, encoder, chain)
+        return run_stream("test", None, 0, 0, 1920, 1200, args, encoders)
 
     if not element_exists("pipewiresrc"):
         fail("GStreamer's PipeWire plugin isn't installed")
     token_path = os.path.join(args.state, TOKEN_FILE)
-    token = read_text(token_path)
-    if not token:
-        fail("Screen sharing isn't set up: click Set up screen sharing in Pointbridge on the laptop", 3)
     try:
         portal = Portal()
     except Exception as e:
         fail("Couldn't reach the desktop portal: %s" % e)
-    try:
+
+    def open_cast():
         # A saved permission restores without a dialog; if the portal asks anyway, give up rather than leave a dialog open.
-        node, width, height, new_token = portal.start(token, 20)
-    except RuntimeError as e:
+        try:
+            node, width, height, new_token = portal.start(read_text(token_path), 20)
+        except RuntimeError as e:
+            portal.close()
+            fail(str(e), 3)
+        if new_token:
+            write_private(token_path, new_token)
+        if width and height:
+            write_private(os.path.join(args.state, SIZE_FILE), "%d %d\n" % (width, height))
+        return node, width, height, portal.pipewire_fd()
+
+    node, width, height, fd = open_cast()
+    gl = element_exists("glupload") and element_exists("gldownload")
+    candidates = [c for c in source_candidates(offers_of(node)) if c[1] == "shm" or gl]
+    memory = read_memory(args.state)
+    candidates = ordered(candidates, memory)
+    if not candidates:
         portal.close()
-        fail(str(e), 3)
-    if new_token:
-        write_private(token_path, new_token)
-    if width and height:
-        write_private(os.path.join(args.state, SIZE_FILE), "%d %d\n" % (width, height))
-    fd = portal.pipewire_fd()
-    source = "pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=500 always-copy=true ! videoconvert ! video/x-raw,format=BGRx" % (fd, node)
+        fail("The screen cast offers no picture format Pointbridge can read" + ("" if gl else " (GStreamer's OpenGL plugin is missing)"))
+    reasons = []
     try:
-        return run_pipeline(source, width, height, args, encoder, chain)
+        for i, (key, kind, fmt) in enumerate(candidates):
+            if i > 0:
+                # A failed cast is stopped by the compositor: ask for a new one.
+                portal.close()
+                node, width, height, fd = open_cast()
+            memory["trying"] = key
+            write_memory(args.state, memory)
+
+            def worked(key=key):
+                memory["good"] = key
+                memory.pop("trying", None)
+                write_memory(args.state, memory)
+
+            code = run_stream(kind, fmt, fd, node, width, height, args, list(encoders), worked)
+            if code != SOURCE_FAILED:
+                if memory.get("trying") == key:
+                    memory.pop("trying", None)
+                    write_memory(args.state, memory)
+                return code
+            memory.pop("trying", None)
+            write_memory(args.state, memory)
+            reasons.append("%s: %s" % (key, state_error[0]))
+        emit("error", message="The screen cast couldn't be read (%s)" % "; ".join(reasons))
+        return 1
     finally:
         portal.close()
 

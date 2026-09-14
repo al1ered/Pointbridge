@@ -641,7 +641,7 @@ final class Overlays {
         resetArmedAt = -10;
         final float code = 212;
         open(new Modal("Connect phone", "Scan this with the Pointbridge app. Your phone and this PC need Tailscale on the same account.", "Done") {
-            float bodyHeight() { return 56 + 18 + code + 16 + 40 + 16 + 30 + SCREEN_SECTION; }
+            float bodyHeight() { return 56 + 18 + code + 16 + 40 + 16 + 30 + screenSectionHeight(remote); }
             boolean hasCancel() { return false; }
 
             void body(float x, float y, float w) {
@@ -691,8 +691,13 @@ final class Overlays {
         });
     }
 
-    /** The Connect phone dialog's screen part: its label, the switch row, a status line and the setup button. */
-    private static final float SCREEN_SECTION = 22 + 20 + 34 + 10 + 30;
+    /** The Connect phone dialog's screen part: its label, the switch row, the setup button, pointer speed and trusted phones. */
+    private static final float SCREEN_SECTION = 22 + 20 + 34 + 10 + 30 + 14 + 30;
+
+    private float screenSectionHeight(RemoteServer remote) {
+        int trusted = remote.trustedPhones().size();
+        return SCREEN_SECTION + (trusted == 0 ? 0 : 18 + 20 + trusted * 30);
+    }
 
     /** Screen watching and control (REMOTE.md, Screen): the switch, what state it is in, and the one-time portal setup. */
     private void screenSection(RemoteServer remote, float x, float y, float w) {
@@ -726,6 +731,33 @@ final class Overlays {
         status = gpu.ellipsize(status, w - bw - 12, 11.5f, GpuContext.REGULAR);
         gpu.textMid(status, x + w - gpu.textWidth(status, 11.5f, GpuContext.REGULAR), fy + 15, 11.5f, colour, GpuContext.REGULAR);
         if (busy || (share != null && !share.ready())) ui.wake(ui.time + .5); // the setup and the probe finish off the UI thread
+        fy += 30 + 14;
+
+        gpu.textMid("Pointer speed", x, fy + 15, 12.5f, Ui.TEXT, GpuContext.REGULAR);
+        ScreenInput.PointerSpeed[] speeds = ScreenInput.PointerSpeed.values();
+        String[][] options = new String[speeds.length][];
+        for (int i = 0; i < speeds.length; i++) options[i] = new String[]{speeds[i].label};
+        float segW = 216;
+        ui.segmented("phone.pointer", options, remote.pointerSpeed().ordinal(), x + w - segW, fy, segW, 30, i -> remote.setPointerSpeed(speeds[i]));
+        fy += 30;
+
+        Map<String, String> trusted = remote.trustedPhones();
+        if (trusted.isEmpty()) return;
+        fy = label("Trusted phones", x, fy + 18);
+        for (Map.Entry<String, String> phone : trusted.entrySet()) {
+            String name = gpu.ellipsize(phone.getValue(), w * .5f, 12.5f, GpuContext.REGULAR);
+            gpu.textMid(name, x, fy + 14, 12.5f, Ui.TEXT, GpuContext.REGULAR);
+            float nameW = gpu.textWidth(name, 12.5f, GpuContext.REGULAR);
+            if (!phone.getKey().equals(phone.getValue()))
+                gpu.textMid(gpu.ellipsize(phone.getKey(), w - nameW - 110, 11.5f, GpuContext.REGULAR), x + nameW + 8, fy + 14, 11.5f, Ui.TEXT_4, GpuContext.REGULAR);
+            float fw = gpu.textWidth("Forget", 12, GpuContext.MEDIUM) + 24;
+            String address = phone.getKey(), phoneName = phone.getValue();
+            ui.button("phone.trusted.forget." + address, "Forget", x + w - fw, fy, fw, 26, false, true, () -> {
+                remote.forgetPhone(address);
+                toast("“" + phoneName + "” will notify you again when it watches this laptop", OK);
+            });
+            fy += 30;
+        }
     }
 
     /** While a phone watches or controls this laptop: a pill at the top of the canvas with Stop, which also turns the switch off. */
@@ -738,9 +770,12 @@ final class Overlays {
         if (t < .01f) return;
         if (shown) ui.wake(ui.time + 1); // control fades after ten quiet seconds
         GpuContext gpu = app.gpu;
-        String text = share != null && share.control() ? "Phone has control" : "Phone is watching";
+        String untrusted = remote == null ? null : remote.untrustedPhone();
+        String who = untrusted != null ? remote.phoneLabel(untrusted) : "Phone";
+        String text = who + (share != null && share.control() ? " has control" : " is watching");
         float textW = gpu.textWidth(text, 12, GpuContext.MEDIUM), stopW = gpu.textWidth("Stop", 12, GpuContext.MEDIUM) + 22;
-        float h = 34, w = 12 + 16 + 8 + textW + 12 + stopW + 4;
+        float trustW = untrusted != null ? gpu.textWidth("Trust", 12, GpuContext.MEDIUM) + 22 : 0;
+        float h = 34, w = 12 + 16 + 8 + textW + 12 + (trustW > 0 ? trustW + 4 : 0) + stopW + 4;
         float x = app.canvas.centerX() - w / 2, y = app.canvas.top() + 12 - (1 - Ui.easeOut(t)) * 10;
         gpu.pushOpacity(t);
         ui.shadow(x, y, w, h, 17, 14, .35f);
@@ -756,6 +791,19 @@ final class Overlays {
         float hover = ui.ease("hover." + stopId, ui.hover(stopId));
         Render2D.fillRound(gpu, sx, sy, stopW, h - 8, 13, Ui.mix(0xff333333, 0xff3d3d3d, hover));
         gpu.textMid("Stop", sx + 11, y + h / 2, 12, Ui.TEXT, GpuContext.MEDIUM);
+        if (trustW > 0) {
+            // Trust: this phone stops sending desktop notifications (the pill still shows it).
+            float tx = sx - 4 - trustW;
+            String trustId = "screen.pill.trust";
+            if (shown) ui.region(trustId, tx, sy, trustW, h - 8, Ui.CURSOR_HAND, () -> {
+                String name = remote.phoneLabel(untrusted);
+                remote.trustPhone(untrusted);
+                toast("Trusted “" + name + "”: it won't notify you again", OK);
+            });
+            float trustHover = ui.ease("hover." + trustId, ui.hover(trustId));
+            Render2D.fillRound(gpu, tx, sy, trustW, h - 8, 13, Ui.mix(0xff2a2a2a, 0xff353535, trustHover));
+            gpu.textMid("Trust", tx + 11, y + h / 2, 12, Ui.TEXT_2, GpuContext.MEDIUM);
+        }
         gpu.popOpacity();
     }
 

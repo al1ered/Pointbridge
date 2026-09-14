@@ -236,21 +236,33 @@ The phone can watch the laptop's screen live and drive its mouse and keyboard.
   *Connect phone* dialog; it persists as `screen=true`. While off, every endpoint below answers `403`.
   *Reset pairing* keeps the switch but, like everything else, needs the new token.
 - **Capture.** Pointbridge's own capture, not OBS: the desktop portal's screen cast (PipeWire), the
-  cursor drawn into the picture, encoded with GStreamer (NVENC when there is an NVIDIA GPU, else x264).
+  cursor drawn into the picture, encoded with GStreamer. The cast is read from shared memory when the
+  compositor offers it, else from DMA-BUF buffers imported with OpenGL (niri offers only those; the
+  multi-plane CCS layouts are skipped), scaled on the GPU. The encoder is VA-API on the integrated GPU when
+  present, else NVENC, else x264. Frames go to the encoder at a steady rate, the newest one repeated while the
+  screen is still (such compositors only send a frame when something changes). The helper remembers the
+  source that last worked, and moves one that crashed to the end. It never renders through PRIME offload.
   The portal asks once, at the laptop, when the user clicks *Set up screen sharing* in the same dialog;
   the permission is kept (a restore token in `~/.local/state/pointbridge/`, owner-only, shared by every
   project), so later sessions start unattended. It never touches OBS or its settings.
-- **Indicator.** While a phone watches, the desktop shows a *Phone is watching* pill with *Stop*
-  (*Phone has control* once input has arrived), and posts one desktop notification per session. *Stop*
-  ends every stream and turns the switch off, so a phone can't simply reconnect.
+- **Indicator.** While a phone watches, the desktop shows a *… is watching* pill with *Stop*
+  (*… has control* once input has arrived). *Stop* ends every stream and turns the switch off, so a phone
+  can't simply reconnect.
+- **Notifications.** Phones are told apart by address and named from Tailscale (`tailscale whois`). A phone's
+  session lasts while it has a stream or input open and for 60 s after, so retries and reconnects stay one
+  session. Each session posts one desktop notification, a phone at most one every 30 minutes. The
+  notification and the pill offer *Trust*: a trusted phone never notifies again (the pill still shows it).
+  Trusted phones are kept in `remote.properties` as `trusted.<address>=<name>` and listed in *Connect phone*
+  with *Forget*. *Reset pairing* forgets them all.
 - **Lock screen.** Input works while the laptop is locked, so the phone can unlock it.
 
 ### Snapshot
 The snapshot gains `"screen": {"enabled": false, "ready": false, "live": false, "viewers": 0,
-"control": false, "width": 3840, "height": 2400, "reason": null}`. `enabled` is the switch; `ready` means
+"control": false, "width": 3840, "height": 2400, "pointerSpeed": "normal", "reason": null}`. `enabled` is the switch; `ready` means
 set up and the tools are installed; `live` that a stream is running; `control` that input arrived in the
 last 10 s; `width`/`height` the captured screen in pixels (0 before the first setup); `reason` says why it
-isn't ready (for the phone to show), else `null`.
+isn't ready (for the phone to show), else `null`; `pointerSpeed` is the desktop's *Pointer speed*
+setting (`slow`, `normal` or `fast`).
 
 ### `GET /v1/screen/stream`
 `200 video/h264`, chunked: a raw H.264 Annex-B elementary stream (Baseline or Main, no B-frames), one access
@@ -269,7 +281,7 @@ JSON count as skipped). Events:
 
 | event | does |
 |---|---|
-| `{"t":"stick","x":0.4,"y":-1}` | joystick deflection, each −1..1 (y down). The pointer glides at a speed that grows with the square of the deflection, up to about 2400 px/s, integrated on the laptop at its refresh rate so it moves smoothly whatever the network does. It stops 300 ms after the last `stick` event, so resend it every 100 ms while held; `x:0,y:0` stops at once |
+| `{"t":"stick","x":0.4,"y":-1,"speed":1}` | joystick deflection, each −1..1 (y down). The pointer glides at a speed that grows with the deflection to the power 2.5, up to the *Pointer speed* setting's top speed (Slow 450, Normal 900, Fast 1800 px/s, before the desktop's pointer acceleration), times the optional `speed` factor (0.25–4, default 1, for a slider on the phone). It's integrated on the laptop at its refresh rate, so it moves smoothly whatever the network does. It stops 300 ms after the last `stick` event, so resend it every 100 ms while held; `x:0,y:0` stops at once |
 | `{"t":"move","dx":12.5,"dy":-3}` | relative pointer movement in screen pixels (fractions carry over). Like the stick, it goes through the laptop's pointer acceleration, so distances are approximate |
 | `{"t":"to","x":0.5,"y":0.25}` | puts the pointer at that fraction of the captured screen (tap to place) |
 | `{"t":"wheel","dx":0,"dy":1.5}` | scrolls by wheel notches, fractions allowed (sent as high-resolution wheel events). `dy>0` scrolls the content down, as rolling a wheel toward you does; `dx>0` scrolls right |
