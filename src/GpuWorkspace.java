@@ -1,0 +1,2325 @@
+import org.lwjgl.glfw.*;
+import org.lwjgl.opengl.GL;
+
+import javax.imageio.ImageIO;
+import javax.swing.*;
+import java.awt.geom.Point2D;
+import java.awt.image.BufferedImage;
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
+import static org.lwjgl.glfw.GLFW.*;
+import static org.lwjgl.opengl.GL33C.*;
+
+/**
+ * Native GLFW shell matching the heavywip2 layout: icon rail, project tree, centre view (team
+ * bubbles or code), live activity and chats. Owns the team state, the render loop and the
+ * callbacks the execution engine uses. Rendering is event-driven and switches to vsynced
+ * continuous frames only while something animates.
+ */
+final class GpuWorkspace {
+    enum Center { TEAM, CODE }
+
+    record LogLine(String agentId, String text, double born) {}
+
+    /** One thing an agent did: kind is message, think, read, search, edit, command, task, report, handoff or error. */
+    record Activity(String agentId, String kind, String detail, String path, long at, double born) {}
+
+    /**
+     * This project's workspace in the data folder (team, bubbles, chats, attachments, run folders; see {@link ProjectStore}).
+     * Changes when another project opens. A throwaway folder for the smoke render and demos.
+     */
+    volatile Path storage;
+    /** The data folder (see {@link ProjectStore}); null for the smoke render and demos, which keep nothing. */
+    ProjectStore store;
+    /** Projects Pointbridge has opened or found (REMOTE.md, Projects). */
+    Projects projects;
+    /** Code that follows the open project (the symbol index, for one); called after every switch with the new root. */
+    final List<java.util.function.Consumer<Path>> projectListeners = new ArrayList<>();
+    /** Live activity and output of projects switched away from this session, by project id, restored on return. */
+    private final Map<String, List<Object>[]> histories = new HashMap<>();
+    /** What the start-up migration from the old .pointbridge did, toasted once the window exists. */
+    private String migrationNote;
+    List<Team.Agent> agents;
+    final BubbleLayout layout = new BubbleLayout();
+    final LinkedHashSet<String> selection = new LinkedHashSet<>();
+    /** Per-agent run state: Thinking, Discussing, Working, Delegated, Waiting, Done, Failed, Stopped. */
+    final Map<String, String> statuses = new HashMap<>();
+    final Map<String, String> doing = new HashMap<>();
+    final Map<String, Double> statusChanged = new HashMap<>();
+    final ConcurrentLinkedQueue<Runnable> pending = new ConcurrentLinkedQueue<>();
+    final List<LogLine> log = new ArrayList<>();
+    final List<Activity> activity = new ArrayList<>();
+    final Conversations conversations = new Conversations();
+    String selected, repo = Path.of("").toAbsolutePath().toString(), status = "Ready";
+    boolean busy, unsaved;
+    double runStarted;
+    /** Folder the current or last team run worked in (a worktree when runs are isolated). */
+    Path runDir;
+    boolean runIsolated;
+    Execution execution;
+    Center center = Center.TEAM;
+
+    long window;
+    GpuContext gpu;
+    Icons icons;
+    Ui ui;
+    int logo;
+    CanvasView canvas;
+    CodeView code;
+    ProjectPanel project;
+    LivePanel live;
+    ChatPanel chat;
+    Overlays overlays;
+    /** The phone remote (REMOTE.md); null until the window exists. */
+    RemoteServer remote;
+    /** Files in chats (see {@link Attachments}): the workspace's attachments folder, or a throwaway folder for the smoke render and demos. */
+    Attachments attachments;
+    /** Builds of the open project (see {@link BuildRunner}); follows {@code repo}. */
+    BuildRunner builds;
+    BuildPanel buildPanel;
+    AttachmentImages images;
+    AttachmentViewer viewer;
+    private double attachmentsCleanedAt;
+
+    float zoom = 1;
+    boolean reducedMotion;
+    /** Team runs work in a fresh git worktree (true) or directly in the project folder. */
+    boolean isolateRuns = true;
+    /** Discussion rounds per bubble meeting before the lead decides. */
+    int discussionRounds = 1;
+    /** Team canvas backdrop: LiquidGlass.BACKDROP_GRAVITY (default), BACKDROP_SMOKE, BACKDROP_GRAIN, BACKDROP_CONTOURS or BACKDROP_PLAIN. */
+    int backdrop = LiquidGlass.BACKDROP_GRAVITY;
+    /** When frames are drawn (see FramePacer); its cap is the Settings frame-rate choice. */
+    final FramePacer pacer = new FramePacer();
+    /** The saved GPU choice (GpuChoice), applied at the next start. */
+    String gpuChoice = GpuChoice.INTEGRATED;
+    /** The OpenGL renderer actually drawing, for Settings. */
+    String renderer = "";
+    private WindowVisibility visibility;
+
+    /** Interface sound level: Sounds.OFF, QUIET or NORMAL. */
+    int sounds = Sounds.NORMAL;
+
+    private float windowScale = 1, forcedScale;
+    private boolean dirty = true, chatsDirty;
+    private double chatsSavedAt;
+    private final boolean smoke;
+    /** Team, chats and settings are read from and written to {@link #store}: not for the smoke render or demos. */
+    private final boolean persist;
+    /**
+     * POINTBRIDGE_DEMO=menu: a visible window with the demo team (nothing is saved) that opens and closes bubble
+     * context menus on a timer, for screen recordings.
+     */
+    private final boolean demo = List.of("menu", "tour", "remote").contains(String.valueOf(System.getenv("POINTBRIDGE_DEMO")));
+    /**
+     * POINTBRIDGE_DEMO=remote: the demo team, chats and activity with the phone remote on loopback (token from
+     * POINTBRIDGE_REMOTE_TOKEN, default demo-token) and a simulated run instead of agent CLIs; nothing is saved.
+     */
+    private final boolean remoteDemo = "remote".equals(System.getenv("POINTBRIDGE_DEMO"));
+    private DemoTour.SimulatedRun simulated;
+    /** POINTBRIDGE_DEMO=tour: the scripted walkthrough of every panel and transition (see DemoTour). */
+    private DemoTour tour;
+    private double demoStart = -1;
+    private final Map<String, String> outputPartial = new HashMap<>();
+    private final boolean debugScale = System.getenv("POINTBRIDGE_DEBUG_SCALE") != null;
+    /** A shortcut key that opened a dialog must not also type its character into the new field. */
+    private boolean swallowChar;
+    private float appliedLimitScale;
+    private String lastSizeKey = "";
+
+    GpuWorkspace(boolean smoke) { this(smoke, null, null); }
+
+    /**
+     * A workspace on {@code dataFolder} opened at {@code project}. Tests pass both to get saving and switching with the
+     * smoke render's rules; the app passes neither: the data folder comes from {@link ProjectStore#resolveRoot}, the old
+     * .pointbridge in the launch folder is migrated once, and the last opened project opens again.
+     */
+    GpuWorkspace(boolean smoke, ProjectStore dataFolder, Path project) {
+        this.smoke = smoke;
+        Map<String, String> env = System.getenv();
+        store = dataFolder != null ? dataFolder : !smoke && !demo ? new ProjectStore(ProjectStore.resolveRoot(env)) : null;
+        persist = store != null && !demo;
+        projects = new Projects(persist ? store.indexFile() : null, ProjectStore.home(env));
+        Path start = project;
+        if (dataFolder == null && persist) {
+            migrateLegacy();
+            String chosen = env.get("POINTBRIDGE_PROJECT");
+            if (chosen != null && !chosen.isBlank() && Files.isDirectory(Path.of(chosen))) start = Path.of(chosen);
+            else start = projects.lastOpened();
+        }
+        if (start == null) start = Path.of("");
+        repo = start.toAbsolutePath().normalize().toString();
+        storage = persist ? workspaceOrTemporary(projectPath()) : temporaryStore();
+        attachments = new Attachments(persist ? storage.resolve("attachments") : temporaryStore());
+        builds = new BuildRunner(projectPath(), smoke || demo ? null : Builds.stateDir(System.getenv()), new BuildRunner.Host() {
+            public void post(Runnable task) { GpuWorkspace.this.post(task); }
+            public void finished(BuildRunner.Result result, BuildRunner.Run run) { buildFinished(result, run); }
+        });
+        // The smoke render and the phone demo have no real build: shell commands print Gradle-like output instead.
+        if (smoke || remoteDemo) builds.useFixed(BuildRunner.demoConfigs());
+        if (!persist) {
+            demoState();
+        } else {
+            loadWorkspace();
+            projects.opened(projectPath(), System.currentTimeMillis());
+        }
+        selected = head().id();
+        selection.add(selected);
+        if (persist && dataFolder == null) discoverProjects();
+    }
+
+    /** The project's workspace, created if needed; a throwaway folder when the data folder can't be written. */
+    private Path workspaceOrTemporary(Path project) {
+        try {
+            return store.ensureWorkspace(project);
+        } catch (IOException e) {
+            migrationNote = "Couldn't use the data folder " + store.root + " (" + e.getMessage() + "): nothing will be saved this session.";
+            return temporaryStore();
+        }
+    }
+
+    /** Copies the old layout (.pointbridge in the launch folder) into the data folder, once; see {@link ProjectStore#migrate}. */
+    private void migrateLegacy() {
+        Path launch = Path.of("").toAbsolutePath().normalize();
+        try {
+            ProjectStore.Migration m = store.migrate(launch.resolve(".pointbridge"), launch);
+            if (m.note() != null) {
+                System.err.println("Pointbridge: " + m.note());
+                if (m.changed()) migrationNote = "Moved this project's team and chats to " + store.root;
+            }
+        } catch (IOException | RuntimeException e) {
+            System.err.println("Pointbridge: could not migrate " + launch.resolve(".pointbridge") + ": " + e);
+            migrationNote = "Couldn't move the old .pointbridge folder: " + e.getMessage();
+        }
+    }
+
+    /** Finds project folders under the usual roots off the UI thread, then adds them to the index. */
+    private void discoverProjects() {
+        Projects index = projects;
+        Thread.ofVirtual().name("pointbridge-projects").start(() -> {
+            List<Path> found = Projects.discover(index.home());
+            post(() -> { if (projects == index) index.setDiscovered(found); });
+        });
+    }
+
+    /** Reads this workspace's team, bubbles and chats (a missing team is the default one, as on a fresh install). */
+    private void loadWorkspace() {
+        layout.clear();
+        try {
+            agents = Team.load(storage.resolve("team.properties"));
+            layout.load(storage.resolve("bubbles.properties"), agents);
+        } catch (Exception e) {
+            agents = Team.defaults();
+            layout.clear();
+            layout.seed(agents);
+            status = e.getMessage();
+        }
+        agents = layout.syncAgents(agents);
+        conversations.clear();
+        conversations.load(storage.resolve("chats"));
+    }
+
+    /** Writes the team, bubbles and chats of the open project. Throws when something couldn't be saved. */
+    private void saveWorkspace() throws IOException {
+        if (!persist) return;
+        agents = layout.syncAgents(agents);
+        Team.save(storage.resolve("team.properties"), agents);
+        layout.save(storage.resolve("bubbles.properties"));
+        unsaved = false;
+        Set<String> valid = new HashSet<>();
+        agents.forEach(a -> valid.add(Conversations.agentKey(a.id())));
+        layout.bubbles.forEach(b -> valid.add(Conversations.bubbleKey(b.id)));
+        conversations.retain(valid);
+        conversations.save(storage.resolve("chats"));
+        chatsDirty = false;
+    }
+
+    /** Why the open project can't change right now, or null. */
+    String projectSwitchRefusal() {
+        if (busy || (execution != null && execution.busy())) return "A team run is in progress. Stop it or wait for it to finish before switching projects.";
+        if (builds != null && builds.busy()) return "A build is running. Stop it or wait for it to finish before switching projects.";
+        if (code != null && code.hasUnsaved()) return "Save or close your edited files before switching projects.";
+        return null;
+    }
+
+    /**
+     * Opens {@code folder} as the project: saves this project's workspace, loads (or creates) the other's, and points the
+     * tree, code view, Live panel, builds, attachments and phones at it. The one path for the Project menu, Open folder…
+     * and the phone. Returns null when it opened (or was already open), else why not (also shown as a toast).
+     */
+    String openProject(Path folder) {
+        Path target = folder.toAbsolutePath().normalize();
+        String refused = !Files.isDirectory(target) ? "“" + target + "” isn't a folder." : null;
+        if (refused == null && target.equals(projectPath())) {
+            if (overlays != null) overlays.toast(target.getFileName() + " is already open", Overlays.INFO);
+            return null;
+        }
+        if (refused == null) refused = projectSwitchRefusal();
+        if (refused == null && persist) {
+            try {
+                saveWorkspace();
+            } catch (IOException | RuntimeException e) {
+                refused = "Couldn't save this project, so it stays open: " + e.getMessage();
+            }
+        }
+        Path next = null;
+        if (refused == null && persist) {
+            try {
+                next = store.ensureWorkspace(target);
+            } catch (IOException e) {
+                refused = "Couldn't create a workspace for " + target.getFileName() + " in " + store.root + ": " + e.getMessage();
+            }
+        }
+        if (refused != null) {
+            if (overlays != null) overlays.toast(refused, Overlays.WARN);
+            return refused;
+        }
+
+        String leaving = ProjectStore.id(projectPath());
+        @SuppressWarnings("unchecked") List<Object>[] history = new List[]{new ArrayList<Object>(activity), new ArrayList<Object>(log)};
+        histories.put(leaving, history);
+        repo = target.toString();
+        if (persist) {
+            storage = next;
+            attachments = new Attachments(storage.resolve("attachments"));
+            loadWorkspace();
+        }
+        unsaved = false;
+        statuses.clear();
+        doing.clear();
+        statusChanged.clear();
+        runDir = null;
+        runIsolated = false;
+        status = "Ready";
+        activity.clear();
+        log.clear();
+        outputPartial.clear();
+        List<Object>[] back = histories.remove(ProjectStore.id(target));
+        if (back != null) {
+            for (Object o : back[0]) activity.add((Activity) o);
+            for (Object o : back[1]) log.add((LogLine) o);
+        }
+        selection.clear();
+        selected = head().id();
+        selection.add(selected);
+        projects.opened(target, System.currentTimeMillis());
+        if (overlays != null && ui != null) {
+            // A dialog or menu of the old project (an agent editor, say) must not apply to the new one.
+            overlays.closeMenu();
+            overlays.closeNow();
+        }
+        if (viewer != null) viewer.close();
+        if (code != null) code.closeAll();
+        if (chat != null) chat.reset();
+        if (canvas != null) canvas.projectChanged();
+        if (project != null) project.projectChanged();
+        if (builds != null) builds.projectChanged(target);
+        SymbolIndex.projectChanged(target);
+        for (var listener : List.copyOf(projectListeners)) listener.accept(target);
+        if (remote != null) remote.projectChanged();
+        center = Center.TEAM;
+        if (overlays != null) overlays.toast("Opened " + target.getFileName(), Overlays.OK);
+        dirty = true;
+        return null;
+    }
+
+    /** A folder that nothing keeps (attachments, or the workspace of the smoke render and demos): deleted when the JVM exits. */
+    private static Path temporaryStore() {
+        try {
+            Path dir = Files.createTempDirectory("pointbridge-attachments-");
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> Attachments.deleteTree(dir)));
+            return dir;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    // ── Window and loop ───────────────────────────────────────────────────
+
+    void run() throws Exception {
+        GLFWErrorCallback error = GLFWErrorCallback.createPrint(System.err);
+        error.set();
+        if (!glfwInit()) throw new IllegalStateException("GLFW could not initialize the desktop display.");
+        try {
+            loadSettings();
+            glfwDefaultWindowHints();
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+            glfwWindowHint(GLFW_VISIBLE, smoke ? GLFW_FALSE : GLFW_TRUE);
+            glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
+            glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_TRUE);
+            glfwWindowHintString(GLFW_WAYLAND_APP_ID, "pointbridge");
+            glfwWindowHintString(GLFW_X11_CLASS_NAME, "pointbridge");
+            glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "pointbridge");
+            int width = 1440, height = 900;
+            if (smoke) {
+                forcedScale = 2;
+                try { forcedScale = Ui.clamp(Float.parseFloat(System.getenv().getOrDefault("POINTBRIDGE_SMOKE_SCALE", "2")), 1, 3); } catch (NumberFormatException ignored) { }
+                width = Math.round(1440 * forcedScale);
+                height = Math.round(900 * forcedScale);
+            } else {
+                long monitor = glfwGetPrimaryMonitor();
+                if (monitor != 0) {
+                    int[] ax = new int[1], ay = new int[1], aw = new int[1], ah = new int[1];
+                    glfwGetMonitorWorkarea(monitor, ax, ay, aw, ah);
+                    if (aw[0] > 0) width = Math.min(width, aw[0] - 60);
+                    if (ah[0] > 0) height = Math.min(height, ah[0] - 60);
+                }
+            }
+            window = glfwCreateWindow(width, height, "Pointbridge", 0, 0);
+            if (window == 0) throw new IllegalStateException("OpenGL 3.3 window creation failed.");
+            glfwMakeContextCurrent(window);
+            GL.createCapabilities();
+            renderer = String.valueOf(glGetString(GL_RENDERER));
+            glfwSwapInterval(1);
+
+            gpu = new GpuContext();
+            icons = new Icons(gpu);
+            ui = new Ui(gpu, icons);
+            ui.window = window;
+            ui.instant = smoke || reducedMotion;
+            canvas = new CanvasView(this);
+            code = new CodeView(this);
+            project = new ProjectPanel(this);
+            live = new LivePanel(this);
+            buildPanel = new BuildPanel(this);
+            chat = new ChatPanel(this);
+            images = new AttachmentImages(this);
+            images.synchronous = smoke;
+            viewer = new AttachmentViewer(this);
+            overlays = new Overlays(this);
+            execution = new TeamRunner(this);
+            if (smoke) remote = new RemoteServer(this, null, new RemoteServer.Options(false, false, false, "smoke-preview-token-4Vq9", RemoteServer.DEFAULT_PORT,
+                    List.of("100.101.102.103", "pointbridge-pc.tail4f2a.ts.net"), null));
+            else if (remoteDemo) { remote = RemoteServer.demo(this); startRemoteDemo(); }
+            // Recording demos keep nothing and never read the real pairing: their server stays off.
+            else remote = persist ? new RemoteServer(this, store.remoteFile(), RemoteServer.Options.normal())
+                    : new RemoteServer(this, null, new RemoteServer.Options(false, true, true, null, RemoteServer.DEFAULT_PORT, null, null));
+            remote.start();
+            if (migrationNote != null) overlays.toast(migrationNote, migrationNote.startsWith("Couldn't") ? Overlays.ERROR : Overlays.INFO);
+            if (!smoke) {
+                Sounds.setLevel(sounds);
+                Sounds.init();
+            }
+            if (!smoke && "tour".equals(System.getenv("POINTBRIDGE_DEMO"))) startTour();
+            loadLogo();
+            installCallbacks();
+            project.refresh();
+
+            if (smoke) {
+                String record = System.getenv("POINTBRIDGE_RECORD");
+                if (record != null && !record.isBlank()) recordMenuDemo(Path.of(record));
+                else runSmoke();
+                return;
+            }
+            attachmentsCleanedAt = glfwGetTime() - 3600 + 60; // first sweep a minute after start, then hourly
+            pacer.displayHz = displayRefresh();
+            visibility = new WindowVisibility(() -> { dirty = true; glfwPostEmptyEvent(); });
+            visibility.start();
+            while (!glfwWindowShouldClose(window)) {
+                Runnable task;
+                while ((task = pending.poll()) != null) { task.run(); dirty = true; }
+                foldSoloThreads();
+                double now = glfwGetTime();
+                if (tour != null) { tour.tick(now); if (!tour.finished()) dirty = true; }
+                else if (simulated != null) { if (simulated.busy()) { simulated.tick(now); dirty = true; } }
+                else if (demo) demoStep(now);
+                pacer.focused = glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE;
+                pacer.visible = glfwGetWindowAttrib(window, GLFW_ICONIFIED) != GLFW_TRUE && visibility.visible();
+                FramePacer.Reason reason = FramePacer.reason(dirty, ui.animating || (tour != null && !tour.finished()), now >= ui.wakeAt);
+                double due = pacer.due(reason, now);
+                if (reason != FramePacer.Reason.NONE && now >= due) {
+                    dirty = false;
+                    render(now);
+                    glfwSwapBuffers(window);
+                    pacer.rendered(now, reason);
+                    reason = FramePacer.reason(false, ui.animating || (tour != null && !tour.finished()), glfwGetTime() >= ui.wakeAt);
+                    due = pacer.due(reason, now);
+                }
+                builds.projectChanged(projectPath());
+                boolean teamBusy = execution.busy();
+                if (teamRunWasBusy && !teamBusy) buildAfterRun();
+                teamRunWasBusy = teamBusy;
+                remote.tick();
+                if (chatsDirty && now - chatsSavedAt > 2) saveChats();
+                if (!demo && now - attachmentsCleanedAt > 3600) cleanAttachments(now);
+                double t = glfwGetTime();
+                // Idle: until an event, a timer (a wake-up, a save, the remote's tick) or the next paced frame, whichever
+                // is first. A window nobody can see ignores wake-ups and waits for events or its visibility to change.
+                double wait = Math.min(chatsDirty ? .5 : 1, remote.idleWait());
+                if (!pending.isEmpty()) wait = 0;
+                else if (reason == FramePacer.Reason.AMBIENT) wait = Math.min(wait, Math.max(ui.wakeAt, due) - t);
+                else if (reason != FramePacer.Reason.NONE && Double.isFinite(due)) wait = Math.min(wait, due - t);
+                else if (pacer.visible && reason == FramePacer.Reason.NONE) wait = Math.min(wait, ui.wakeAt - t);
+                if (wait <= 0) glfwPollEvents();
+                else glfwWaitEventsTimeout(Math.max(.0005, wait));
+            }
+        } finally {
+            if (visibility != null) visibility.close();
+            if (execution != null && execution.busy()) execution.stop();
+            if (chatsDirty) saveChats();
+            if (remote != null) remote.close();
+            if (ui != null) ui.destroyCursors();
+            if (icons != null) icons.close();
+            if (images != null) images.close();
+            if (canvas != null) canvas.close();
+            Sounds.close();
+            if (gpu != null) {
+                if (logo != 0) glDeleteTextures(logo);
+                gpu.close();
+            }
+            if (window != 0) {
+                Callbacks.glfwFreeCallbacks(window);
+                glfwDestroyWindow(window);
+            }
+            glfwTerminate();
+            error.free();
+        }
+    }
+
+    private void installCallbacks() {
+        glfwSetFramebufferSizeCallback(window, (win, x, y) -> dirty = true);
+        glfwSetWindowRefreshCallback(window, win -> dirty = true);
+        glfwSetWindowContentScaleCallback(window, (win, x, y) -> { dirty = true; pacer.displayHz = displayRefresh(); });
+        glfwSetWindowFocusCallback(window, (win, focused) -> { dirty = true; if (focused) { pacer.input(glfwGetTime()); project.refresh(); } });
+        glfwSetCursorPosCallback(window, (win, x, y) -> {
+            pacer.input(glfwGetTime());
+            ui.mx = (float) x / windowScale;
+            ui.my = (float) y / windowScale;
+            if (ui.pressed != null) {
+                if (ui.pressed.equals("canvas")) canvas.drag();
+                else if (ui.pressed.equals("code")) code.drag();
+                else if (ui.pressed.equals("viewer.image")) viewer.drag();
+                else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
+            }
+            dirty = true;
+        });
+        glfwSetDropCallback(window, (win, count, names) -> {
+            List<Path> paths = new ArrayList<>();
+            for (int i = 0; i < count; i++) paths.add(Path.of(GLFWDropCallback.getName(names, i)));
+            post(() -> { if (!viewer.isOpen()) chat.dropFiles(paths); });
+        });
+        glfwSetMouseButtonCallback(window, (win, button, action, mods) -> { pacer.input(glfwGetTime()); mouse(button, action, mods); });
+        glfwSetScrollCallback(window, (win, x, y) -> { pacer.input(glfwGetTime()); scroll(y); });
+        glfwSetCharCallback(window, (win, codepoint) -> {
+            pacer.input(glfwGetTime());
+            if (swallowChar) { swallowChar = false; return; }
+            if ("code".equals(ui.focus) && overlays != null && !overlays.blocking()) { if (code.character(codepoint)) dirty = true; return; }
+            if (ui.character(codepoint)) dirty = true;
+        });
+        glfwSetKeyCallback(window, (win, key, scan, action, mods) -> { pacer.input(glfwGetTime()); key(key, action, mods); });
+        glfwSetWindowCloseCallback(window, win -> { if (execution.busy()) execution.stop(); });
+    }
+
+    /** The refresh rate of the monitor the window is on (Wayland reports it per output), 60 when unknown. */
+    private double displayRefresh() {
+        long monitor = glfwGetWindowMonitor(window);
+        if (monitor == 0) monitor = glfwGetPrimaryMonitor();
+        if (monitor != 0) {
+            GLFWVidMode mode = glfwGetVideoMode(monitor);
+            if (mode != null && mode.refreshRate() > 1) return mode.refreshRate();
+        }
+        return 60;
+    }
+
+    /** Whether the canvas's ambient drift may move now: the window is in sight, focused and in use, or something works. */
+    boolean ambientMotion() {
+        return pacer.ambientAllowed(ui.time, busy || builds.busy() || (tour != null && !tour.finished()) || (simulated != null && simulated.busy()));
+    }
+
+    private void loadLogo() {
+        Path file = Assets.root().getParent().resolve("logo.png");
+        if (!Files.exists(file)) file = Path.of("logo.png");
+        try {
+            if (Files.exists(file)) logo = gpu.texture(ImageIO.read(file.toFile()), true, 1);
+            if (logo != 0 && glfwGetPlatform() == GLFW_PLATFORM_X11) {
+                BufferedImage image = ImageIO.read(file.toFile());
+                try (GLFWImage.Buffer icons = GLFWImage.malloc(1)) {
+                    ByteBuffer pixels = org.lwjgl.BufferUtils.createByteBuffer(image.getWidth() * image.getHeight() * 4);
+                    for (int y = 0; y < image.getHeight(); y++)
+                        for (int x = 0; x < image.getWidth(); x++) {
+                            int c = image.getRGB(x, y);
+                            pixels.put((byte) (c >> 16)).put((byte) (c >> 8)).put((byte) c).put((byte) (c >>> 24));
+                        }
+                    pixels.flip();
+                    icons.position(0).width(image.getWidth()).height(image.getHeight()).pixels(pixels);
+                    glfwSetWindowIcon(window, icons);
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Pointbridge: could not load logo: " + e.getMessage());
+        }
+    }
+
+    private void render(double now) {
+        int[] fw = new int[1], fh = new int[1], ww = new int[1], wh = new int[1];
+        float[] cs = new float[1], ignored = new float[1];
+        glfwGetFramebufferSize(window, fw, fh);
+        glfwGetWindowSize(window, ww, wh);
+        glfwGetWindowContentScale(window, cs, ignored);
+        if (ww[0] <= 0 || wh[0] <= 0 || fw[0] <= 0) return;
+        int platform = glfwGetPlatform();
+        boolean logical = platform == GLFW_PLATFORM_WAYLAND || platform == GLFW_PLATFORM_COCOA;
+        windowScale = forcedScale > 0 ? forcedScale : Ui.windowScale(logical, cs[0], zoom);
+        float pixelRatio = (float) fw[0] / ww[0];
+        String sizeKey = ww[0] + "x" + wh[0] + "/" + fw[0] + "x" + fh[0] + "/" + cs[0];
+        if (debugScale && !sizeKey.equals(lastSizeKey)) {
+            lastSizeKey = sizeKey;
+            System.err.printf("Pointbridge scale: platform=%s window=%dx%d framebuffer=%dx%d contentScale=%.2f windowScale=%.2f units=%.0fx%.0f px/unit=%.2f%n",
+                    logical ? "logical" : "pixel", ww[0], wh[0], fw[0], fh[0], cs[0], windowScale, ww[0] / windowScale, wh[0] / windowScale, pixelRatio * windowScale);
+        }
+        gpu.frame(fw[0], fh[0], pixelRatio * windowScale);
+        icons.beginFrame();
+        ui.begin(ww[0] / windowScale, wh[0] / windowScale, now);
+        if (windowScale != appliedLimitScale && !smoke) {
+            appliedLimitScale = windowScale;
+            glfwSetWindowSizeLimits(window, (int) (900 * windowScale), (int) (560 * windowScale), GLFW_DONT_CARE, GLFW_DONT_CARE);
+        }
+        busy = execution.busy();
+        draw();
+        ui.end();
+        gpu.flush();
+        int glError = glGetError();
+        if (glError != GL_NO_ERROR) throw new IllegalStateException("OpenGL error " + glError);
+    }
+
+    // ── Layout ────────────────────────────────────────────────────────────
+
+    private void draw() {
+        float w = ui.w, h = ui.h;
+        float rail = 44, top = 26, gap = 6, bottom = h - 6, right = w - 6;
+        float chatW = Ui.clamp(w * .28f, 300, 460), chatX = right - chatW;
+        float leftX = rail, leftW = Ui.clamp(w * .1f, 150, 230);
+        float centerX = leftX + leftW + gap, centerW = chatX - gap - centerX;
+        float centerH = Math.round((bottom - top) * .72f);
+        float liveY = top + centerH + gap;
+
+        drawRail(rail, top, bottom);
+        project.draw(leftX, top, leftW, centerH);
+        if (center == Center.TEAM) canvas.draw(centerX, top, centerW, centerH);
+        else code.draw(centerX, top, centerW, centerH);
+        drawCenterSwitch(centerX, top);
+        live.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
+        chat.draw(chatX, top, chatW, bottom - top);
+        if (center == Center.TEAM) canvas.drawOverlay();
+        viewer.draw();
+        overlays.draw();
+        if (tour != null) tour.draw(gpu, ui);
+    }
+
+    private void drawCenterSwitch(float x, float y) {
+        String[][] options = {{"Team", "ui/network"}, {"Code", "ui/braces"}};
+        ui.segmented("center.switch", options, center.ordinal(), x + 10, y + 8, 176, 28, i -> center = Center.values()[i]);
+    }
+
+    private void drawRail(float rail, float top, float bottom) {
+        float size = 20;
+        if (logo != 0) gpu.image(logo, (rail - size) / 2, 4, size, size, 0xfffefefe); // the logo is white: tint it with the theme's text
+        float bx = (rail - 30) / 2;
+        ui.iconButton("rail.add", "user-plus", bx, top + 2, 30, 16, "Add agent", () -> { center = Center.TEAM; canvas.addAgentAtCenter(); });
+        ui.iconButton("rail.group", "layers", bx, top + 36, 30, 16, "New bubble from selection\tG", this::groupSelection);
+        ui.iconButton("rail.fit", "scan", bx, top + 70, 30, 16, "Fit team to view\tF", () -> { center = Center.TEAM; canvas.fit(true); });
+        ui.iconButton("rail.save", "save", bx, top + 104, 30, 16, unsaved ? "Save team (unsaved)\tCtrl S" : "Save team\tCtrl S", this::save, false, unsaved ? Ui.AMBER : Ui.TEXT_2);
+        BuildRunner.Result lastBuild = builds.last();
+        Builds.Config nextBuild = builds.selected();
+        String buildTip = builds.busy() ? "Building “" + builds.running().config().name() + "”" : nextBuild == null ? "Build" : "Build “" + nextBuild.name() + "”\tCtrl B";
+        int buildColour = builds.busy() ? Ui.TEXT : lastBuild != null && !lastBuild.ok() && !lastBuild.stopped() ? Ui.mix(Ui.RED, Ui.TEXT_2, .3f) : Ui.TEXT_2;
+        ui.iconButton("rail.build", "hammer", bx, top + 138, 30, 16, buildTip, this::buildShortcut, builds.busy(), buildColour);
+        ui.iconButton("rail.phone", "smartphone", bx, bottom - 98, 30, 16, "Connect phone", overlays::phone);
+        ui.iconButton("rail.settings", "settings", bx, bottom - 64, 30, 16, "Settings", overlays::settings);
+        ui.iconButton("rail.help", "circle-help", bx, bottom - 30, 30, 16, "Shortcuts\t?", overlays::help);
+    }
+
+    // ── Input ─────────────────────────────────────────────────────────────
+
+    private void mouse(int button, int action, int mods) {
+        dirty = true;
+        if (action == GLFW_PRESS) {
+            if (button == GLFW_MOUSE_BUTTON_LEFT) {
+                String focusBefore = ui.focus;
+                Ui.Hit hit = ui.press();
+                String id = hit == null ? null : hit.id();
+                if ("code".equals(id)) {
+                    ui.focus("code");
+                    code.press(button, mods);
+                } else {
+                    if (Objects.equals(focusBefore, ui.focus) && (id == null || ui.input(id) == null)) ui.focus(null);
+                    if ("canvas".equals(id)) canvas.press(button, mods);
+                }
+            } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+                Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
+                if (overlays.menuOpen()) overlays.closeMenu();
+                else if (hit != null && hit.id().equals("canvas")) canvas.contextMenu();
+                else if (hit != null && hit.id().equals("code")) code.press(button, mods);
+            } else if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
+                Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
+                if (hit != null && hit.id().equals("canvas")) { ui.pressed = "canvas"; canvas.press(button, mods); }
+                else if (hit != null && hit.id().startsWith("code")) code.press(button, mods);
+            }
+        } else if (action == GLFW_RELEASE) {
+            if ("canvas".equals(ui.pressed)) canvas.release();
+            if ("code".equals(ui.pressed)) code.release();
+            if ("viewer.image".equals(ui.pressed)) viewer.release();
+            if (button == GLFW_MOUSE_BUTTON_LEFT) ui.release();
+            else if (button == GLFW_MOUSE_BUTTON_MIDDLE) ui.pressed = null;
+        }
+    }
+
+    private void scroll(double dy) {
+        dirty = true;
+        Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
+        if (hit == null) return;
+        String id = hit.id();
+        if (id.equals("canvas")) canvas.scroll(dy);
+        else if (id.startsWith("code")) code.scroll(dy);
+        else if (id.startsWith("tree")) project.scroll(dy);
+        else if (id.startsWith("live")) live.scroll(dy);
+        else if (id.startsWith("chat")) chat.scroll(dy);
+        else if (id.startsWith("parent.")) overlays.scrollChooser(dy);
+        else if (id.startsWith("projects.")) overlays.scrollProjects(dy);
+        else if (id.startsWith("viewer.")) viewer.scroll(dy);
+    }
+
+    private void key(int key, int action, int mods) {
+        if (action != GLFW_PRESS && action != GLFW_REPEAT) return;
+        dirty = true;
+        swallowChar = false;
+        boolean ctrl = (mods & GLFW_MOD_CONTROL) != 0, shift = (mods & GLFW_MOD_SHIFT) != 0;
+        if (ctrl && (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD)) { setZoom(zoom + .1f); return; }
+        if (ctrl && (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT)) { setZoom(zoom - .1f); return; }
+        if (ctrl && (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0)) { setZoom(1); return; }
+        if (overlays.key(key, mods)) return;
+        if (ctrl && !shift && key == GLFW_KEY_B && !viewer.isOpen()) { buildShortcut(); return; }
+        if (viewer.isOpen()) { viewer.key(key, mods); return; }
+        if ("code".equals(ui.focus)) {
+            if (code.key(key, mods)) return;
+            if (key == GLFW_KEY_ESCAPE) { ui.focus(null); return; }
+        }
+        if (ctrl && key == GLFW_KEY_S && center == Center.CODE && code.saveActive()) return;
+        if (ctrl && key == GLFW_KEY_S) { save(); return; }
+        if (ctrl && key == GLFW_KEY_TAB) { center = center == Center.TEAM ? Center.CODE : Center.TEAM; return; }
+        if (ui.focus != null && !"code".equals(ui.focus)) {
+            if (ui.focus.startsWith("composer") && ctrl && (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER)) { chat.send(); return; }
+            // A picture on the clipboard (no text) is attached instead of pasted.
+            if (ui.focus.startsWith("composer") && ctrl && key == GLFW_KEY_V && !smoke && glfwGetClipboardString(window) == null) { chat.pasteImage(); return; }
+            if (key == GLFW_KEY_ESCAPE) { ui.focus(null); return; }
+            if (BuildPanel.FIELD.equals(ui.focus) && (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER)) { buildPanel.runTyped(); return; }
+            ui.key(key, mods);
+            return;
+        }
+        if (center != Center.TEAM) return;
+        swallowChar = true;
+        switch (key) {
+            case GLFW_KEY_ESCAPE -> selection.clear();
+            case GLFW_KEY_E -> { if (selected != null) overlays.agentEditor(selected); }
+            case GLFW_KEY_F -> canvas.fit(true);
+            case GLFW_KEY_G -> groupSelection();
+            case GLFW_KEY_A -> { if (ctrl) { selection.clear(); agents.forEach(a -> selection.add(a.id())); } }
+            case GLFW_KEY_C -> { if (ctrl) copyAgents(false); else swallowChar = false; }
+            case GLFW_KEY_X -> { if (ctrl) copyAgents(true); else swallowChar = false; }
+            case GLFW_KEY_V -> { if (ctrl) pasteAgents(canvas.pastePoint(), canvas.pasteBubble()); else swallowChar = false; }
+            case GLFW_KEY_D -> { if (ctrl) duplicateAgents(); else swallowChar = false; }
+            case GLFW_KEY_DELETE, GLFW_KEY_BACKSPACE -> { if (selected != null && selection.size() == 1) removeAgent(selected); }
+            case GLFW_KEY_SLASH -> { if (shift) overlays.help(); }
+            case GLFW_KEY_ENTER, GLFW_KEY_KP_ENTER -> chat.focusComposer();
+            default -> swallowChar = false;
+        }
+    }
+
+    // ── Team queries ──────────────────────────────────────────────────────
+
+    Team.Agent agent(String id) {
+        if (id == null) return null;
+        return agents.stream().filter(a -> a.id().equals(id)).findFirst().orElse(null);
+    }
+
+    /** Lead of the main bubble — the agent that receives requests first. */
+    Team.Agent head() {
+        BubbleLayout.Bubble root = layout.root();
+        Team.Agent lead = root == null ? null : agent(layout.lead(root));
+        if (lead != null) return lead;
+        return agents.stream().filter(a -> a.parent().isEmpty()).findFirst().orElse(agents.getFirst());
+    }
+
+    void select(String id) { selected = id; }
+
+    /** What an agent is doing right now, for hover cards and chat headers (null when idle). */
+    String doing(String agentId) { return doing.get(agentId); }
+
+    // ── Team edits ────────────────────────────────────────────────────────
+
+    boolean editable() {
+        if (!busy) return true;
+        overlays.toast("Wait for the run to finish before editing the team.", Overlays.WARN);
+        return false;
+    }
+
+    /** Applies a team or bubble change, re-derives reporting lines and validates, reporting failures as a toast. */
+    boolean change(Runnable action, String success) {
+        if (!editable()) return false;
+        try {
+            action.run();
+            layout.reconcile(agents);
+            agents = layout.syncAgents(agents);
+            Team.validate(agents);
+            unsaved = true;
+            if (success != null) overlays.toast(success, Overlays.OK);
+            return true;
+        } catch (Exception e) {
+            overlays.toast(e.getMessage(), Overlays.ERROR);
+            return false;
+        }
+    }
+
+    /** Adds an agent to a bubble (or to a new bubble under the main one at {@code point}) and opens its editor. */
+    void addAgent(Point2D.Float point, BubbleLayout.Bubble into) {
+        if (!editable()) return;
+        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), "New agent", "claude", "", "Describe this agent's role.", head().id()), point, into);
+        if (id == null) return;
+        selected = id;
+        selection.clear();
+        selection.add(id);
+        overlays.agentEditor(id);
+    }
+
+    /**
+     * Adds a described agent from the phone, like addAgent but without the editor: into {@code bubbleId} beside its
+     * members, or into a new bubble beside the main one. Returns the new id, or null when refused (with a toast).
+     */
+    String addAgent(String bubbleId, String name, String provider, String model, String role, String effort, String args) {
+        if (!editable()) return null;
+        BubbleLayout.Bubble into = bubbleId == null ? null : layout.byId(bubbleId);
+        if (bubbleId != null && into == null) { overlays.toast("That bubble no longer exists.", Overlays.WARN); return null; }
+        BubbleLayout.Bubble near = into != null ? into : layout.root();
+        Point2D.Float at = new Point2D.Float(0, 0);
+        if (near != null) {
+            Point2D.Float anchor = layout.anchor(near);
+            float extent = TeamPhysics.estimatedExtent(near.members.size());
+            at = into != null ? new Point2D.Float(anchor.x + extent + 6, anchor.y) : new Point2D.Float(anchor.x + extent + 110, anchor.y + 40);
+        }
+        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), name, provider, model, role, head().id(), effort, args), at, into);
+        if (id != null) overlays.toast("Added " + name, Overlays.OK);
+        return id;
+    }
+
+    private String insertAgent(Team.Agent agent, Point2D.Float point, BubbleLayout.Bubble into) {
+        if (agents.size() >= 30) { overlays.toast("Teams are limited to 30 agents.", Overlays.WARN); return null; }
+        String id = agent.id();
+        agents.add(agent);
+        layout.positions.put(id, new Point2D.Float(point.x, point.y));
+        if (into != null) {
+            into.members.add(id);
+        } else {
+            BubbleLayout.Bubble root = layout.root();
+            layout.newBubble("New team", List.of(id), point.x, point.y, root == null ? "" : root.id);
+        }
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+        if (canvas != null && ui != null) canvas.born(id);
+        unsaved = true;
+        return id;
+    }
+
+    void addAgent(Point2D.Float point) { addAgent(point, null); }
+
+    // ── Copy and paste agents ─────────────────────────────────────────────
+
+    /** The last copy, used when the system clipboard can't be read (and always in the offscreen smoke render). */
+    private String lastCopiedAgents;
+
+    private void putClipboard(String text) {
+        lastCopiedAgents = text;
+        if (!smoke && window != 0) glfwSetClipboardString(window, text);
+    }
+
+    /** Clipboard text for pasting agents: the system clipboard, or the last copy when that can't be read. */
+    String clipboardAgents() {
+        String text = smoke || window == 0 ? null : glfwGetClipboardString(window);
+        return text != null ? text : lastCopiedAgents;
+    }
+
+    /** The selected agents in team order (or the one selected agent). */
+    private List<Team.Agent> selectedAgents() {
+        List<Team.Agent> out = new ArrayList<>();
+        for (Team.Agent a : agents) if (selection.contains(a.id())) out.add(a);
+        if (out.isEmpty() && agent(selected) != null) out.add(agent(selected));
+        return out;
+    }
+
+    /** Ctrl C / Ctrl X: the selected agents' settings and arrangement onto the clipboard; cutting also removes them. */
+    void copyAgents(boolean cut) {
+        List<Team.Agent> picked = selectedAgents();
+        if (picked.isEmpty()) { overlays.toast("Select agents to copy.", Overlays.INFO); return; }
+        if (cut && !editable()) return;
+        putClipboard(AgentClipboard.encode(picked, layout.positions));
+        String what = picked.size() == 1 ? picked.getFirst().name() : picked.size() + " agents";
+        if (!cut) { overlays.toast("Copied " + what, Overlays.OK); return; }
+        if (picked.size() >= agents.size()) { overlays.toast("Copied " + what + ". A team needs at least one agent, so nothing was cut.", Overlays.WARN); return; }
+        Set<String> ids = new HashSet<>();
+        picked.forEach(a -> ids.add(a.id()));
+        agents.removeIf(a -> ids.contains(a.id()));
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+        selection.removeAll(ids);
+        if (selected == null || ids.contains(selected)) selected = head().id();
+        ids.forEach(id -> conversations.close(Conversations.agentKey(id)));
+        unsaved = true;
+        overlays.toast("Cut " + what, Overlays.OK);
+    }
+
+    /**
+     * Ctrl V: agents from the clipboard at {@code point}, keeping their arrangement: into {@code into}, or together
+     * in a new bubble. Returns how many were pasted.
+     */
+    int pasteAgents(Point2D.Float point, BubbleLayout.Bubble into) {
+        List<AgentClipboard.Copied> copied = AgentClipboard.decode(clipboardAgents());
+        if (copied == null) { overlays.toast("Copy agents first: select them and press Ctrl C.", Overlays.INFO); return 0; }
+        return insertCopies(copied, point, into);
+    }
+
+    /** Ctrl D: copies of the selected agents beside them, in the same bubble. The clipboard is left alone. */
+    void duplicateAgents() {
+        List<Team.Agent> picked = selectedAgents();
+        if (picked.isEmpty()) { overlays.toast("Select agents to duplicate.", Overlays.INFO); return; }
+        List<AgentClipboard.Copied> copies = AgentClipboard.decode(AgentClipboard.encode(picked, layout.positions));
+        float cx = 0, cy = 0;
+        int n = 0;
+        for (Team.Agent a : picked) {
+            Point2D.Float p = layout.positions.get(a.id());
+            if (p != null) { cx += p.x; cy += p.y; n++; }
+        }
+        if (n > 0) { cx /= n; cy /= n; }
+        insertCopies(copies, new Point2D.Float(cx + 36, cy + 28), layout.groupOf(picked.getFirst().id()));
+    }
+
+    private int insertCopies(List<AgentClipboard.Copied> copies, Point2D.Float point, BubbleLayout.Bubble into) {
+        if (copies == null || copies.isEmpty() || !editable()) return 0;
+        if (agents.size() + copies.size() > 30) {
+            overlays.toast("Teams are limited to 30 agents; there's room for " + Math.max(0, 30 - agents.size()) + " more.", Overlays.WARN);
+            return 0;
+        }
+        Set<String> taken = new HashSet<>();
+        agents.forEach(a -> taken.add(a.name().toLowerCase(Locale.ROOT)));
+        List<String> ids = new ArrayList<>();
+        BubbleLayout.Bubble target = into;
+        for (AgentClipboard.Copied c : copies) {
+            Team.Agent a = c.agent();
+            Team.Agent fresh = new Team.Agent(UUID.randomUUID().toString(), AgentClipboard.uniqueName(a.name(), taken), a.provider(), a.model(), a.role(), head().id(), a.effort(), a.args());
+            // The first copy starts a new bubble when there's no target; the rest join it.
+            String id = insertAgent(fresh, new Point2D.Float(point.x + c.dx(), point.y + c.dy()), target);
+            if (id == null) break;
+            ids.add(id);
+            if (target == null) target = layout.groupOf(id);
+        }
+        if (ids.isEmpty()) return 0;
+        selection.clear();
+        selection.addAll(ids);
+        selected = ids.getFirst();
+        if (into == null && target != null && canvas != null) canvas.bubbleBorn(target);
+        Sounds.attach();
+        String what = ids.size() == 1 ? agent(ids.getFirst()).name() : ids.size() + " agents";
+        overlays.toast(into != null ? "Pasted " + what + " into “" + into.name + "”" : "Pasted " + what, Overlays.OK);
+        return ids.size();
+    }
+
+    void removeAgent(String id) {
+        if (!editable()) return;
+        if (agents.size() <= 1) { overlays.toast("A team needs at least one agent.", Overlays.WARN); return; }
+        Team.Agent removed = agent(id);
+        agents.removeIf(a -> a.id().equals(id));
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+        selection.remove(id);
+        if (id.equals(selected)) selected = head().id();
+        conversations.close(Conversations.agentKey(id));
+        unsaved = true;
+        overlays.toast("Removed " + (removed == null ? "agent" : removed.name()), Overlays.OK);
+    }
+
+    void groupSelection() {
+        if (selection.isEmpty()) { overlays.toast("Select agents first — shift-click or drag on the canvas.", Overlays.INFO); return; }
+        if (!editable()) return;
+        Set<String> ids = new LinkedHashSet<>(selection);
+        overlays.prompt("New bubble", "Group " + ids.size() + (ids.size() == 1 ? " agent" : " agents") + " into a named team.", "New team", "Create", name -> {
+            if (change(() -> canvas.bubbleBorn(layout.group(name, ids)), null)) {
+                Sounds.attach();
+                overlays.toast("Bubble “" + name + "” created", Overlays.OK);
+            }
+        });
+    }
+
+    /**
+     * Makes an agent its team's lead ({@code lead} true) or hands the lead to the next member in the team (false). Nothing
+     * changes when it already is (or isn't) the lead. Refused with a warning toast for an agent alone in its team, who
+     * always leads it. Returns false when refused.
+     */
+    boolean setTeamLead(String agentId, boolean lead) {
+        Team.Agent a = agent(agentId);
+        BubbleLayout.Bubble home = layout.groupOf(agentId);
+        if (a == null || home == null) { overlays.toast("That agent isn't in a team.", Overlays.WARN); return false; }
+        if (home.members.size() == 1) { overlays.toast(a.name() + " is the only agent in “" + home.name + "”, so it leads it.", Overlays.WARN); return false; }
+        boolean isLead = agentId.equals(layout.lead(home));
+        if (lead == isLead) return true;
+        if (lead) return change(() -> layout.setLead(home, agentId), a.name() + " now leads " + home.name);
+        List<String> order = new ArrayList<>(home.members);
+        String next = order.get((order.indexOf(agentId) + 1) % order.size());
+        Team.Agent nextAgent = agent(next);
+        return change(() -> layout.setLead(home, next), (nextAgent == null ? "The next member" : nextAgent.name()) + " now leads " + home.name);
+    }
+
+    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args) {
+        for (int i = 0; i < agents.size(); i++) {
+            Team.Agent old = agents.get(i);
+            if (old.id().equals(id)) agents.set(i, new Team.Agent(id, name, provider, model, role, old.parent(), effort, args));
+        }
+        unsaved = true;
+    }
+
+    void save() {
+        if (busy) { overlays.toast("Saving is disabled while a run is active.", Overlays.WARN); return; }
+        if (!persist) return;
+        try {
+            agents = layout.syncAgents(agents);
+            Team.save(storage.resolve("team.properties"), agents);
+            layout.save(storage.resolve("bubbles.properties"));
+            unsaved = false;
+            overlays.toast("Team and bubbles saved", Overlays.OK);
+        } catch (Exception e) {
+            overlays.toast(e.getMessage(), Overlays.ERROR);
+        }
+    }
+
+    // ── Navigation hooks used by panels ───────────────────────────────────
+
+    /** Opens (and focuses) a chat: "agent:&lt;id&gt;" or "bubble:&lt;id&gt;". */
+    void openChat(String key) { chat.open(key); }
+
+    /** Opens a chat with text placed in its composer, e.g. a code reference from the editor. */
+    void prefillChat(String key, String text) { chat.prefill(key, text); }
+
+    /** Shows a file in the code view. {@code line} is 1-based, or 0 to keep the scroll position. */
+    void openFile(Path file, int line) {
+        center = Center.CODE;
+        code.open(file, line);
+    }
+
+    Path projectPath() { return Path.of(repo); }
+
+    // ── Builds ────────────────────────────────────────────────────────────
+
+    private boolean teamRunWasBusy;
+
+    /** When the option is on, builds the chosen configuration where the team run just worked (its worktree, or the project). */
+    void buildAfterRun() {
+        Builds.Config c = builds.afterRun();
+        if (c == null) return;
+        if (builds.busy()) { overlays.toast("Didn't build after the run: “" + builds.running().config().name() + "” is still building.", Overlays.WARN); return; }
+        startBuild(c, runIsolated && runDir != null ? runDir : null, "after-run");
+    }
+
+    /** Ctrl B and the rail's hammer: build the chosen configuration, or show the build already running. */
+    void buildShortcut() {
+        live.showTab(LivePanel.BUILD);
+        if (builds.busy()) return;
+        Builds.Config c = builds.selected();
+        if (c == null) { overlays.toast("No build tool found here. Add a command from the build menu in Live.", Overlays.INFO); return; }
+        startBuild(c, null, "user");
+    }
+
+    /**
+     * Starts a build of the open project ({@code folder} null) or of a team run's worktree. Returns null when it started,
+     * else why not (also shown as a toast).
+     */
+    String startBuild(Builds.Config c, Path folder, String why) {
+        String refused = buildRefusal(folder);
+        if (refused == null) refused = builds.start(c, folder, why);
+        return buildStarted(refused);
+    }
+
+    /** A one-off command in the open project (the phone's, or Run a command in the build menu). */
+    String runBuildCommand(String command, String why) {
+        String refused = buildRefusal(null);
+        if (refused == null) refused = builds.runCommand(command, null, why);
+        return buildStarted(refused);
+    }
+
+    private String buildRefusal(Path folder) {
+        if (busy && !runIsolated && (folder == null || folder.equals(projectPath()))) return "A team run is editing the project folder. Build when it finishes.";
+        return null;
+    }
+
+    private String buildStarted(String refused) {
+        if (refused != null) { overlays.toast(refused, Overlays.WARN); return refused; }
+        if (live != null) live.showTab(LivePanel.BUILD);
+        Sounds.click();
+        return null;
+    }
+
+    private void buildFinished(BuildRunner.Result result, BuildRunner.Run run) {
+        String name = "“" + result.name() + "”";
+        if (result.stopped()) overlays.toast("Stopped " + name, Overlays.INFO);
+        else if (result.ok()) overlays.toast(name + " succeeded in " + LivePanel.clock(result.seconds()), Overlays.OK);
+        else overlays.toast(name + " failed" + (result.problems() > 0 ? ": " + result.problems() + (result.problems() == 1 ? " problem" : " problems") : " with exit code " + result.exit()), Overlays.ERROR);
+        if (!"after-run".equals(run.why()) || result.stopped()) return;
+        // A build after a team run reports into the main bubble's chat, where the team's work was reported.
+        BubbleLayout.Bubble root = layout.root();
+        if (root == null) return;
+        StringBuilder text = new StringBuilder(result.ok() ? "Build " + name + " passed after the run (" + LivePanel.clock(result.seconds()) + ")."
+                : "Build " + name + " failed after the run" + (result.problems() > 0 ? " with " + result.problems() + (result.problems() == 1 ? " problem:" : " problems:") : " (exit code " + result.exit() + ")."));
+        if (!result.ok()) appendProblems(text, builds.problems(), 8);
+        postMessage(Conversations.bubbleKey(root.id), "system", text.toString(), Conversations.Kind.REPORT);
+    }
+
+    private static void appendProblems(StringBuilder text, List<Builds.Problem> problems, int max) {
+        for (int i = 0; i < Math.min(max, problems.size()); i++) {
+            Builds.Problem p = problems.get(i);
+            text.append("\n").append(i + 1).append(". ").append(p.path() == null ? "" : p.path() + (p.line() > 0 ? ":" + p.line() : "") + " ")
+                    .append(p.severity().equals("warning") ? "warning: " : "").append(p.message());
+        }
+        if (problems.size() > max) text.append("\n…and ").append(problems.size() - max).append(" more.");
+    }
+
+
+    /** The data folder, or null when nothing is saved (smoke render, demos). */
+    Path dataFolder() { return persist ? store.root : null; }
+
+    /** Settings, Project data, Change…: picks a folder, then asks before moving everything there. */
+    void chooseDataFolder() {
+        if (!persist) return;
+        String refused = projectSwitchRefusal();
+        if (refused != null) { overlays.toast(refused.replace("switching projects", "moving project data"), Overlays.WARN); return; }
+        Path current = store.root;
+        Thread.ofVirtual().start(() -> {
+            String path = null;
+            try {
+                Path start = current.getParent() == null ? current : current.getParent();
+                Process p = new ProcessBuilder("zenity", "--file-selection", "--directory", "--title=Where Pointbridge keeps project data", "--filename=" + start + "/")
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                if (p.waitFor() == 0 && !out.isEmpty()) path = out;
+            } catch (IOException e) {
+                post(() -> overlays.toast("Choosing a folder needs zenity.", Overlays.WARN));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (path == null) return;
+            Path chosen = Path.of(path).toAbsolutePath().normalize();
+            post(() -> {
+                if (chosen.equals(store.root)) return;
+                boolean existing = Files.exists(chosen.resolve("projects.json"));
+                String size = String.format(Locale.ROOT, "%.1f MB", ProjectStore.size(store.root) / 1048576.0);
+                if (existing) overlays.confirm("Use this data folder?", chosen + " already holds Pointbridge data. Projects will open with the teams and chats saved there; the current folder stays as it is.", "Use it", () -> changeDataFolder(chosen));
+                else overlays.confirm("Move project data?", "Every project's team, chats and attachments (" + size + ") move to " + chosen + ". They're copied and checked before the old folder is removed.", "Move", () -> changeDataFolder(chosen));
+            });
+        });
+    }
+
+    /**
+     * Makes {@code folder} the data folder: moves the current one there (copied, verified, then removed), or, when it
+     * already holds Pointbridge data, switches to it as it is. Remembered for the next start. Returns null when done.
+     */
+    String changeDataFolder(Path folder) { return changeDataFolder(folder, System.getenv()); }
+
+    /** {@link #changeDataFolder(Path)} with the environment that says where the choice is remembered (tests use a temporary one). */
+    String changeDataFolder(Path folder, Map<String, String> env) {
+        Path target = folder.toAbsolutePath().normalize();
+        if (!persist || target.equals(store.root)) return null;
+        String refused = projectSwitchRefusal();
+        boolean existing = Files.exists(target.resolve("projects.json"));
+        if (refused == null) {
+            try {
+                saveWorkspace();
+                saveSettings();
+                if (!existing) ProjectStore.move(store.root, target);
+                if (env.get("POINTBRIDGE_DATA") == null) ProjectStore.rememberRoot(env, target);
+            } catch (IOException | RuntimeException e) {
+                refused = "Couldn't " + (existing ? "switch to " : "move project data to ") + target + ": " + e.getMessage();
+            }
+        }
+        if (refused != null) {
+            if (overlays != null) overlays.toast(refused.replace("switching projects", "moving project data"), Overlays.ERROR);
+            return refused;
+        }
+        store = new ProjectStore(target);
+        projects = new Projects(store.indexFile(), ProjectStore.home(env));
+        storage = workspaceOrTemporary(projectPath());
+        attachments = new Attachments(storage.resolve("attachments"));
+        if (existing) {
+            loadWorkspace();
+            selection.clear();
+            selected = head().id();
+            selection.add(selected);
+            if (chat != null) chat.reset();
+            if (canvas != null) canvas.projectChanged();
+        }
+        projects.opened(projectPath(), System.currentTimeMillis());
+        if (remote != null) {
+            remote.relocate(store.remoteFile());
+            remote.projectChanged();
+        }
+        if (window != 0) discoverProjects();
+        if (overlays != null) overlays.toast("Project data now lives in " + target, Overlays.OK);
+        return null;
+    }
+
+    /** The Project menu under the tree's header: projects (the open one ticked), then Open folder… and Manage projects…. */
+    void projectMenu(float x, float y) {
+        if (persist) discoverProjects(); // folders made since start show up next time the menu opens
+        List<Projects.Entry> entries = projects.entries(projectPath());
+        List<Overlays.Item> items = new ArrayList<>();
+        int shown = 0;
+        for (Projects.Entry e : entries) {
+            if (shown++ == PROJECT_MENU_ROWS) break;
+            boolean current = e.path().equals(projectPath());
+            String label = e.name() + (e.tool() == null ? "" : "\t" + e.tool());
+            items.add(current ? Overlays.Item.of("check", label, () -> { })
+                    : Overlays.Item.of(e.id() == null ? "folder" : "folder-git-2", label, () -> openProject(e.path())));
+        }
+        if (!items.isEmpty()) items.add(Overlays.Item.divider());
+        items.add(Overlays.Item.of("folder-open", "Open folder…", this::chooseProject));
+        items.add(Overlays.Item.of("layers", entries.size() > PROJECT_MENU_ROWS ? "All projects (" + entries.size() + ")…" : "Manage projects…", overlays::projects));
+        overlays.menu(x, y, items);
+    }
+
+    static final int PROJECT_MENU_ROWS = 10;
+
+    /** Open folder…: picks a folder and opens it as a project. */
+    void chooseProject() {
+        String refused = projectSwitchRefusal();
+        if (refused != null) { overlays.toast(refused, Overlays.WARN); return; }
+        Thread.ofVirtual().start(() -> {
+            String path = null;
+            try {
+                Process p = new ProcessBuilder("zenity", "--file-selection", "--directory", "--title=Open project", "--filename=" + repo + "/")
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                if (p.waitFor() == 0 && !out.isEmpty()) path = out;
+            } catch (IOException e) {
+                path = swingChooser();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            String chosen = path;
+            post(() -> { if (chosen != null) openProject(Path.of(chosen)); });
+        });
+    }
+
+    private String swingChooser() {
+        String[] result = new String[1];
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                Theme.install();
+                JFileChooser chooser = new JFileChooser(repo);
+                chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+                if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) result[0] = chooser.getSelectedFile().getAbsolutePath();
+            });
+        } catch (Exception e) {
+            post(() -> overlays.toast("Folder picker unavailable: " + e.getMessage(), Overlays.ERROR));
+        }
+        return result[0];
+    }
+
+    // ── Callbacks for the execution engine (call through post from other threads) ──
+
+    /** Runs a task on the UI thread and wakes the loop. Safe from any thread. */
+    void post(Runnable task) {
+        pending.add(task);
+        if (window != 0) glfwPostEmptyEvent();
+    }
+
+    void setRunning(boolean running, String runStatus) {
+        if (running && !busy) runStarted = ui.time;
+        busy = running;
+        status = runStatus;
+        if (!running) {
+            outputPartial.forEach((agentId, rest) -> { if (!rest.isEmpty()) log.add(new LogLine(agentId, rest, ui.time)); });
+            outputPartial.clear();
+        }
+    }
+
+    /** Sets an agent's status (null clears it) and a short description of what it is doing. */
+    void setAgentState(String agentId, String agentStatus, String what) {
+        if (agentStatus == null) statuses.remove(agentId); else statuses.put(agentId, agentStatus);
+        if (what == null) doing.remove(agentId); else doing.put(agentId, what);
+        statusChanged.put(agentId, ui.time);
+    }
+
+    void clearAgentStates() {
+        statuses.clear();
+        doing.clear();
+    }
+
+    void addActivity(String agentId, String kind, String detail, String path) {
+        activity.add(new Activity(agentId, kind, detail, path, System.currentTimeMillis(), ui.time));
+        while (activity.size() > 3000) activity.removeFirst();
+    }
+
+    /** Raw CLI output per agent; only complete lines become rows. */
+    void appendOutput(String agentId, String chunk) {
+        String text = outputPartial.getOrDefault(agentId, "") + chunk;
+        int start = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) == '\n') {
+                String line = text.substring(start, i);
+                if (line.endsWith("\r")) line = line.substring(0, line.length() - 1);
+                log.add(new LogLine(agentId, line, ui.time));
+                start = i + 1;
+            }
+        }
+        outputPartial.put(agentId, text.substring(start));
+        while (log.size() > 5000) log.removeFirst();
+    }
+
+    /** Posts a chat message on the UI thread's clock and schedules the chats to be saved. A one-agent team's group messages go to its agent's chat. */
+    Conversations.Message postMessage(String key, String author, String text, Conversations.Kind kind) {
+        return postMessage(key, author, text, kind, List.of());
+    }
+
+    Conversations.Message postMessage(String key, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files) {
+        chatsDirty = true;
+        return conversations.post(chatKey(key), author, text, kind, ui == null ? 0 : ui.time, files);
+    }
+
+    /** Deletes attachments that no message or composer uses once they are a day old; the sweep runs off the UI thread. */
+    private void cleanAttachments(double now) {
+        attachmentsCleanedAt = now;
+        // Saved chats that exist but didn't load (an unreadable folder) must not make every file look unused.
+        if (conversations.threads.values().stream().allMatch(t -> t.messages.isEmpty()) && Files.isDirectory(storage.resolve("chats"))) return;
+        Set<String> used = new HashSet<>();
+        for (Conversations.Thread thread : conversations.threads.values()) {
+            for (Conversations.Message m : thread.messages) for (Attachments.Attachment a : m.attachments()) used.add(a.id());
+            for (Attachments.Attachment a : thread.pending) used.add(a.id());
+        }
+        Attachments store = attachments;
+        Thread.ofVirtual().name("pointbridge-attachment-cleanup").start(() -> store.cleanup(used));
+    }
+
+    /** Opens a file in the desktop's default app (a video in the system player, a PDF in the viewer). */
+    void openExternally(Path file) {
+        if (smoke) return;
+        Thread.ofVirtual().name("pointbridge-open").start(() -> {
+            try {
+                Process p = new ProcessBuilder("xdg-open", file.toString()).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+                if (p.waitFor(8, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() != 0)
+                    post(() -> overlays.toast("No app could open " + file.getFileName() + ".", Overlays.WARN));
+            } catch (IOException e) {
+                post(() -> overlays.toast("Opening files needs xdg-open.", Overlays.WARN));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    // ── Chats of one-agent teams ──────────────────────────────────────────
+
+    /** The thread a chat key's messages live in: a bubble with one member has no group chat, so its traffic is its agent's chat. */
+    String chatKey(String key) {
+        if (!Conversations.isBubble(key)) return key;
+        BubbleLayout.Bubble b = layout.byId(Conversations.targetId(key));
+        return b != null && b.members.size() == 1 ? Conversations.agentKey(b.members.iterator().next()) : key;
+    }
+
+    /**
+     * The team an agent's chat speaks for: the agent's bubble when the agent is alone in it and it controls other bubbles
+     * (so a message there is a request to the team and can be delegated), else null (a direct chat).
+     */
+    BubbleLayout.Bubble teamOfChat(String key) {
+        if (key == null || !key.startsWith("agent:")) return null;
+        BubbleLayout.Bubble b = layout.groupOf(Conversations.targetId(key));
+        return b != null && b.members.size() == 1 && !layout.children(b).isEmpty() ? b : null;
+    }
+
+    /** Sends a chat message the way the desktop composer does: to a bubble, to the team a lone agent's chat speaks for, or to the agent. */
+    void sendChat(String key, String text) { sendChat(key, text, List.of()); }
+
+    /** The same with files from the attachment store (the text may then be blank). */
+    void sendChat(String key, String text, List<Attachments.Attachment> files) {
+        String target = chatKey(key);
+        BubbleLayout.Bubble team = teamOfChat(target);
+        if (files.isEmpty()) {
+            if (team != null) execution.sendToBubble(team.id, text);
+            else if (Conversations.isBubble(target)) execution.sendToBubble(Conversations.targetId(target), text);
+            else execution.sendToAgent(Conversations.targetId(target), text);
+        } else {
+            if (team != null) execution.sendToBubble(team.id, text, files);
+            else if (Conversations.isBubble(target)) execution.sendToBubble(Conversations.targetId(target), text, files);
+            else execution.sendToAgent(Conversations.targetId(target), text, files);
+        }
+    }
+
+    /**
+     * Moves the group-chat history of bubbles that are down to one member into that agent's chat, in time order, so nothing
+     * saved becomes invisible. The agent's thread is rebuilt (a new object), which tells the phone remote to reload it.
+     * Cheap when nothing needs moving; the main loop calls it every iteration.
+     */
+    void foldSoloThreads() {
+        for (BubbleLayout.Bubble b : layout.bubbles) {
+            if (b.members.size() != 1) continue;
+            String groupKey = Conversations.bubbleKey(b.id);
+            Conversations.Thread group = conversations.threads.get(groupKey);
+            if (group == null) continue;
+            String agentKey = Conversations.agentKey(b.members.iterator().next());
+            Conversations.Thread old = conversations.threads.get(agentKey);
+            Conversations.Thread merged = new Conversations.Thread(agentKey);
+            List<Conversations.Message> all = new ArrayList<>();
+            if (old != null) all.addAll(old.messages);
+            all.addAll(group.messages);
+            all.sort(Comparator.comparingLong(Conversations.Message::at));
+            merged.messages.addAll(all.subList(Math.max(0, all.size() - 2000), all.size()));
+            if (old != null) {
+                merged.draft.set(old.draft.value());
+                merged.typing.addAll(old.typing);
+                merged.unread = old.unread;
+                merged.pending.addAll(old.pending);
+            }
+            if (merged.draft.isBlank()) merged.draft.set(group.draft.value());
+            for (Attachments.Attachment a : group.pending) if (!merged.pending.contains(a)) merged.pending.add(a);
+            merged.typing.addAll(group.typing);
+            merged.unread += group.unread;
+            conversations.threads.remove(groupKey);
+            conversations.threads.put(agentKey, merged);
+            int tab = conversations.open.indexOf(groupKey);
+            if (tab >= 0) {
+                conversations.open.remove(tab);
+                if (!conversations.open.contains(agentKey)) conversations.open.add(tab, agentKey);
+            }
+            if (groupKey.equals(conversations.active)) conversations.active = agentKey;
+            chatsDirty = true;
+        }
+    }
+
+    private void saveChats() {
+        chatsDirty = false;
+        chatsSavedAt = window == 0 ? 0 : glfwGetTime();
+        if (!persist) return;
+        Set<String> valid = new HashSet<>();
+        agents.forEach(a -> valid.add(Conversations.agentKey(a.id())));
+        layout.bubbles.forEach(b -> valid.add(Conversations.bubbleKey(b.id)));
+        conversations.retain(valid);
+        try {
+            conversations.save(storage.resolve("chats"));
+        } catch (IOException e) {
+            overlays.toast("Could not save chats: " + e.getMessage(), Overlays.ERROR);
+        }
+    }
+
+    // ── Settings ──────────────────────────────────────────────────────────
+
+    void setZoom(float value) {
+        zoom = Math.round(Ui.clamp(value, .7f, 1.6f) * 20) / 20f;
+        saveSettings();
+        overlays.toast("Interface scale " + Math.round(zoom * 100) + "%", Overlays.INFO);
+    }
+
+    void setReducedMotion(boolean value) {
+        reducedMotion = value;
+        if (ui != null) ui.instant = value;
+        saveSettings();
+    }
+
+    void setIsolateRuns(boolean value) {
+        isolateRuns = value;
+        saveSettings();
+    }
+
+    void setDiscussionRounds(int value) {
+        discussionRounds = Math.max(0, Math.min(3, value));
+        saveSettings();
+    }
+
+    void setTheme(Palette.Theme value) {
+        Palette.apply(value);
+        dirty = true;
+        saveSettings();
+    }
+
+    void setSounds(int value) {
+        sounds = Math.max(Sounds.OFF, Math.min(Sounds.NORMAL, value));
+        Sounds.setLevel(sounds);
+        saveSettings();
+    }
+
+    /** A saved frame-rate choice: one of FramePacer.CAPS, "display" for the display's rate. */
+    static int frameCap(String value) {
+        if ("display".equals(value)) return 0;
+        try {
+            int v = Integer.parseInt(value.trim());
+            for (int cap : FramePacer.CAPS) if (cap == v) return v;
+        } catch (NumberFormatException ignored) { }
+        return FramePacer.DEFAULT_CAP;
+    }
+
+    void setGpuChoice(String choice) {
+        if (choice.equals(gpuChoice)) return;
+        gpuChoice = choice;
+        saveSettings();
+        overlays.toast(GpuChoice.NVIDIA.equals(choice) ? "Pointbridge will draw on the NVIDIA GPU after a restart" : "Pointbridge will draw on the integrated GPU after a restart", Overlays.INFO);
+    }
+
+    void setFrameCap(int cap) {
+        pacer.cap = cap;
+        dirty = true;
+        saveSettings();
+    }
+
+    void setBackdrop(int value) {
+        backdrop = Math.max(LiquidGlass.BACKDROP_GRAVITY, Math.min(LiquidGlass.BACKDROP_PLAIN, value));
+        saveSettings();
+    }
+
+    private void loadSettings() {
+        String env = System.getenv("POINTBRIDGE_SCALE");
+        Path file = persist ? store.settingsFile() : null;
+        Properties p = new Properties();
+        try {
+            if (file != null && Files.exists(file)) try (Reader r = Files.newBufferedReader(file)) { p.load(r); }
+            zoom = Ui.clamp(Float.parseFloat(p.getProperty("zoom", "1")), .7f, 1.6f);
+            reducedMotion = Boolean.parseBoolean(p.getProperty("reducedMotion", "false"));
+            pacer.cap = frameCap(p.getProperty("frameRate", String.valueOf(FramePacer.DEFAULT_CAP)));
+            gpuChoice = GpuChoice.NVIDIA.equals(p.getProperty("gpu")) ? GpuChoice.NVIDIA : GpuChoice.INTEGRATED;
+            isolateRuns = Boolean.parseBoolean(p.getProperty("isolateRuns", "true"));
+            discussionRounds = Math.max(0, Math.min(3, Integer.parseInt(p.getProperty("discussionRounds", "1"))));
+            Palette.apply(Palette.byId(p.getProperty("theme", "pointbridge-dark")));
+            sounds = switch (p.getProperty("sounds", "normal")) {
+                case "off" -> Sounds.OFF;
+                case "quiet" -> Sounds.QUIET;
+                default -> Sounds.NORMAL;
+            };
+            backdrop = switch (p.getProperty("backdrop", "gravity")) {
+                case "smoke" -> LiquidGlass.BACKDROP_SMOKE;
+                case "grain" -> LiquidGlass.BACKDROP_GRAIN;
+                case "contours" -> LiquidGlass.BACKDROP_CONTOURS;
+                case "plain" -> LiquidGlass.BACKDROP_PLAIN;
+                default -> LiquidGlass.BACKDROP_GRAVITY; // includes "clouds", the previous default
+            };
+        } catch (Exception ignored) {
+            zoom = 1;
+        }
+        if (env != null && !env.isBlank()) {
+            try {
+                float v = Float.parseFloat(env);
+                if (Float.isFinite(v) && v >= .5f && v <= 4) zoom = v;
+            } catch (NumberFormatException ignored) {
+                System.err.println("POINTBRIDGE_SCALE must be a number between 0.5 and 4.");
+            }
+        }
+    }
+
+    private void saveSettings() {
+        if (!persist) return;
+        try {
+            Properties p = new Properties();
+            p.setProperty("zoom", Float.toString(zoom));
+            p.setProperty("reducedMotion", Boolean.toString(reducedMotion));
+            p.setProperty("frameRate", pacer.cap <= 0 ? "display" : Integer.toString(pacer.cap));
+            p.setProperty("gpu", gpuChoice);
+            p.setProperty("isolateRuns", Boolean.toString(isolateRuns));
+            p.setProperty("discussionRounds", Integer.toString(discussionRounds));
+            p.setProperty("theme", Palette.current().id());
+            p.setProperty("sounds", sounds == Sounds.OFF ? "off" : sounds == Sounds.QUIET ? "quiet" : "normal");
+            p.setProperty("backdrop", switch (backdrop) {
+                case LiquidGlass.BACKDROP_GRAIN -> "grain";
+                case LiquidGlass.BACKDROP_CONTOURS -> "contours";
+                case LiquidGlass.BACKDROP_PLAIN -> "plain";
+                case LiquidGlass.BACKDROP_SMOKE -> "smoke";
+                default -> "gravity";
+            });
+            ProjectStore.storeProperties(store.settingsFile(), p, "Pointbridge interface");
+        } catch (IOException e) {
+            overlays.toast("Could not save settings: " + e.getMessage(), Overlays.ERROR);
+        }
+    }
+
+    // ── Smoke render ──────────────────────────────────────────────────────
+
+    /** Demo team shaped like the mockup; never written to disk. */
+    private void demoState() {
+        agents = new ArrayList<>(List.of(
+                new Team.Agent("lead", "Project lead", "claude", "claude-fable-5-1", "Turns requests into a plan and splits it across teams.", ""),
+                new Team.Agent("planner", "Planner", "codex", "", "Challenges the plan and balances workloads.", "lead"),
+                new Team.Agent("ui", "UI lead", "claude", "", "Owns the interface: layout, motion and polish.", "lead"),
+                new Team.Agent("ui-dev", "UI engineer", "codex", "", "Implements panels and widgets.", "ui"),
+                new Team.Agent("ui-motion", "Motion", "claude", "", "Animations and micro-interactions.", "ui"),
+                new Team.Agent("core", "Core lead", "codex", "", "Owns runners, worktrees and persistence.", "lead"),
+                new Team.Agent("core-dev", "Runner engineer", "claude", "", "Headless CLI adapters.", "core"),
+                new Team.Agent("qa", "QA lead", "claude", "", "Owns the test plan and signs off on releases.", "core"),
+                new Team.Agent("qa-dev", "Test engineer", "codex", "", "Writes regression tests for the runners.", "qa")));
+        float[][] at = {{-14, 0}, {14, 0}, {-190, 150}, {-150, 150}, {-170, 180}, {170, 160}, {200, 160}, {170, 320}, {200, 320}};
+        for (int i = 0; i < agents.size(); i++) layout.positions.put(agents.get(i).id(), new Point2D.Float(at[i][0], at[i][1]));
+        var management = new BubbleLayout.Bubble("b1", "Management", List.of("lead", "planner"));
+        var uiTeam = new BubbleLayout.Bubble("b2", "UI team", List.of("ui", "ui-dev", "ui-motion"));
+        var coreTeam = new BubbleLayout.Bubble("b3", "Core team", List.of("core", "core-dev"));
+        management.x = 0; management.y = 0;
+        uiTeam.x = -170; uiTeam.y = 160; uiTeam.parents.add("b1");
+        coreTeam.x = 185; coreTeam.y = 160; coreTeam.parents.add("b1");
+        var qaTeam = new BubbleLayout.Bubble("b4", "QA", List.of("qa", "qa-dev"));
+        qaTeam.x = 185; qaTeam.y = 320; qaTeam.parents.add("b3");
+        layout.bubbles.addAll(List.of(management, uiTeam, coreTeam, qaTeam));
+        layout.rootId = "b1";
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+    }
+
+    /** Starts the scripted tour: demo chats and activity, a simulated runner, and a drawn pointer in place of the real one. */
+    private void startTour() {
+        ChatDemo.seed(this);
+        for (String[] a : new String[][]{{"lead", "task", "Assigned \u201csettings page\u201d to UI team", ""}, {"ui", "read", "Read src/Overlays.java", "src/Overlays.java"},
+                {"ui", "edit", "Edited src/Overlays.java", "src/Overlays.java"}, {"ui-dev", "command", "./run.sh --gpu-smoke", ""}, {"core", "report", "Exposed provider list in Icons.providerLabel", ""}})
+            addActivity(a[0], a[1], a[2], a[3].isEmpty() ? null : a[3]);
+        tour = new DemoTour(this, new DemoTour.Input() {
+            public void move(float x, float y) {
+                ui.mx = x;
+                ui.my = y;
+                if (ui.pressed != null) {
+                    if (ui.pressed.equals("canvas")) canvas.drag();
+                    else if (ui.pressed.equals("code")) code.drag();
+                    else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
+                }
+                dirty = true;
+            }
+            public void mouse(int button, int action, int mods) { GpuWorkspace.this.mouse(button, action, mods); }
+            public void scroll(double dy) { GpuWorkspace.this.scroll(dy); }
+            public void key(int key, int mods) { GpuWorkspace.this.key(key, GLFW_PRESS, mods); }
+            public void type(int codepoint) {
+                if ("code".equals(ui.focus) && !overlays.blocking()) { if (code.character(codepoint)) dirty = true; return; }
+                if (ui.character(codepoint)) dirty = true;
+            }
+        });
+        execution = tour.run;
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN);
+    }
+
+    /** The remote demo: demo chats, activity and output, and a simulated run the phone can start by sending a message. */
+    private void startRemoteDemo() {
+        ChatDemo.seed(this);
+        try {
+            AttachmentDemo.seed(this, true);
+        } catch (IOException e) {
+            System.err.println("Pointbridge: skipped the demo attachments: " + e.getMessage());
+        }
+        for (String[] a : new String[][]{{"lead", "task", "Assigned \u201csettings page\u201d to UI team", ""}, {"ui", "read", "Read src/Overlays.java", "src/Overlays.java"},
+                {"ui", "edit", "Edited src/Overlays.java", "src/Overlays.java"}, {"ui-dev", "command", "./run.sh --gpu-smoke", ""}, {"core", "report", "Exposed provider list in Icons.providerLabel", ""}})
+            activity.add(new Activity(a[0], a[1], a[2], a[3].isEmpty() ? null : a[3], System.currentTimeMillis(), -10));
+        for (String line : List.of("── UI lead · claude ──", "Reading src/Overlays.java and src/Ui.java", "exec: ./run.sh --gpu-smoke", "GPU smoke PASS"))
+            log.add(new LogLine("ui", line, -10));
+        simulated = new DemoTour.SimulatedRun(this);
+        execution = simulated;
+    }
+
+    /** The recording demo: every seven seconds a bubble's context menu opens, stays two and a half seconds, and closes. */
+    private void demoStep(double now) {
+        if (demoStart < 0) {
+            demoStart = now;
+            ChatDemo.seed(this);
+        }
+        String[] bubbles = {"b2", "b3", "b1", "b4"};
+        double t = now - demoStart - 4; // time to go fullscreen first
+        if (t < 0) { ui.wake(demoStart + 4); return; }
+        int cycle = (int) (t / 7);
+        double phase = t - cycle * 7;
+        BubbleLayout.Bubble b = layout.byId(bubbles[cycle % bubbles.length]);
+        if (b != null && phase < 2.5 && !overlays.menuOpen()) {
+            canvas.openMenuAtWorld(b.x, b.y);
+            dirty = true;
+        } else if (phase >= 2.5 && overlays.menuOpen()) {
+            overlays.closeMenu();
+            dirty = true;
+        }
+        ui.wake(demoStart + 4 + cycle * 7 + (phase < 2.5 ? 2.5 : 7));
+    }
+
+    private void runSmoke() throws Exception {
+        setAgentState("lead", "Delegated", "Waiting for UI team and Core team");
+        setAgentState("ui", "Working", "Editing src/Overlays.java");
+        setAgentState("ui-dev", "Working", "Running ./run.sh --gpu-smoke");
+        setAgentState("core", "Done", "Finished: exposed provider list");
+        setAgentState("planner", "Discussing", "Reviewing the plan with Project lead");
+        setAgentState("qa", "Thinking", "Planning regression tests for the provider picker");
+        statusChanged.replaceAll((k, v) -> -10.0);
+        String mgmt = Conversations.bubbleKey("b1");
+        conversations.post(mgmt, "user", "Build the settings page and wire the provider picker into the agent editor.", Conversations.Kind.TEXT, -10);
+        conversations.post(mgmt, "lead", "Proposal: UI team owns the settings page and motion, Core team exposes the provider list. Planner, anything missing?", Conversations.Kind.TEXT, -10);
+        conversations.post(mgmt, "planner", "Add a check that the editor falls back when a CLI isn't installed. Otherwise agreed.", Conversations.Kind.TEXT, -10);
+        conversations.post(mgmt, "system", "Management assigned 2 jobs: UI team, Core team", Conversations.Kind.SYSTEM, -10);
+        conversations.activate(mgmt);
+        conversations.open.add(Conversations.agentKey("ui"));
+        ChatDemo.seed(this);
+        for (String[] a : new String[][]{{"lead", "task", "Assigned “settings page” to UI team", ""}, {"ui", "read", "Read src/Overlays.java", "src/Overlays.java"},
+                {"ui", "edit", "Edited src/Overlays.java", "src/Overlays.java"}, {"ui-dev", "command", "./run.sh --gpu-smoke", ""}, {"core", "report", "Exposed provider list in Icons.providerLabel", ""}})
+            activity.add(new Activity(a[0], a[1], a[2], a[3].isEmpty() ? null : a[3], System.currentTimeMillis(), -10));
+        for (String line : List.of("Assigned 2 jobs: UI team, Core team", "Reading src/Overlays.java and src/Ui.java", "exec: ./run.sh --gpu-smoke", "PASS: hierarchy validation, plan routing, team persistence"))
+            log.add(new LogLine("ui", line, -10));
+        selected = "ui";
+        selection.clear();
+        selection.add("ui");
+        List<String> written = new ArrayList<>();
+
+        ui.mx = -100; ui.my = -100;
+        canvas.simulate(4);
+        smokeFrame(1.0);
+        smokeFrame(2.0);
+        written.add(capture("out/gpu-smoke.png"));
+        int savedBackdrop = backdrop;
+        backdrop = LiquidGlass.BACKDROP_SMOKE;
+        smokeFrame(2.5);
+        written.add(capture("out/gpu-smoke-backdrop-smoke.png"));
+        backdrop = savedBackdrop;
+        for (String id : List.of("catppuccin-mocha", "dracula", "light-plus", "catppuccin-latte")) {
+            Palette.apply(Palette.byId(id));
+            smokeFrame(2.6);
+            written.add(capture("out/gpu-smoke-theme-" + id + ".png"));
+        }
+        Palette.apply(Palette.THEMES.getFirst());
+        overlays.settings();
+        smokeFrame(2.7);
+        smokeFrame(2.8);
+        written.add(capture("out/gpu-smoke-settings.png"));
+        Ui.Hit themePicker = ui.hit("settings.theme");
+        if (themePicker != null) themePicker.click().run();
+        smokeFrame(2.9);
+        written.add(capture("out/gpu-smoke-settings-themes.png"));
+        overlays.closeMenu();
+        overlays.closeNow();
+        remote.setEnabled(true); // a preview server: fixed Tailscale hosts, no sockets
+        overlays.phone();
+        smokeFrame(2.95);
+        smokeFrame(2.96);
+        written.add(capture("out/gpu-smoke-phone.png"));
+        overlays.closeNow();
+        smokeScreen(written);
+        remote.setEnabled(false);
+        smokeProjects(written);
+
+        canvas.openMenuAtWorld(-150, 150);
+        smokeFrame(3.0);
+        Ui.Hit second = ui.hit("menu.1");
+        if (second != null) { ui.mx = second.x() + 30; ui.my = second.y() + second.h() / 2; }
+        smokeFrame(3.5);
+        smokeFrame(4.0);
+        written.add(capture("out/gpu-smoke-menu.png"));
+        written.add(capture("out/gpu-smoke-glass-menu.png")); // UI engineer is in a three-agent bubble: the menu is liquid glass
+        overlays.closeMenu();
+        // The glass menu growing out of the bubble, a few frames into its opening animation.
+        ui.instant = false;
+        smokeFrame(4.3);
+        smokeFrame(4.6); // let the previous menu's bubble shrink back first
+        canvas.openMenuAtWorld(-150, 150);
+        for (double at : new double[]{.06, .14, .24}) {
+            smokeFrame(4.6 + at);
+            written.add(capture("out/gpu-smoke-menu-grow-" + Math.round(at * 100) + ".png"));
+        }
+        ui.instant = true;
+        overlays.closeMenu();
+
+        // A solo agent has no glass bubble and gets the normal flat menu.
+        agents.add(new Team.Agent("smoke-solo", "Reviewer", "claude", "", "Reviews pull requests.", ""));
+        layout.positions.put("smoke-solo", new Point2D.Float(-20, 320));
+        BubbleLayout.Bubble solo = layout.newBubble("Reviewer", List.of("smoke-solo"), -20, 320, "b1");
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+        canvas.simulate(.5);
+        smokeFrame(4.1);
+        var soloAt = layout.positions.get("smoke-solo");
+        canvas.openMenuAtWorld(soloAt.x, soloAt.y);
+        smokeFrame(4.2);
+        smokeFrame(4.3);
+        written.add(capture("out/gpu-smoke-flat-menu.png"));
+        overlays.closeMenu();
+        layout.bubbles.remove(solo);
+        layout.positions.remove("smoke-solo");
+        agents.removeIf(agent -> agent.id().equals("smoke-solo"));
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+        smokeFrame(4.4);
+
+        Team.Agent tuned = agent("ui");
+        updateAgent("ui", tuned.name(), "claude", "opus", tuned.role(), "high", "--add-dir ../shared --verbose");
+        overlays.agentEditor("ui");
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(5.0);
+        smokeFrame(6.0);
+        written.add(capture("out/gpu-smoke-editor.png"));
+        Ui.Hit codexOption = ui.hit("editor.provider.1"); // switching provider: Codex's presets wrap, the opus preset clears, High stays
+        if (codexOption != null) codexOption.click().run();
+        smokeFrame(6.1);
+        smokeFrame(6.15);
+        written.add(capture("out/gpu-smoke-editor-codex.png"));
+        overlays.closeNow();
+
+        center = Center.CODE; smokeFrame(6.2); smokeFrame(6.4); written.add(capture("out/gpu-smoke-code-empty.png"));
+        openFile(Path.of(repo, "src", "Ui.java"), 120);
+        openFile(Path.of(repo, "src", "TextInput.java"), 40);
+        code.smokeEdit(); smokeFrame(7.0); smokeFrame(8.0); written.add(capture("out/gpu-smoke-code.png"));
+        code.smokeMenu(); smokeFrame(8.5);
+        Ui.Hit ask = ui.hit("menu.0"); if (ask != null) { ui.mx = ask.x() + 40; ui.my = ask.y() + ask.h() / 2; }
+        smokeFrame(9.0); smokeFrame(9.5); written.add(capture("out/gpu-smoke-code-menu.png"));
+        if (ask != null) ask.click().run(); smokeFrame(9.6);
+        Ui.Hit bubble = ui.hit("menu.0"); if (bubble != null) { ui.mx = bubble.x() + 40; ui.my = bubble.y() + bubble.h() / 2; }
+        smokeFrame(9.7); smokeFrame(9.8); written.add(capture("out/gpu-smoke-code-ask.png"));
+        overlays.closeMenu();
+        code.smokeFind("anchor"); smokeFrame(10.0); smokeFrame(10.5); written.add(capture("out/gpu-smoke-code-find.png"));
+        code.smokeCompletion("\n        float fit = Ui.c"); smokeFrame(10.6); smokeFrame(10.9); written.add(capture("out/gpu-smoke-completion.png"));
+        ui.focus(null);
+
+        // Live panel: each tab against a throwaway repository with an agent worktree (deleted afterwards).
+        center = Center.TEAM;
+        try (LiveDemo demo = LiveDemo.install(this, 9.0)) {
+            live.showTab(LivePanel.ACTIVITY);
+            live.refreshChangesNow();
+            smokeFrame(9.0);
+            smokeFrame(9.5);
+            written.add(capture("out/gpu-smoke-live.png"));
+            demo.finish();
+            live.showTab(LivePanel.CHANGES);
+            smokeFrame(10.0);
+            smokeFrame(10.5);
+            written.add(capture("out/gpu-smoke-live-changes.png"));
+            live.showTab(LivePanel.OUTPUT);
+            smokeFrame(11.0);
+            smokeFrame(11.5);
+            written.add(capture("out/gpu-smoke-live-output.png"));
+            live.showTab(LivePanel.ACTIVITY);
+        } catch (Exception e) {
+            System.err.println("Pointbridge: skipped the Live demo renders: " + e.getMessage());
+        }
+
+        smokeBuild(written);
+
+        // Canvas interactions: hover cards and orbs, dragging an agent out, dragging a link handle.
+        center = Center.TEAM;
+        live.showTab(LivePanel.ACTIVITY);
+        var coreBubble = layout.byId("b3");
+        var hover = canvas.toScreen(coreBubble.x, coreBubble.y + 12);
+        ui.mx = hover.x; ui.my = hover.y;
+        smokeFrame(13);
+        smokeFrame(13.1);
+        written.add(capture("out/gpu-smoke-hover-bubble.png"));
+        var agentAt = layout.positions.get("ui");
+        var agentScreen = canvas.toScreen(agentAt.x, agentAt.y);
+        ui.mx = agentScreen.x; ui.my = agentScreen.y;
+        smokeFrame(13.2);
+        smokeFrame(13.3);
+        written.add(capture("out/gpu-smoke-hover-agent.png"));
+        // Carry the UI engineer over Core team (the glass previews the merge), then drop it there.
+        var devAt = layout.positions.get("ui-dev");
+        var devScreen = canvas.toScreen(devAt.x, devAt.y);
+        var c1 = layout.positions.get("core");
+        var c2 = layout.positions.get("core-dev");
+        var coreAt = canvas.toScreen((c1.x + c2.x) / 2 + 6, (c1.y + c2.y) / 2 + 22);
+        ui.mx = devScreen.x; ui.my = devScreen.y;
+        smokeFrame(13.32);
+        smokeFrame(13.34);
+        ui.pressed = "canvas";
+        canvas.press(GLFW_MOUSE_BUTTON_LEFT, 0);
+        for (int i = 1; i <= 16; i++) {
+            ui.mx = Ui.lerp(devScreen.x, coreAt.x, i / 16f); ui.my = Ui.lerp(devScreen.y, coreAt.y, i / 16f);
+            canvas.drag();
+            canvas.simulate(.03);
+        }
+        canvas.simulate(.4);
+        smokeFrame(13.36);
+        smokeFrame(13.38);
+        written.add(capture("out/gpu-smoke-drop.png"));
+        canvas.release();
+        ui.pressed = null;
+        canvas.simulate(2);
+        agentAt = layout.positions.get("ui");
+        agentScreen = canvas.toScreen(agentAt.x, agentAt.y);
+        ui.mx = agentScreen.x; ui.my = agentScreen.y;
+        smokeFrame(13.39);
+        ui.pressed = "canvas";
+        canvas.press(GLFW_MOUSE_BUTTON_LEFT, 0);
+        for (int i = 1; i <= 12; i++) {
+            ui.mx = agentScreen.x - 9 * i; ui.my = agentScreen.y + 11 * i;
+            canvas.drag();
+            canvas.simulate(.03);
+        }
+        smokeFrame(13.4);
+        smokeFrame(13.5);
+        written.add(capture("out/gpu-smoke-drag.png"));
+        canvas.release();
+        ui.pressed = null;
+        canvas.simulate(3);
+        var core = layout.byId("b3");
+        var near = canvas.toScreen(core.x, core.y + 12);
+        ui.mx = near.x; ui.my = near.y;
+        smokeFrame(13.6);
+        smokeFrame(13.7);
+        Ui.Hit handle = ui.hit("canvas.orb.link.b3");
+        if (handle != null) {
+            ui.mx = handle.x() + handle.w() / 2; ui.my = handle.y() + handle.h() / 2;
+            smokeFrame(13.8);
+            ui.press();
+            var uiTeam = layout.byId("b2");
+            var target = canvas.toScreen(uiTeam.x, uiTeam.y + 12);
+            ui.mx = target.x; ui.my = target.y;
+            canvas.drag();
+            smokeFrame(13.9);
+            smokeFrame(14);
+            written.add(capture("out/gpu-smoke-link.png"));
+            canvas.release();
+            ui.release();
+            canvas.simulate(3);
+            ui.mx = -100; ui.my = -100;
+            smokeFrame(14.2);
+            smokeFrame(14.4);
+            written.add(capture("out/gpu-smoke-after.png"));
+        }
+
+        // Interaction paths without captures: bubble drag, marquee, menus, invalid link, double-click, wheel.
+        {
+            var qaBubble = layout.byId("b4");
+            float qx = qaBubble.x, qy = qaBubble.y;
+            var qa1 = layout.positions.get("qa");
+            var qa2 = layout.positions.get("qa-dev");
+            float axisX = qa2.x - qa1.x, axisY = qa2.y - qa1.y, axisLen = (float) Math.hypot(axisX, axisY);
+            var body = canvas.toScreen((qa1.x + qa2.x) / 2 - axisY / axisLen * 10, (qa1.y + qa2.y) / 2 + axisX / axisLen * 10);
+            ui.mx = body.x; ui.my = body.y;
+            smokeFrame(14.5);
+            ui.pressed = "canvas";
+            canvas.press(GLFW_MOUSE_BUTTON_LEFT, 0);
+            for (int i = 1; i <= 8; i++) { ui.mx = body.x + 8 * i; canvas.drag(); canvas.simulate(.02); }
+            canvas.release();
+            ui.pressed = null;
+            if (Math.abs(qaBubble.x - qx) < 20) throw new IllegalStateException("bubble drag did not move the anchor: " + qx + " → " + qaBubble.x);
+            var empty = canvas.toScreen(-600, -400);
+            var farCorner = canvas.toScreen(600, 600);
+            ui.mx = empty.x; ui.my = empty.y;
+            ui.pressed = "canvas";
+            canvas.press(GLFW_MOUSE_BUTTON_LEFT, 0);
+            ui.mx = farCorner.x; ui.my = farCorner.y;
+            canvas.drag();
+            canvas.release();
+            ui.pressed = null;
+            if (selection.size() != agents.size()) throw new IllegalStateException("marquee selected " + selection.size() + " of " + agents.size());
+            var leadAt = layout.positions.get("lead");
+            canvas.openMenuAtWorld(leadAt.x, leadAt.y);
+            if (!overlays.menuOpen()) throw new IllegalStateException("agent menu did not open");
+            overlays.closeMenu();
+            canvas.openMenuAtWorld(-900, -900);
+            if (!overlays.menuOpen()) throw new IllegalStateException("empty-space menu did not open");
+            overlays.closeMenu();
+            int bubblesBefore = layout.bubbles.size();
+            String rootBefore = layout.root().id;
+            smokeFrame(14.55);
+            var qaNow = canvas.toScreen(layout.byId("b4").x, layout.byId("b4").y);
+            ui.mx = qaNow.x; ui.my = qaNow.y;
+            smokeFrame(14.6);
+            smokeFrame(14.62);
+            Ui.Hit qaHandle = ui.hit("canvas.orb.link.b4");
+            if (qaHandle != null) {
+                ui.mx = qaHandle.x() + 5; ui.my = qaHandle.y() + 5;
+                ui.press();
+                var mainAt = layout.positions.get("lead");
+                var mainScreen = canvas.toScreen(mainAt.x, mainAt.y);
+                ui.mx = mainScreen.x + 4; ui.my = mainScreen.y + 18;
+                canvas.drag();
+                canvas.release();
+                ui.release();
+                if (!layout.root().id.equals(rootBefore) || !layout.root().parents.isEmpty()) throw new IllegalStateException("invalid link changed the main bubble");
+            } else System.out.println("smoke: QA link handle not visible");
+            ui.mx = empty.x; ui.my = empty.y;
+            smokeFrame(14.7);
+            int agentsBefore = agents.size();
+            for (int i = 0; i < 2; i++) { ui.pressed = "canvas"; canvas.press(GLFW_MOUSE_BUTTON_LEFT, 0); canvas.release(); ui.pressed = null; }
+            if (agents.size() != agentsBefore + 1) throw new IllegalStateException("double-click did not add an agent");
+            overlays.closeNow();
+            canvas.scroll(2);
+            smokeFrame(14.8);
+            System.out.println("smoke: canvas interactions OK (" + bubblesBefore + " → " + layout.bubbles.size() + " bubbles)");
+        }
+
+        // Thirty agents: 21 more join QA, one bubble with 23 members.
+        var qa = layout.byId("b4");
+        for (int i = 0; agents.size() < 30; i++) {
+            String id = "extra-" + i;
+            agents.add(new Team.Agent(id, "Agent " + i, i % 2 == 0 ? "claude" : "codex", "", "Extra hands.", "qa"));
+            layout.positions.put(id, new Point2D.Float(qa.x + (i % 5) * 4 - 8, qa.y + (i % 3) * 4));
+            qa.members.add(id);
+        }
+        layout.reconcile(agents);
+        agents = layout.syncAgents(agents);
+        canvas.simulate(8);
+        canvas.fit(false);
+        smokeFrame(15);
+        long started = System.nanoTime();
+        for (int i = 0; i < 20; i++) { smokeFrame(15.1 + i * .01); glFinish(); }
+        System.out.printf("30 agents: %.2f ms per frame%n", (System.nanoTime() - started) / 20 / 1e6);
+        written.add(capture("out/gpu-smoke-30.png"));
+        // Chat captures use the demo team again, without the stress-test agents and canvas edits above.
+        layout.bubbles.clear();
+        layout.positions.clear();
+        demoState();
+        canvas.simulate(4);
+        canvas.fit(false);
+        String chatStage;
+        for (int n = 0; (chatStage = ChatDemo.stage(this, n)) != null; n++) {
+            smokeFrame(20.0 + n);
+            smokeFrame(20.5 + n);
+            written.add(capture("out/gpu-smoke-chat-" + chatStage + ".png"));
+        }
+
+        // A shared team: QA takes jobs from both Core team and UI team, sitting between them with a link from each.
+        chat.back();
+        var qaShared = layout.byId("b4");
+        layout.addParent(qaShared, layout.byId("b2"));
+        qaShared.x = 0;
+        qaShared.y = 330;
+        for (String id : qaShared.members) { var p = layout.positions.get(id); p.x = p.x - 185; }
+        canvas.simulate(4);
+        canvas.fit(false);
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(40);
+        smokeFrame(40.1);
+        written.add(capture("out/gpu-smoke-shared.png"));
+        overlays.parentChooser(layout.byId("b2")); // Management ticked, Core team free, QA dimmed: it reports to UI team
+        smokeFrame(40.2);
+        Ui.Hit looped = ui.hit("parent.2");
+        if (looped != null) { ui.mx = looped.x() + looped.w() - 40; ui.my = looped.y() + looped.h() / 2; }
+        smokeFrame(41.5);
+        smokeFrame(42.5);
+        written.add(capture("out/gpu-smoke-controllers.png"));
+        overlays.closeNow();
+
+        // The bubble menu card at high and low zoom: the agents in its strip end at their zoom-1 size either way.
+        for (float z : new float[]{1.6f, .7f}) {
+            var uiTeam = layout.byId("b2");
+            canvas.zoomAt(z, uiTeam.x, uiTeam.y);
+            smokeFrame(43);
+            canvas.openMenuAtWorld(uiTeam.x, uiTeam.y);
+            ui.mx = -100; ui.my = -100;
+            ui.instant = false;
+            for (double at = 43.05; at < 44; at += 1 / 60.0) smokeFrame(at);
+            ui.instant = true;
+            smokeFrame(44.1);
+            written.add(capture("out/gpu-smoke-menu-zoom-" + Math.round(z * 10) + ".png"));
+            overlays.closeMenu();
+            ui.instant = false;
+            for (double at = 44.2; at < 45.2; at += 1 / 60.0) smokeFrame(at);
+            ui.instant = true;
+        }
+
+        // An agent's menu with the Team lead switch: on for the UI team's lead, flipped off (the lead moves on) and back.
+        var uiLeadTeam = layout.byId("b2");
+        String uiLead = layout.lead(uiLeadTeam);
+        canvas.zoomAt(1, uiLeadTeam.x, uiLeadTeam.y);
+        smokeFrame(46);
+        canvas.simulate(1);
+        var leadAt = layout.positions.get(uiLead);
+        canvas.openMenuAtWorld(leadAt.x, leadAt.y);
+        smokeFrame(46.1);
+        smokeFrame(46.2);
+        Ui.Hit toggle = ui.hit("menu.2"); // chat, edit, then the Team lead switch
+        if (toggle != null) { ui.mx = toggle.x() + 60; ui.my = toggle.y() + toggle.h() / 2; }
+        smokeFrame(46.3);
+        smokeFrame(46.4);
+        written.add(capture("out/gpu-smoke-lead-toggle.png"));
+        if (toggle != null) toggle.click().run();
+        if (toggle == null || uiLead.equals(layout.lead(uiLeadTeam))) throw new IllegalStateException("switching Team lead off did not hand the lead on");
+        if (!overlays.menuOpen()) throw new IllegalStateException("a toggle row closed the menu");
+        smokeFrame(46.5);
+        ui.hit("menu.2").click().run();
+        if (!uiLead.equals(layout.lead(uiLeadTeam))) throw new IllegalStateException("switching Team lead on did not make it lead again");
+        overlays.closeMenu();
+        smokeFrame(46.6);
+
+        // Copy and paste: two UI team agents copied, pasted as a new team (names numbered), pasted into Core team,
+        // duplicated beside themselves, then cut.
+        int before = agents.size();
+        selection.clear();
+        selection.addAll(List.of("ui-dev", "ui-motion"));
+        copyAgents(false);
+        var coreTeam = layout.byId("b3");
+        if (pasteAgents(new Point2D.Float(coreTeam.x + 260, coreTeam.y - 120), null) != 2) throw new IllegalStateException("paste as a new team failed");
+        Set<String> pastedIds = new LinkedHashSet<>(selection);
+        var pastedTeam = layout.groupOf(pastedIds.iterator().next());
+        if (pastedTeam == null || pastedTeam.members.size() != 2 || !pastedTeam.members.containsAll(pastedIds)) throw new IllegalStateException("pasted agents aren't together in a new bubble");
+        if (!Set.of("UI engineer 2", "Motion 2").equals(new HashSet<>(pastedIds.stream().map(id -> agent(id).name()).toList())))
+            throw new IllegalStateException("pasted names weren't numbered: " + pastedIds.stream().map(id -> agent(id).name()).toList());
+        int coreSize = coreTeam.members.size();
+        if (pasteAgents(new Point2D.Float(coreTeam.x, coreTeam.y), coreTeam) != 2 || coreTeam.members.size() != coreSize + 2) throw new IllegalStateException("paste into a bubble failed");
+        duplicateAgents();
+        if (agents.size() != before + 6) throw new IllegalStateException("duplicate failed: " + agents.size());
+        canvas.simulate(3);
+        smokeFrame(47);
+        smokeFrame(47.1);
+        written.add(capture("out/gpu-smoke-paste.png"));
+        copyAgents(true);
+        if (agents.size() != before + 4) throw new IllegalStateException("cut failed: " + agents.size());
+        smokeFrame(47.2);
+        written.addAll(smokeAttachments());
+        System.out.println("GPU smoke PASS: " + glGetString(GL_RENDERER) + " / " + glGetString(GL_VERSION) + " → " + String.join(", ", written));
+    }
+
+    /**
+     * Attachments: pictures, a video and a log in chats with files waiting in the composer, then the feedback markup on
+     * a phone screenshot, sent through the viewer's real path to a runner that records what it gets.
+     */
+    private List<String> smokeAttachments() throws Exception {
+        List<String> written = new ArrayList<>();
+        AttachmentDemo.Seeded seeded = AttachmentDemo.seed(this, true);
+        String key = seeded.key();
+        Conversations.Thread thread = conversations.thread(key);
+        Conversations.Message shared = thread.messages.stream().filter(m -> m.author().equals("ui") && m.attachments().size() == 2).findFirst().orElse(null);
+        if (shared == null || shared.text().contains("ATTACH")) throw new IllegalStateException("the agent reply's ATTACH lines weren't turned into attachments");
+        thread.pending.addAll(seeded.pending());
+        overlays.closeNow();
+        center = Center.TEAM;
+        chat.open(key);
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(50);
+        smokeFrame(50.1);
+        written.add(capture("out/gpu-smoke-attachments.png"));
+        if (images.thumbnail(seeded.picture(), 200, 300, 9) == null) throw new IllegalStateException("the chat thumbnail didn't decode");
+        chat.open(Conversations.bubbleKey("b1"));
+        smokeFrame(50.15);
+        smokeFrame(50.2);
+        written.add(capture("out/gpu-smoke-attachments-report.png"));
+        chat.open(key);
+
+        viewer.open(seeded.picture(), key);
+        viewer.startMarkup();
+        viewer.addMark(24, 40, 732, 720, "Header is far too tall: keep it to one 56 px row with the logo");
+        viewer.addMark(16, 1580, 748, 104, "Pay button is cut off. It has to be fully visible without scrolling");
+        smokeFrame(50.3);
+        // Drawing a box with the mouse maps screen positions to the picture's pixels; its trash button removes it again.
+        Ui.Hit picture = ui.hit("viewer.image");
+        if (picture == null) throw new IllegalStateException("the picture takes no marks");
+        ui.mx = picture.x() + picture.w() * .25f; ui.my = picture.y() + picture.h() * .5f;
+        ui.press();
+        ui.mx = picture.x() + picture.w() * .75f; ui.my = picture.y() + picture.h() * .6f;
+        viewer.drag();
+        viewer.release();
+        ui.release();
+        float[] drawn = viewer.boxes().size() == 3 ? viewer.boxes().get(2) : null;
+        if (drawn == null || Math.abs(drawn[0] - 195) > 2 || Math.abs(drawn[1] - 844) > 2 || Math.abs(drawn[2] - 390) > 2 || Math.abs(drawn[3] - 168.8f) > 2)
+            throw new IllegalStateException("dragging drew the wrong box: " + (drawn == null ? viewer.boxes().size() + " boxes" : Arrays.toString(drawn)));
+        smokeFrame(50.32);
+        Ui.Hit trash = ui.hit("viewer.remove.2");
+        if (trash == null) throw new IllegalStateException("no remove button for the drawn box");
+        trash.click().run();
+        if (viewer.boxes().size() != 2) throw new IllegalStateException("removing a box failed");
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(50.34);
+        smokeFrame(50.4);
+        written.add(capture("out/gpu-smoke-markup.png"));
+
+        Execution real = execution;
+        List<String> sentText = new ArrayList<>();
+        List<Attachments.Attachment> sentFiles = new ArrayList<>();
+        execution = new Execution() {
+            public boolean busy() { return false; }
+            public void sendToBubble(String bubbleId, String text) { sentText.add(text); }
+            public void sendToAgent(String agentId, String text) { sentText.add(text); }
+            public void sendToAgent(String agentId, String text, List<Attachments.Attachment> files) { sentText.add(text); sentFiles.addAll(files); }
+            public void stop() { }
+        };
+        viewer.sendFeedback();
+        execution = real;
+        if (viewer.isOpen() || sentText.size() != 1 || sentFiles.size() != 1) throw new IllegalStateException("feedback wasn't sent: " + sentText + " " + sentFiles);
+        String text = sentText.getFirst();
+        if (!text.contains("Feedback on checkout-phone.png") || !text.contains("\n1. 24,40 732x720: Header is far too tall") || !text.contains("\n2. 16,1580 748x104: Pay button"))
+            throw new IllegalStateException("feedback text: " + text);
+        BufferedImage marked = ImageIO.read(attachments.path(sentFiles.getFirst()).toFile());
+        if (marked.getWidth() != 780 || marked.getHeight() != 1688 || (marked.getRGB(24 + Feedback.stroke(780, 1688) / 2, 300) & 0xffffff) != (Feedback.COLOUR & 0xffffff))
+            throw new IllegalStateException("the marked-up picture doesn't show the first box");
+        thread.pending.clear();
+        smokeFrame(50.5);
+        System.out.println("smoke: attachments OK (" + thread.messages.stream().mapToInt(m -> m.attachments().size()).sum() + " files in " + key + ")");
+        return written;
+    }
+
+    /**
+     * Offscreen recording (POINTBRIDGE_RECORD=file.mp4 with --gpu-smoke): renders the demo team at 60 fps with real
+     * motion while bubble context menus open and close, and pipes the frames to ffmpeg.
+     */
+    private void recordMenuDemo(Path file) throws Exception {
+        ChatDemo.seed(this);
+        ui.instant = false;
+        int[] fw = new int[1], fh = new int[1];
+        glfwGetFramebufferSize(window, fw, fh);
+        Files.createDirectories(file.toAbsolutePath().getParent());
+        Process ffmpeg = new ProcessBuilder("ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+                "-s", fw[0] + "x" + fh[0], "-r", "60", "-i", "-", "-vf", "vflip", "-c:v", "libx264", "-preset", "slow",
+                "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", file.toString())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).start();
+        ByteBuffer pixels = org.lwjgl.BufferUtils.createByteBuffer(fw[0] * fh[0] * 4);
+        byte[] row = new byte[fw[0] * fh[0] * 4];
+        // Open, hold and close a menu on each of these bubbles in turn.
+        String[] bubbles = {"b2", "b3", "b1"};
+        double fps = 60, lead = 1.2, open = 2.6, gap = 1.1, total = lead + bubbles.length * (open + gap);
+        smokeFrame(0);
+        canvas.simulate(3);
+        try (var out = ffmpeg.getOutputStream()) {
+            for (int frame = 0; frame < total * fps; frame++) {
+                double t = frame / fps;
+                double local = t - lead;
+                int cycle = local < 0 ? -1 : (int) (local / (open + gap));
+                double phase = cycle < 0 ? -1 : local - cycle * (open + gap);
+                if (cycle >= 0 && cycle < bubbles.length) {
+                    BubbleLayout.Bubble b = layout.byId(bubbles[cycle]);
+                    if (phase < open && !overlays.menuOpen() && b != null) {
+                        ui.mx = -100;
+                        ui.my = -100;
+                        canvas.openMenuAtWorld(b.x, b.y);
+                        ui.mx = -100;
+                        ui.my = -100;
+                    } else if (phase >= open && overlays.menuOpen()) {
+                        overlays.closeMenu();
+                    }
+                }
+                smokeFrame(1 + t);
+                gpu.flush();
+                pixels.clear();
+                glReadPixels(0, 0, fw[0], fh[0], GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                pixels.get(row);
+                out.write(row);
+            }
+        }
+        int exit = ffmpeg.waitFor();
+        System.out.println("Recorded " + Math.round(total * fps) + " frames to " + file + " (ffmpeg exit " + exit + ")");
+    }
+
+    /** The Build tab after a failed build of the demo configuration: problems beside the output, the result in the info row. */
+    private void smokeBuild(List<String> written) throws Exception {
+        center = Center.TEAM;
+        Builds.Config failing = builds.config("build");
+        if (failing == null) throw new IllegalStateException("smoke: no demo build configuration");
+        if (startBuild(failing, null, "user") != null) throw new IllegalStateException("smoke: the demo build didn't start");
+        long deadline = System.currentTimeMillis() + 20_000;
+        while (builds.busy()) {
+            Runnable task;
+            while ((task = pending.poll()) != null) task.run();
+            if (System.currentTimeMillis() > deadline) throw new IllegalStateException("smoke: the demo build didn't finish");
+            Thread.sleep(20);
+        }
+        BuildRunner.Result result = builds.last();
+        List<Builds.Problem> problems = builds.problems();
+        if (result == null || result.ok() || result.exit() != 1 || problems.size() != 3 || !"src/main/java/net/nil/NilMod.java".equals(problems.getFirst().path()) || problems.getFirst().line() != 42)
+            throw new IllegalStateException("smoke: unexpected build result " + result + " " + problems);
+        if (!remote.state(true).contains("\"build\":{\"tool\":\"gradle\"")) throw new IllegalStateException("smoke: the snapshot has no build object");
+        live.showTab(LivePanel.BUILD);
+        overlays.closeNow();
+        // Gradle tasks typed into the command field, with the command they resolve to.
+        buildPanel.editCommand("clean build --info");
+        smokeFrame(12.0);
+        smokeFrame(12.5);
+        written.add(capture("out/gpu-smoke-build.png"));
+        ui.focus(null);
+        // The build menu with a recent command and a saved shortcut.
+        if (runBuildCommand("echo from the command field", "user") != null) throw new IllegalStateException("smoke: the one-off command didn't start");
+        Builds.Config shortcut = builds.addCustom("Dev client", "runClient --args=\"--username Dev\"");
+        if (!shortcut.command().equals("./gradlew runClient --args=\"--username Dev\"")) throw new IllegalStateException("smoke: shortcut resolved to " + shortcut.command());
+        while (builds.busy()) {
+            Runnable task;
+            while ((task = pending.poll()) != null) task.run();
+            if (System.currentTimeMillis() > deadline + 20_000) throw new IllegalStateException("smoke: the one-off command didn't finish");
+            Thread.sleep(20);
+        }
+        smokeFrame(12.6);
+        Ui.Hit pick = ui.hit("live.build.pick");
+        if (pick == null) throw new IllegalStateException("smoke: no build picker");
+        pick.click().run();
+        ui.mx = pick.x() + 60;
+        ui.my = pick.y() + pick.h() + 40;
+        smokeFrame(12.8);
+        smokeFrame(13.2);
+        written.add(capture("out/gpu-smoke-build-menu.png"));
+        overlays.closeMenu();
+        builds.removeCustom(shortcut.id());
+        buildPanel.editCommand("");
+        ui.focus(null);
+        smokeFrame(13.3);
+        live.showTab(LivePanel.ACTIVITY);
+        System.out.println("smoke: build OK (" + problems.size() + " problems, " + builds.lines().size() + " output lines)");
+    }
+
+    private void smokeFrame(double time) {
+        render(time);
+    }
+
+    /** The Project menu (the open project ticked, recent ones, found folders) and Manage projects, on throwaway folders. */
+    private void smokeProjects(List<String> written) throws Exception {
+        Path root = Files.createTempDirectory("pointbridge-smoke-projects-");
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> Attachments.deleteTree(root)));
+        String[][] folders = {{"nilmod", "build.gradle"}, {"portfolio-site", "package.json"}, {"voxel-engine", "Cargo.toml"}, {"notes", ".git"}};
+        List<Path> made = new ArrayList<>();
+        for (String[] f : folders) {
+            Path dir = Files.createDirectories(root.resolve(f[0]));
+            if (f[1].startsWith(".")) Files.createDirectories(dir.resolve(f[1])); else Files.writeString(dir.resolve(f[1]), "");
+            made.add(dir);
+        }
+        long now = System.currentTimeMillis();
+        projects.setDiscovered(List.of(made.get(2), made.get(3)));
+        projects.opened(made.get(1), now - 86_400_000);
+        projects.opened(made.get(0), now - 3_600_000);
+        projects.opened(projectPath(), now);
+        smokeFrame(2.9965);
+        Ui.Hit header = ui.hit("tree.header");
+        if (header != null) header.click().run();
+        smokeFrame(2.997);
+        smokeFrame(2.9975);
+        written.add(capture("out/gpu-smoke-projects.png"));
+        overlays.closeMenu();
+        overlays.projects();
+        smokeFrame(2.998);
+        smokeFrame(2.9985);
+        written.add(capture("out/gpu-smoke-projects-manage.png"));
+        overlays.closeNow();
+    }
+
+    /**
+     * The Connect phone dialog with the Screen switch on and set up, then the "Phone has control" pill. A preview backend
+     * stands in for the helpers: no portal, no capture, no input devices.
+     */
+    private void smokeScreen(List<String> written) throws Exception {
+        remote.screenBackend = new ScreenShare.Backend() {
+            public ScreenShare.Capture capture(int max, java.util.function.Consumer<Map<String, Object>> events) throws IOException { throw new IOException("preview"); }
+            public String probe() { return null; }
+            public boolean permitted() { return true; }
+            public ScreenInput.Device inputDevice() { return ScreenShare.logging(new ArrayList<>()); }
+            public int[] setup() { return new int[]{3840, 2400}; }
+        };
+        remote.setScreenEnabled(true);
+        ScreenShare share = remote.screen();
+        share.setSize(3840, 2400);
+        for (int i = 0; i < 100 && !share.ready(); i++) Thread.sleep(10);
+        overlays.phone();
+        smokeFrame(2.97);
+        smokeFrame(2.98);
+        written.add(capture("out/gpu-smoke-phone-screen.png"));
+        overlays.closeNow();
+        share.input().apply(Map.of("t", "move", "dx", 1.0, "dy", 0.0));
+        smokeFrame(2.99);
+        smokeFrame(2.995);
+        written.add(capture("out/gpu-smoke-screen-pill.png"));
+        if (!share.session() || !share.control()) throw new IllegalStateException("smoke: input should start a screen session with control");
+        remote.setScreenEnabled(false);
+        smokeFrame(2.996);
+    }
+
+    private String capture(String file) throws IOException {
+        gpu.flush();
+        int[] fw = new int[1], fh = new int[1];
+        glfwGetFramebufferSize(window, fw, fh);
+        ByteBuffer pixels = org.lwjgl.BufferUtils.createByteBuffer(fw[0] * fh[0] * 4);
+        glReadPixels(0, 0, fw[0], fh[0], GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        BufferedImage image = new BufferedImage(fw[0], fh[0], BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < fh[0]; y++)
+            for (int x = 0; x < fw[0]; x++) {
+                int i = ((fh[0] - 1 - y) * fw[0] + x) * 4;
+                image.setRGB(x, y, ((pixels.get(i) & 255) << 16) | ((pixels.get(i + 1) & 255) << 8) | (pixels.get(i + 2) & 255));
+            }
+        Path path = Path.of(file);
+        Files.createDirectories(path.getParent());
+        ImageIO.write(image, "png", path.toFile());
+        return file;
+    }
+}

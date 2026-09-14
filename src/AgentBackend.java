@@ -1,0 +1,76 @@
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+/**
+ * Runs one agent turn: a prompt in, streamed events out, a final reply back. {@link CliAgent}
+ * drives the real Claude Code / Codex CLIs; tests substitute a scripted fake.
+ */
+interface AgentBackend {
+    enum Purpose { CHAT, DISCUSS, DECIDE, WORK, REPORT }
+
+    /**
+     * @param system  role and rules (Claude: appended system prompt; Codex: prepended to the prompt)
+     * @param canEdit false for read-only turns (discussion, planning, reports)
+     * @param readDir a folder outside {@code dir} the CLI must be allowed to read (the attachment store), or null
+     * @param images  image files attached to what this turn is about, for CLIs that take images on the command line
+     */
+    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images) {
+        public Turn {
+            images = images == null ? List.of() : List.copyOf(images);
+        }
+
+        public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit) {
+            this(agent, purpose, system, prompt, dir, canEdit, null, List.of());
+        }
+    }
+
+    /** Receives what the agent does while it works. Called on the backend's worker thread. */
+    interface Listener {
+        /** kind ∈ message, think, read, search, edit, command, task, report, handoff, error. */
+        void activity(String kind, String detail, String path);
+
+        /** Short present-tense description, e.g. "Editing src/Ui.java". */
+        void doing(String text);
+
+        /** Raw CLI output (complete lines, newline-terminated). */
+        void output(String chunk);
+    }
+
+    /** Returns the agent's final reply. */
+    String run(Turn turn, Listener listener, Cancel cancel) throws LimitReached, Stopped, Exception;
+
+    /** The provider refused the turn because a usage, rate or session limit was reached. */
+    final class LimitReached extends Exception {
+        LimitReached(String message) { super(message); }
+    }
+
+    /** The turn was cancelled by the user. */
+    final class Stopped extends Exception {
+        Stopped() { super("Run stopped."); }
+    }
+
+    /** Cancellation shared by every turn of one job; cancelling runs the registered kill hooks. */
+    final class Cancel {
+        private volatile boolean cancelled;
+        private final List<Runnable> hooks = new CopyOnWriteArrayList<>();
+
+        boolean cancelled() { return cancelled; }
+
+        void check() throws Stopped { if (cancelled) throw new Stopped(); }
+
+        /** Registers a hook (run immediately when already cancelled); the returned handle unregisters it. */
+        Runnable onCancel(Runnable hook) {
+            hooks.add(hook);
+            if (cancelled) hook.run();
+            return () -> hooks.remove(hook);
+        }
+
+        void cancel() {
+            cancelled = true;
+            for (Runnable hook : hooks) {
+                try { hook.run(); } catch (RuntimeException ignored) { /* keep cancelling the rest */ }
+            }
+        }
+    }
+}

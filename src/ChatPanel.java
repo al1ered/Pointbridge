@@ -1,0 +1,1278 @@
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Chats, laid out like Telegram. The panel opens on a list of even rows: each bubble's group chat
+ * followed by the agents in it, every row a round avatar, a name, the last message and its time.
+ * Clicking a row opens the conversation: a header with the avatar and who is typing, message
+ * bubbles with tails and timestamps (yours on the right), service notes and date pills in the
+ * middle, and the composer box.
+ */
+final class ChatPanel {
+    private static final float PAD = 12, LIST_HEADER = Ui.HEADER, ROW = 58, LIST_AVATAR = 42, HEADER = Ui.HEADER, HEADER_AVATAR = 22,
+            AVATAR = 30, SIZE = 12.5f, LINE = 19, CODE_SIZE = 11.5f, CODE_LINE = 17, BX = 10, BY = 6, RADIUS = 14,
+            JOINED = 5, TAIL = 6, NAME_LINE = 18, TIME_SIZE = 10.5f, PILL_SIZE = 11.5f;
+    private static final int IN = 0xff212121, OUT = 0xff3a3a3a,
+            CODE_PLATE = 0xff111111, PILL = 0xff1c1c1c, ROW_HOVER = 0xff171717,
+            BADGE = 0xff3a3a3a, SEPARATOR = 0xff1a1a1a;
+    private static final Pattern HEADING = Pattern.compile("^\\s*#{1,4}\\s+(.*)$"),
+            BULLET = Pattern.compile("^(\\s*)([-*•]|\\d{1,2}[.)])\\s+(.*)$");
+    private static final ZoneId ZONE = ZoneId.systemDefault();
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm").withZone(ZONE),
+            WEEKDAY = DateTimeFormatter.ofPattern("EEE").withZone(ZONE), SHORT_DATE = DateTimeFormatter.ofPattern("d MMM").withZone(ZONE),
+            LONG_DATE = DateTimeFormatter.ofPattern("MMMM d").withZone(ZONE);
+
+    private final GpuWorkspace app;
+
+    /** Scroll state per thread. */
+    private static final class View {
+        float scroll, target;
+        boolean follow = true;
+    }
+
+    private final Map<String, View> views = new HashMap<>();
+    private final Map<Conversations.Message, Block> blocks = new HashMap<>();
+    private final Set<Conversations.Message> expanded = new HashSet<>();
+    private float lastWidth, listScroll, listTarget;
+    /** The list of chats is showing (no conversation open). */
+    private boolean listShown = true;
+    private double switchedAt = -1;
+
+    ChatPanel(GpuWorkspace app) { this.app = app; }
+
+    /** Another project's chats loaded: back to the list, with no scroll positions or layouts kept from the old ones. */
+    void reset() {
+        views.clear();
+        blocks.clear();
+        expanded.clear();
+        listShown = true;
+        listScroll = listTarget = 0;
+        if (app.ui != null && app.ui.focus != null && app.ui.focus.startsWith("composer")) app.ui.focus(null);
+    }
+
+    // ── Public API ────────────────────────────────────────────────────────
+
+    void scroll(double dy) {
+        String key = activeKey();
+        if (key == null) {
+            listTarget -= (float) dy * 40;
+            return;
+        }
+        View view = view(key);
+        view.target -= (float) dy * 48;
+        view.follow = false;
+    }
+
+    /** The open conversation, or null while the list is showing. */
+    String activeKey() {
+        Conversations c = app.conversations;
+        if (listShown || c.active == null || !valid(c.active)) return null;
+        return c.active;
+    }
+
+    void open(String key) {
+        key = key == null ? null : app.chatKey(key); // a one-agent team's chat is its agent's
+        if (key == null || !valid(key)) return;
+        app.conversations.activate(key);
+        view(key).follow = true;
+        if (listShown) switchedAt = app.ui.time;
+        listShown = false;
+    }
+
+    /** Closes the conversation and shows the list. */
+    void back() {
+        if (!listShown) switchedAt = app.ui.time;
+        listShown = true;
+        app.conversations.active = null;
+        if (app.ui.focus != null && app.ui.focus.startsWith("composer")) app.ui.focus(null);
+    }
+
+    void prefill(String key, String text) {
+        open(key);
+        TextInput draft = app.conversations.thread(key).draft;
+        draft.set(draft.isBlank() ? text : draft.value() + "\n" + text);
+        focusComposer();
+    }
+
+    /** Focuses the composer; from the list this opens the main bubble's chat first. */
+    void focusComposer() {
+        if (activeKey() == null) {
+            var root = app.layout.root();
+            if (root == null) return;
+            open(Conversations.bubbleKey(root.id));
+        }
+        app.ui.focus("composer");
+    }
+
+    void send() {
+        String key = activeKey();
+        if (key == null) return;
+        Conversations.Thread thread = app.conversations.thread(key);
+        TextInput draft = thread.draft;
+        if (draft.isBlank() && thread.pending.isEmpty()) return;
+        if (app.execution == null || app.execution.busy()) {
+            app.overlays.toast("A run is in progress. Stop it or wait for it to finish.", Overlays.INFO);
+            return;
+        }
+        String text = draft.value().strip();
+        List<Attachments.Attachment> files = List.copyOf(thread.pending);
+        draft.set("");
+        thread.pending.clear();
+        view(key).follow = true;
+        app.sendChat(key, text, files);
+    }
+
+    // ── Thread helpers ────────────────────────────────────────────────────
+
+    private View view(String key) { return views.computeIfAbsent(key, k -> new View()); }
+
+    private boolean valid(String key) {
+        String id = Conversations.targetId(key);
+        return Conversations.isBubble(key) ? app.layout.byId(id) != null : app.agent(id) != null;
+    }
+
+    String title(String key) {
+        String id = Conversations.targetId(key);
+        if (Conversations.isBubble(key)) {
+            var b = app.layout.byId(id);
+            return b == null ? "Bubble" : b.name;
+        }
+        Team.Agent a = app.agent(id);
+        return a == null ? "Agent" : a.name();
+    }
+
+    private String authorName(String author) {
+        if (author.equals("user")) return "You";
+        if (author.equals("system")) return "Pointbridge";
+        if (author.startsWith("bubble:")) {
+            var b = app.layout.byId(author.substring(7));
+            return b == null ? "Another bubble" : b.name;
+        }
+        Team.Agent a = app.agent(author);
+        return a == null ? "Removed agent" : a.name();
+    }
+
+    private static boolean busyStatus(String status) {
+        return status != null && switch (status) { case "Working", "Thinking", "Discussing" -> true; default -> false; };
+    }
+
+    /** "Planner is typing…", "Planner and Motion are typing…" or null. */
+    private String typingLine(Conversations.Thread thread, boolean group) {
+        if (thread == null || thread.typing.isEmpty()) return null;
+        List<String> names = new ArrayList<>();
+        boolean working = false;
+        for (String id : thread.typing) {
+            Team.Agent a = app.agent(id);
+            names.add(a == null ? "An agent" : a.name());
+            if ("Working".equals(app.statuses.get(id))) working = true;
+        }
+        String verb = working ? "working" : "typing";
+        if (!group) return verb + "…";
+        return switch (names.size()) {
+            case 1 -> names.getFirst() + " is " + verb + "…";
+            case 2 -> names.get(0) + " and " + names.get(1) + " are " + verb + "…";
+            default -> names.size() + " agents are " + verb + "…";
+        };
+    }
+
+    /** One line of plain text from a message: no code fences, markdown markers or line breaks. */
+    private static String oneLine(String text) {
+        StringBuilder b = new StringBuilder();
+        boolean code = false;
+        for (String line : text.split("\n")) {
+            if (line.strip().startsWith("```")) { code = !code; continue; }
+            String clean = line.replace("**", "").replaceFirst("^\\s*(#{1,4}|[-*•])\\s+", "").strip();
+            if (clean.isEmpty()) continue;
+            if (!b.isEmpty()) b.append(' ');
+            b.append(clean);
+            if (b.length() > 240) break;
+        }
+        return b.toString().replaceAll("\\s+", " ");
+    }
+
+    private static String listTime(long at) {
+        Instant instant = Instant.ofEpochMilli(at);
+        long days = ChronoUnit.DAYS.between(LocalDate.ofInstant(instant, ZONE), LocalDate.now(ZONE));
+        if (days <= 0) return CLOCK.format(instant);
+        if (days < 7) return WEEKDAY.format(instant);
+        return SHORT_DATE.format(instant);
+    }
+
+    private static String dayLabel(long at) {
+        Instant instant = Instant.ofEpochMilli(at);
+        long days = ChronoUnit.DAYS.between(LocalDate.ofInstant(instant, ZONE), LocalDate.now(ZONE));
+        if (days <= 0) return "Today";
+        if (days == 1) return "Yesterday";
+        return LONG_DATE.format(instant);
+    }
+
+    private static long day(long at) { return LocalDate.ofInstant(Instant.ofEpochMilli(at), ZONE).toEpochDay(); }
+
+    // ── Avatars ───────────────────────────────────────────────────────────
+
+    /** An agent's profile picture: its provider logo on the panel's own background, no frame. */
+    private void agentAvatar(Team.Agent a, float cx, float cy, float d) {
+        // Centred exactly (no rounding), so the logo moves smoothly while the list scrolls or slides.
+        float logo = d * .5f;
+        if (a != null) app.icons.provider(a.provider(), a.model(), cx - logo / 2, cy - logo / 2, logo, 255);
+        else app.icons.draw("ui/bot", cx - logo / 2, cy - logo / 2, logo, Ui.TEXT_3);
+    }
+
+    /** A group chat's picture: the bubble's members' logos (up to three) clustered in the avatar's space. */
+    private void bubbleAvatar(BubbleLayout.Bubble b, float cx, float cy, float d) {
+        List<Team.Agent> members = new ArrayList<>();
+        if (b != null) for (String id : b.members) {
+            Team.Agent a = app.agent(id);
+            if (a != null && members.size() < 3) members.add(a);
+        }
+        switch (members.size()) {
+            case 0 -> app.icons.draw("ui/users", cx - d * .22f, cy - d * .22f, d * .44f, Ui.TEXT_3);
+            case 1 -> logoAt(members.get(0), cx, cy, d * .5f);
+            case 2 -> {
+                logoAt(members.get(0), cx - d * .19f, cy, d * .34f);
+                logoAt(members.get(1), cx + d * .19f, cy, d * .34f);
+            }
+            default -> {
+                logoAt(members.get(0), cx, cy - d * .17f, d * .3f);
+                logoAt(members.get(1), cx - d * .18f, cy + d * .14f, d * .3f);
+                logoAt(members.get(2), cx + d * .18f, cy + d * .14f, d * .3f);
+            }
+        }
+    }
+
+    private void logoAt(Team.Agent a, float cx, float cy, float size) {
+        app.icons.provider(a.provider(), a.model(), cx - size / 2, cy - size / 2, size, 255);
+    }
+
+    /** Avatar for a thread key or a message author ("bubble:id" or an agent id). */
+    private void avatarFor(String who, float cx, float cy, float d) {
+        if (who.startsWith("bubble:")) bubbleAvatar(app.layout.byId(who.substring(7)), cx, cy, d);
+        else agentAvatar(app.agent(who.startsWith("agent:") ? who.substring(6) : who), cx, cy, d);
+    }
+
+    // ── Draw ──────────────────────────────────────────────────────────────
+
+    void draw(float x, float y, float w, float h) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        ui.panel(x, y, w, h, Ui.PANEL);
+        ui.region("chat", x, y, w, h, Ui.CURSOR_ARROW, null);
+        if (Math.abs(w - lastWidth) > .5f) { blocks.clear(); lastWidth = w; }
+        if (blocks.size() > 5000) blocks.clear();
+        String key = activeKey();
+        if (key == null) {
+            // Nothing open, or the open agent or bubble was removed.
+            listShown = true;
+            app.conversations.active = null;
+        }
+
+        float enter = switchedAt < 0 ? 1 : Ui.easeOut(ui.progress(switchedAt, .18));
+        gpu.clip(x, y, w, h);
+        gpu.pushOpacity(enter);
+        gpu.pushTransform();
+        gpu.translate((1 - enter) * (listShown ? -12 : 12), 0);
+        if (key == null) drawList(x, y, w, h);
+        else drawConversation(key, x, y, w, h);
+        gpu.popTransform();
+        gpu.popOpacity();
+        gpu.unclip();
+    }
+
+    // ── List ──────────────────────────────────────────────────────────────
+
+    /** A group chat row (agent null) or one of its members. */
+    private record Entry(String key, BubbleLayout.Bubble bubble, Team.Agent agent) {}
+
+    /** Bubbles from the main bubble down (depth first), each followed by its members, lead first. */
+    private List<Entry> entries() {
+        BubbleLayout layout = app.layout;
+        List<BubbleLayout.Bubble> order = new ArrayList<>();
+        Set<BubbleLayout.Bubble> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        var root = layout.root();
+        if (root != null) walk(root, order, seen);
+        for (var b : layout.bubbles) if (layout.parentOf(b) == null) walk(b, order, seen);
+        for (var b : layout.bubbles) walk(b, order, seen);
+        List<Entry> out = new ArrayList<>();
+        for (var b : order) {
+            // A team of one has no group chat: its agent's row is the team's chat.
+            if (b.members.size() > 1) out.add(new Entry(Conversations.bubbleKey(b.id), b, null));
+            for (String id : b.members) {
+                Team.Agent a = app.agent(id);
+                if (a != null) out.add(new Entry(Conversations.agentKey(id), b, a));
+            }
+        }
+        return out;
+    }
+
+    private void walk(BubbleLayout.Bubble b, List<BubbleLayout.Bubble> order, Set<BubbleLayout.Bubble> seen) {
+        if (!seen.add(b)) return;
+        order.add(b);
+        for (var child : app.layout.children(b)) walk(child, order, seen);
+    }
+
+    private void drawList(float x, float y, float w, float h) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        gpu.textMid("Chats", x + 14, y + LIST_HEADER / 2, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);
+
+        List<Entry> entries = entries();
+        float top = y + LIST_HEADER + 1, viewH = h - LIST_HEADER - 1;
+        if (entries.isEmpty()) {
+            pill("No chats yet", x + w / 2, top + viewH / 2 - 11);
+            return;
+        }
+        float maxScroll = Math.max(0, entries.size() * ROW + 12 - viewH);
+        listTarget = Ui.clamp(listTarget, 0, maxScroll);
+        listScroll = Ui.clamp(listScroll + (listTarget - listScroll) * (ui.instant ? 1 : 1 - (float) Math.exp(-16 * ui.dt)), 0, maxScroll);
+        if (Math.abs(listTarget - listScroll) > .01f) ui.animating = true; else listScroll = listTarget;
+
+        gpu.clip(x, top, w, viewH);
+        float ry = top + 6 - listScroll;
+        for (int i = 0; i < entries.size(); i++) {
+            Entry e = entries.get(i);
+            if (i > 0 && e.agent() == null && ry > top - ROW) {
+                // A hairline where the next group chat starts, inset to the text like Telegram's separators.
+                ui.hairline(x + PAD + LIST_AVATAR + 12, ry, x + w - PAD, SEPARATOR);
+            }
+            if (ry + ROW > top && ry < top + viewH) drawEntry(e, x, ry, w, top, viewH);
+            ry += ROW;
+        }
+        gpu.unclip();
+    }
+
+    private void drawEntry(Entry e, float x, float ry, float w, float top, float viewH) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        boolean group = e.agent() == null;
+        String id = "chat.row." + e.key();
+        float visibleTop = Math.max(ry, top), visibleBottom = Math.min(ry + ROW, top + viewH);
+        if (visibleBottom > visibleTop) ui.region(id, x + 6, visibleTop, w - 12, visibleBottom - visibleTop, Ui.CURSOR_HAND, () -> open(e.key()));
+        float hoverT = ui.ease("hover." + id, ui.hover(id));
+        if (hoverT > .01f) Render2D.fillRound(gpu, x + 6, ry + 2, w - 12, ROW - 4, 10, Ui.alpha(ROW_HOVER, hoverT));
+
+        float cy = ry + ROW / 2;
+        float ax = x + PAD + LIST_AVATAR / 2;
+        if (group) bubbleAvatar(e.bubble(), ax, cy, LIST_AVATAR);
+        else agentAvatar(e.agent(), ax, cy, LIST_AVATAR);
+
+        Conversations.Thread thread = app.conversations.threads.get(e.key());
+        Conversations.Message last = thread == null || thread.messages.isEmpty() ? null : thread.messages.getLast();
+        float tx = x + PAD + LIST_AVATAR + 12, right = x + w - PAD - 4;
+        float nameY = cy - 9, previewY = cy + 10;
+
+        String time = last == null ? null : listTime(last.at());
+        float timeW = time == null ? 0 : gpu.textWidth(time, 11, GpuContext.REGULAR) + 8;
+        if (time != null) gpu.textMid(time, right - timeW + 8, nameY, 11, Ui.TEXT_3, GpuContext.REGULAR);
+        String name = group ? e.bubble().name : e.agent().name();
+        gpu.textMid(gpu.ellipsize(name, right - timeW - tx, 13, GpuContext.MEDIUM), tx, nameY, 13, Ui.TEXT, GpuContext.MEDIUM);
+
+        int unread = thread == null ? 0 : thread.unread;
+        float badgeW = 0;
+        if (unread > 0) {
+            String count = unread > 99 ? "99+" : String.valueOf(unread);
+            float bw = Math.max(18, gpu.textWidth(count, 10.5f, GpuContext.SEMIBOLD) + 11);
+            Render2D.fillRound(gpu, right - bw, previewY - 9, bw, 18, 9, BADGE);
+            gpu.textMid(count, right - bw + (bw - gpu.textWidth(count, 10.5f, GpuContext.SEMIBOLD)) / 2, previewY, 10.5f, Ui.TEXT, GpuContext.SEMIBOLD);
+            badgeW = bw + 8;
+        }
+
+        // Second line: who is typing or working, else the last message, else who this is.
+        float room = right - badgeW - tx;
+        String typing = typingLine(thread, group);
+        String status = group ? null : app.statuses.get(e.agent().id());
+        if (typing != null) {
+            gpu.textMid(gpu.ellipsize(typing, room, 12, GpuContext.REGULAR), tx, previewY, 12, Ui.TEXT_2, GpuContext.REGULAR);
+        } else if (busyStatus(status)) {
+            String doing = app.doing(e.agent().id());
+            String line = doing == null || doing.isBlank() ? status.toLowerCase(Locale.ROOT) + "…" : oneLine(doing);
+            gpu.textMid(gpu.ellipsize(line, room, 12, GpuContext.REGULAR), tx, previewY, 12, Ui.TEXT_2, GpuContext.REGULAR);
+        } else if (last != null) {
+            String prefix = last.author().equals("system") ? "" : last.author().equals("user") ? "You: "
+                    : group || last.author().startsWith("bubble:") ? authorName(last.author()) + ": " : "";
+            float px = tx;
+            if (!prefix.isEmpty()) {
+                String shownPrefix = gpu.ellipsize(prefix, room * .5f, 12, GpuContext.REGULAR);
+                gpu.textMid(shownPrefix, px, previewY, 12, Ui.TEXT_2, GpuContext.REGULAR);
+                px += gpu.textWidth(shownPrefix, 12, GpuContext.REGULAR);
+            }
+            String preview = oneLine(last.text());
+            if (!last.attachments().isEmpty()) preview = preview.isEmpty() ? filesLabel(last.attachments()) : filesLabel(last.attachments()) + ", " + preview;
+            gpu.textMid(gpu.ellipsize(preview, tx + room - px, 12, GpuContext.REGULAR), px, previewY, 12, Ui.TEXT_3, GpuContext.REGULAR);
+        } else {
+            String about;
+            if (group) {
+                int n = e.bubble().members.size();
+                about = n + (n == 1 ? " member" : " members");
+            } else {
+                Team.Agent a = e.agent();
+                about = a.role().isBlank() ? Icons.providerLabel(a.provider()) : oneLine(a.role());
+            }
+            gpu.textMid(gpu.ellipsize(about, room, 12, GpuContext.REGULAR), tx, previewY, 12, Ui.TEXT_3, GpuContext.REGULAR);
+        }
+    }
+
+    // ── Conversation ──────────────────────────────────────────────────────
+
+    private void drawConversation(String key, float x, float y, float w, float h) {
+        Conversations.Thread thread = app.conversations.thread(key);
+        thread.unread = 0;
+        float composerH = composerHeight(thread, w - 24);
+        float composerY = y + h - 12 - composerH;
+        float top = y + HEADER + 1;
+        drawMessages(key, thread, x, top, w, composerY - 8 - top);
+        drawHeader(key, thread, x, y, w);
+        drawComposer(key, thread, x + 12, composerY, w - 24, composerH);
+    }
+
+    /** One row, the same height and title size as the Project and Live headers, with no bar or stroke. */
+    private void drawHeader(String key, Conversations.Thread thread, float x, float y, float w) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        String id = Conversations.targetId(key);
+        boolean group = Conversations.isBubble(key);
+        float cy = y + HEADER / 2;
+        ui.iconButton("chat.back", "chevron-left", x + 6, cy - 12, 24, 16, "All chats", this::back);
+        avatarFor(key, x + 34 + HEADER_AVATAR / 2, cy, HEADER_AVATAR);
+
+        float tx = x + 34 + HEADER_AVATAR + 8;
+        float edit = x + w - 8 - 24;
+        Runnable onEdit = group ? () -> renameBubble(id) : () -> app.overlays.agentEditor(id);
+        ui.iconButton("chat.header.edit", "pencil", edit, cy - 12, 24, 13, group ? "Rename bubble" : "Agent settings\tE", onEdit);
+        float room = edit - 8 - tx;
+        String name = gpu.ellipsize(title(key), room * .6f, Ui.TITLE_SIZE, GpuContext.MEDIUM);
+        gpu.textMid(name, tx, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);
+
+        // Who is typing or working, else the member count or the agent's CLI, after the name.
+        String subtitle = typingLine(thread, group);
+        boolean live = subtitle != null;
+        BubbleLayout.Bubble team = group ? null : app.teamOfChat(key);
+        if (subtitle == null && team != null) {
+            subtitle = "requests go to “" + team.name + "”";
+        } else if (subtitle == null && group) {
+            var b = app.layout.byId(id);
+            int n = b == null ? 0 : b.members.size();
+            subtitle = n + (n == 1 ? " member" : " members");
+        } else if (subtitle == null) {
+            Team.Agent a = app.agent(id);
+            String status = app.statuses.get(id);
+            if (busyStatus(status)) {
+                subtitle = status.toLowerCase(Locale.ROOT) + "…";
+                live = true;
+            } else {
+                subtitle = a == null ? "" : Icons.providerLabel(a.provider()) + (a.model().isBlank() ? "" : " " + a.model());
+            }
+        }
+        float sx = tx + gpu.textWidth(name, Ui.TITLE_SIZE, GpuContext.MEDIUM) + 10;
+        gpu.textMid(gpu.ellipsize(subtitle, tx + room - sx, 11.5f, GpuContext.REGULAR), sx, cy, 11.5f, live ? Ui.TEXT_2 : Ui.TEXT_3, GpuContext.REGULAR);
+    }
+
+    private void renameBubble(String id) {
+        var b = app.layout.byId(id);
+        if (b == null) return;
+        app.overlays.prompt("Rename bubble", "The name agents and chats use for this team.", b.name, "Rename", name -> {
+            if (app.change(() -> b.name = name, null)) app.overlays.toast("Renamed to “" + name + "”", Overlays.OK);
+        });
+    }
+
+    // ── Message layout ────────────────────────────────────────────────────
+
+    private enum Style { BODY, HEADING, BULLET, CODE_START, CODE, CODE_END, BLANK }
+
+    private record Row(String text, Style style, float indent, String marker) {
+        float height() {
+            return switch (style) {
+                case BODY, BULLET -> LINE;
+                case HEADING -> LINE + 3;
+                case CODE -> CODE_LINE;
+                case CODE_START, CODE_END -> 7;
+                case BLANK -> 8;
+            };
+        }
+    }
+
+    /**
+     * Wrapped text; blocks longer than {@code collapseAt} rows show {@code keep} rows until expanded.
+     * {@code lastWidth} is the width of the final text row, or -1 when it ends in code.
+     */
+    private record Block(float width, List<Row> rows, float height, float widest, float collapsedHeight, int collapseAt, int keep, float lastWidth) {
+        boolean collapsible() { return rows.size() > collapseAt; }
+    }
+
+    private Block block(Conversations.Message m, float width) {
+        Block cached = blocks.get(m);
+        if (cached != null && Math.abs(cached.width() - width) < .5f) return cached;
+        // Jobs and reports fold early; conversation stays readable unless it is very long.
+        boolean job = m.kind() == Conversations.Kind.TASK || m.kind() == Conversations.Kind.REPORT;
+        Block b = layout(m.text(), width, job ? 18 : 60, job ? 12 : 40);
+        blocks.put(m, b);
+        return b;
+    }
+
+    /** Wraps message text into rows: paragraphs, headings, list items and fenced code blocks. */
+    private Block layout(String text, float width, int collapseAt, int keep) {
+        GpuContext gpu = app.gpu;
+        List<Row> rows = new ArrayList<>();
+        boolean code = false;
+        float widest = 0, lastWidth = 0;
+        for (String raw : text.strip().split("\n", -1)) {
+            String line = raw.replace("\t", "    ");
+            if (line.strip().startsWith("```")) {
+                rows.add(new Row("", code ? Style.CODE_END : Style.CODE_START, 0, null));
+                code = !code;
+                if (code) widest = width;
+                lastWidth = -1;
+                continue;
+            }
+            if (code) {
+                for (String part : gpu.wrap(line, width - 20, CODE_SIZE, GpuContext.MONO)) rows.add(new Row(part, Style.CODE, 0, null));
+                continue;
+            }
+            if (line.isBlank()) {
+                if (!rows.isEmpty() && rows.getLast().style() != Style.BLANK) rows.add(new Row("", Style.BLANK, 0, null));
+                continue;
+            }
+            String clean = line.replace("**", "");
+            Matcher heading = HEADING.matcher(clean), bullet = BULLET.matcher(clean);
+            if (heading.matches()) {
+                for (String part : gpu.wrap(heading.group(1), width, SIZE, GpuContext.SEMIBOLD)) {
+                    rows.add(new Row(part, Style.HEADING, 0, null));
+                    lastWidth = gpu.textWidth(part, SIZE, GpuContext.SEMIBOLD);
+                    widest = Math.max(widest, lastWidth);
+                }
+            } else if (bullet.matches()) {
+                String marker = bullet.group(2).matches("[-*•]") ? "–" : bullet.group(2);
+                float indent = Math.min(3, bullet.group(1).length() / 2) * 12 + gpu.textWidth(marker, SIZE, GpuContext.REGULAR) + 7;
+                boolean first = true;
+                for (String part : gpu.wrap(bullet.group(3), width - indent, SIZE, GpuContext.REGULAR)) {
+                    rows.add(new Row(part, Style.BULLET, indent, first ? marker : null));
+                    lastWidth = indent + gpu.textWidth(part, SIZE, GpuContext.REGULAR);
+                    widest = Math.max(widest, lastWidth);
+                    first = false;
+                }
+            } else {
+                for (String part : gpu.wrap(clean, width, SIZE, GpuContext.REGULAR)) {
+                    rows.add(new Row(part, Style.BODY, 0, null));
+                    lastWidth = gpu.textWidth(part, SIZE, GpuContext.REGULAR);
+                    widest = Math.max(widest, lastWidth);
+                }
+            }
+        }
+        if (code) rows.add(new Row("", Style.CODE_END, 0, null));
+        while (!rows.isEmpty() && rows.getLast().style() == Style.BLANK) rows.removeLast();
+        if (rows.isEmpty()) rows.add(new Row("", Style.BODY, 0, null));
+        float height = 0, collapsed = 0;
+        for (int i = 0; i < rows.size(); i++) {
+            height += rows.get(i).height();
+            if (i < keep) collapsed = height;
+        }
+        return new Block(width, rows, height, Math.min(width, widest), collapsed, collapseAt, keep, lastWidth);
+    }
+
+    /** Draws rows up to {@code limit} tall. Code plates span from CODE_START to CODE_END. */
+    private void drawRows(Block b, float x, float y, float width, float limit) {
+        GpuContext gpu = app.gpu;
+        float ry = y;
+        List<Row> rows = b.rows();
+        for (int i = 0; i < rows.size(); i++) {
+            Row r = rows.get(i);
+            if (ry - y >= limit - .5f) break;
+            switch (r.style()) {
+                case BODY -> gpu.textMid(r.text(), x, ry + LINE / 2, SIZE, Ui.TEXT, GpuContext.REGULAR);
+                case HEADING -> gpu.textMid(r.text(), x, ry + (LINE + 3) / 2 + 1, SIZE, Ui.TEXT, GpuContext.SEMIBOLD);
+                case BULLET -> {
+                    if (r.marker() != null) {
+                        float mw = gpu.textWidth(r.marker(), SIZE, GpuContext.REGULAR);
+                        gpu.textMid(r.marker(), x + r.indent() - mw - 7, ry + LINE / 2, SIZE, r.marker().equals("–") ? Ui.TEXT_2 : Ui.TEXT, GpuContext.REGULAR);
+                    }
+                    gpu.textMid(r.text(), x + r.indent(), ry + LINE / 2, SIZE, Ui.TEXT, GpuContext.REGULAR);
+                }
+                case CODE_START -> {
+                    float plate = 0;
+                    for (int j = i; j < rows.size(); j++) {
+                        plate += rows.get(j).height();
+                        if (rows.get(j).style() == Style.CODE_END) break;
+                    }
+                    Render2D.fillRound(gpu, x, ry + 1, width, plate - 2, 6, CODE_PLATE);
+                }
+                case CODE -> gpu.textMid(r.text(), x + 10, ry + CODE_LINE / 2, CODE_SIZE, 0xffc8c8c8, GpuContext.MONO);
+                default -> { }
+            }
+            ry += r.height();
+        }
+    }
+
+    // ── Messages ──────────────────────────────────────────────────────────
+
+    private enum Kind { DATE, SERVICE, BUBBLE }
+
+    /**
+     * One laid-out item. Bubbles know their side, whether they start or end a run of messages from
+     * the same author (name on the first, tail and avatar on the last), their header line, and
+     * whether the time fits beside the last line of text or needs a line of its own.
+     */
+    private record Item(Kind kind, Conversations.Message message, String label, float y, float w, float h,
+                        boolean out, boolean first, boolean last, String header, Block block, boolean timeInline, Media media) {}
+
+    private static boolean isService(Conversations.Message m) {
+        return m.kind() == Conversations.Kind.SYSTEM || m.author().equals("system") && m.kind() == Conversations.Kind.TEXT;
+    }
+
+    private static boolean joins(Conversations.Message a, Conversations.Message b) {
+        return a != null && b != null && !isService(a) && !isService(b) && a.author().equals(b.author())
+                && day(a.at()) == day(b.at()) && Math.abs(b.at() - a.at()) < 5 * 60_000
+                && a.kind() == Conversations.Kind.TEXT && b.kind() == Conversations.Kind.TEXT;
+    }
+
+    private void drawMessages(String key, Conversations.Thread thread, float x, float top, float w, float viewH) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        View view = view(key);
+        List<Conversations.Message> messages = thread.messages;
+        boolean groupChat = Conversations.isBubble(key);
+        float inner = w - PAD * 2;
+        float avatarSpace = groupChat ? AVATAR + 8 : 0;
+        float inMax = Math.min(inner - avatarSpace - TAIL, inner * .86f), outMax = Math.min(inner - TAIL, inner * .8f);
+        float timeW = gpu.textWidth("00:00", TIME_SIZE, GpuContext.REGULAR);
+
+        List<Item> items = new ArrayList<>(messages.size() + 4);
+        float cy = 10;
+        long lastDay = Long.MIN_VALUE;
+        for (int i = 0; i < messages.size(); i++) {
+            Conversations.Message m = messages.get(i);
+            Conversations.Message prev = i > 0 ? messages.get(i - 1) : null, next = i + 1 < messages.size() ? messages.get(i + 1) : null;
+            if (day(m.at()) != lastDay) {
+                lastDay = day(m.at());
+                if (!items.isEmpty()) cy += 10;
+                items.add(new Item(Kind.DATE, null, dayLabel(m.at()), cy, 0, 22, false, true, true, null, null, false, null));
+                cy += 22 + 10;
+            }
+            if (isService(m)) {
+                List<String> lines = gpu.wrap(oneLine(m.text()), inner * .8f - 20, PILL_SIZE, GpuContext.REGULAR);
+                float pw = 0;
+                for (String l : lines) pw = Math.max(pw, gpu.textWidth(l, PILL_SIZE, GpuContext.REGULAR));
+                float ph = lines.size() * 16 + 6;
+                if (prev != null && day(prev.at()) == lastDay) cy += 8;
+                items.add(new Item(Kind.SERVICE, m, String.join("\n", lines), cy, pw + 20, ph, false, true, true, null, null, false, null));
+                cy += ph + 8;
+                continue;
+            }
+            boolean out = m.author().equals("user");
+            boolean first = !joins(prev, m), last = !joins(m, next);
+            String header = switch (m.kind()) {
+                case TASK -> "Job from " + authorName(m.author());
+                case REPORT -> m.author().equals("system") ? "Report" : "Report from " + authorName(m.author());
+                // A one-agent team's chat can hold other agents' messages (its merged group history), so name anyone
+                // who isn't the chat's own agent.
+                default -> !out && first && (groupChat || m.author().startsWith("bubble:") || !m.author().equals(Conversations.targetId(key))) ? authorName(m.author()) : null;
+            };
+            float max = out ? outMax : inMax;
+            Block b = block(m, max - BX * 2);
+            boolean hasText = !m.text().isBlank();
+            Media media = media(m.attachments(), Math.min(max - BX * 2, MEDIA_MAX));
+            boolean folded = b.collapsible() && !expanded.contains(m);
+            float textH = !hasText ? 0 : folded ? b.collapsedHeight() : b.height();
+            float content = hasText ? b.widest() : 0;
+            if (media != null) content = Math.max(content, media.width());
+            if (header != null) content = Math.max(content, Math.min(max - BX * 2, gpu.textWidth(header, 12, GpuContext.MEDIUM)));
+            boolean inline = hasText && !b.collapsible() && b.lastWidth() >= 0 && b.lastWidth() + 10 + timeW <= max - BX * 2;
+            float footer;
+            if (b.collapsible()) {
+                footer = 22;
+                content = Math.max(content, gpu.textWidth("Show 000 more lines", 11.5f, GpuContext.MEDIUM) + 12 + timeW);
+            } else if (inline) {
+                footer = 0;
+                content = Math.max(content, b.lastWidth() + 10 + timeW);
+            } else {
+                footer = 15;
+                content = Math.max(content, timeW);
+            }
+            float mediaH = media == null ? 0 : media.height() + (hasText ? MEDIA_GAP : 0) + (header == null ? 2 : 0);
+            float bh = BY + (header == null ? 0 : NAME_LINE) + mediaH + textH + footer + BY;
+            if (!items.isEmpty() && items.getLast().kind() == Kind.BUBBLE) cy += first ? 10 : 3;
+            items.add(new Item(Kind.BUBBLE, m, null, cy, Math.max(40, content + BX * 2), bh, out, first, last, header, b, inline, media));
+            cy += bh;
+        }
+        float content = cy + 12;
+
+        float maxScroll = Math.max(0, content - viewH);
+        if (view.target >= maxScroll - 2) view.follow = true;
+        if (view.follow) view.target = maxScroll;
+        view.target = Ui.clamp(view.target, 0, maxScroll);
+        view.scroll = Ui.clamp(view.scroll, 0, Math.max(maxScroll, view.scroll));
+        view.scroll += (view.target - view.scroll) * (ui.instant ? 1 : 1 - (float) Math.exp(-16 * ui.dt));
+        if (Math.abs(view.target - view.scroll) > .01f) ui.animating = true; else view.scroll = view.target;
+
+        if (messages.isEmpty()) {
+            drawEmpty(key, x, top, w, viewH);
+            return;
+        }
+
+        gpu.clip(x, top, w, viewH);
+        // Short conversations sit at the bottom, next to the composer, as in Telegram.
+        float origin = top - view.scroll + Math.max(0, viewH - content);
+        for (int i = 0; i < items.size(); i++) {
+            Item it = items.get(i);
+            float iy = origin + it.y();
+            if (iy > top + viewH + 20 || iy + it.h() < top - 40) continue;
+            double born = it.message() == null ? -1 : it.message().born();
+            float appear = born < 0 ? 1 : Ui.easeOut(ui.progress(born, .24));
+            gpu.pushOpacity(appear);
+            gpu.pushTransform();
+            gpu.translate(0, (1 - appear) * 8);
+            switch (it.kind()) {
+                case DATE -> pill(it.label(), x + w / 2, iy);
+                case SERVICE -> service(it, x + w / 2, iy);
+                case BUBBLE -> drawBubble(it, i, key, x, iy, w, groupChat, timeW);
+            }
+            gpu.popTransform();
+            gpu.popOpacity();
+        }
+        gpu.unclip();
+
+        // Jump to the latest message when scrolled away from it.
+        float away = maxScroll - view.scroll;
+        float jumpT = ui.ease("chat.jump." + key, !view.follow && away > 60);
+        if (jumpT > .01f) {
+            float d = 36, jx = x + w - PAD - d, jy = top + viewH - d - 10 + (1 - jumpT) * 6;
+            gpu.pushOpacity(jumpT);
+            ui.region("chat.jump", jx, jy, d, d, Ui.CURSOR_HAND, () -> view.follow = true);
+            float hoverT = ui.ease("hover.chat.jump", ui.hover("chat.jump"));
+            ui.shadow(jx, jy, d, d, 10, 10, .3f);
+            Render2D.fillRound(gpu, jx, jy, d, d, 10, Ui.mix(0xff2a2a2a, 0xff343434, hoverT));
+            app.icons.draw("ui/chevron-down", jx + 10, jy + 10, 16, Ui.mix(Ui.TEXT_2, Ui.TEXT, hoverT));
+            ui.tooltip("chat.jump", "Jump to latest");
+            gpu.popOpacity();
+        }
+    }
+
+    private void drawBubble(Item it, int index, String key, float x, float y, float w, boolean groupChat, float timeW) {
+        GpuContext gpu = app.gpu;
+        Conversations.Message m = it.message();
+        boolean out = it.out();
+        float bw = it.w(), bh = it.h();
+        float bx = out ? x + w - PAD - TAIL - bw : x + PAD + (groupChat ? AVATAR + 8 : 0) + TAIL;
+        // Light themes put the panel below the canvas, so an incoming bubble takes the canvas (the brightest surface) to stand out.
+        int colour = out ? OUT : GpuContext.lightTheme() ? 0xff161616 : IN;
+        float big = RADIUS, small = JOINED;
+        // Corners on the tail side are small inside a run and square where the tail attaches.
+        float tl = out ? big : it.first() ? big : small;
+        float bl = out ? big : it.last() ? 0 : small;
+        float tr = out ? (it.first() ? big : small) : big;
+        float br = out ? (it.last() ? 0 : small) : big;
+        Render2D.fillRoundEach(gpu, bx, y, bw, bh, tl, tr, bl, br, colour);
+        if (it.last()) tail(out ? bx + bw : bx, y + bh, !out, colour);
+
+        if (!out && it.last() && (groupChat || m.author().startsWith("bubble:")) && !m.author().equals("system")) {
+            float ax = x + PAD + AVATAR / 2;
+            if (groupChat) avatarFor(m.author(), ax, y + bh - AVATAR / 2, AVATAR);
+        }
+
+        float ty = y + BY;
+        if (it.header() != null) {
+            gpu.textMid(gpu.ellipsize(it.header(), bw - BX * 2, 12, GpuContext.MEDIUM), bx + BX, ty + NAME_LINE / 2 - 1, 12, Ui.TEXT_2, GpuContext.MEDIUM);
+            ty += NAME_LINE;
+        }
+        if (it.media() != null) {
+            if (it.header() == null) ty += 2;
+            drawMedia(it.media(), index, key, bx + BX, ty, out);
+            ty += it.media().height() + (m.text().isBlank() ? 0 : MEDIA_GAP);
+        }
+        Block b = it.block();
+        boolean folded = b.collapsible() && !expanded.contains(m);
+        float limit = m.text().isBlank() ? 0 : folded ? b.collapsedHeight() : b.height();
+        if (!m.text().isBlank()) drawRows(b, bx + BX, ty, bw - BX * 2, limit);
+
+        String time = CLOCK.format(Instant.ofEpochMilli(m.at()));
+        float tw = gpu.textWidth(time, TIME_SIZE, GpuContext.REGULAR);
+        int timeColour = out ? 0xff8f8f8f : Ui.TEXT_3;
+        float timeY = y + bh - BY - 7;
+        gpu.textMid(time, bx + bw - BX - tw, timeY, TIME_SIZE, timeColour, GpuContext.REGULAR);
+        if (b.collapsible()) {
+            String id = "chat.more." + index;
+            String label = folded ? "Show " + (b.rows().size() - b.keep()) + " more lines" : "Show less";
+            float lw = gpu.textWidth(label, 11.5f, GpuContext.MEDIUM);
+            float ly = ty + limit;
+            app.ui.region(id, bx + BX - 4, ly, lw + 8, 22, Ui.CURSOR_HAND, () -> { if (!expanded.remove(m)) expanded.add(m); });
+            float hoverT = app.ui.ease("hover." + id, app.ui.hover(id));
+            gpu.textMid(label, bx + BX, ly + 11, 11.5f, Ui.mix(Ui.TEXT_2, Ui.TEXT, hoverT), GpuContext.MEDIUM);
+        }
+    }
+
+    /**
+     * Telegram's bubble tail: from the bubble's edge a little above the bottom, a curve sweeps out to
+     * a point on the bottom line. Drawn as a fan from the square corner with the same coverage ramp as the bubble.
+     */
+    private void tail(float edgeX, float bottom, boolean left, int colour) {
+        GpuContext gpu = app.gpu;
+        float s = left ? -1 : 1;
+        float ax = edgeX, ay = bottom - 12, kx = edgeX, ky = bottom, tipX = edgeX + s * TAIL, tipY = bottom;
+        int n = 10;
+        float[] px = new float[n + 1], py = new float[n + 1];
+        for (int i = 0; i <= n; i++) {
+            float t = i / (float) n, u = 1 - t;
+            px[i] = u * u * ax + 2 * u * t * kx + t * t * tipX;
+            py[i] = u * u * ay + 2 * u * t * ky + t * t * tipY;
+        }
+        // Curve normals (outward), so the solid part stops the coverage inset inside every edge, like the bubble it joins.
+        float[] nxs = new float[n + 1], nys = new float[n + 1];
+        for (int i = 0; i <= n; i++) {
+            int a = Math.max(0, i - 1), b = Math.min(n, i + 1);
+            float tx = px[b] - px[a], ty = py[b] - py[a], len = (float) Math.hypot(tx, ty);
+            if (len < 1e-4f) { tx = s; ty = 0; len = 1; }
+            tx /= len;
+            ty /= len;
+            nxs[i] = left ? -ty : ty;
+            nys[i] = left ? tx : -tx;
+        }
+        float inset = Render2D.coverageInset(gpu.matrix), feather = Render2D.coverageRamp(gpu.matrix) - inset;
+        Render2D.beginVertex(gpu);
+        var fan = gpu.begin(GpuContext.TRIANGLE_FAN);
+        fan.vertex(gpu.matrix, kx - s * .01f, ky - inset, 0).color(colour);
+        for (int i = 0; i <= n; i++) fan.vertex(gpu.matrix, px[i] - nxs[i] * inset, py[i] - nys[i] * inset, 0).color(colour);
+        fan.vertex(gpu.matrix, kx, ky - inset, 0).color(colour);
+        gpu.submit(fan);
+
+        int clear = colour & 0xffffff;
+        var skirt = gpu.begin(GpuContext.TRIANGLE_STRIP);
+        for (int i = 0; i <= n; i++) {
+            skirt.vertex(gpu.matrix, px[i] - nxs[i] * inset, py[i] - nys[i] * inset, 0).color(colour);
+            skirt.vertex(gpu.matrix, px[i] + nxs[i] * feather, py[i] + nys[i] * feather, 0).color(clear);
+        }
+        gpu.submit(skirt);
+        var base = gpu.begin(GpuContext.TRIANGLE_STRIP);
+        base.vertex(gpu.matrix, tipX, tipY - inset, 0).color(colour);
+        base.vertex(gpu.matrix, tipX, tipY + feather, 0).color(clear);
+        base.vertex(gpu.matrix, kx, ky - inset, 0).color(colour);
+        base.vertex(gpu.matrix, kx, ky + feather, 0).color(clear);
+        gpu.submit(base);
+        Render2D.endVertex();
+    }
+
+    /** A centred pill (dates, empty states) with its top at {@code y}. */
+    private void pill(String text, float cx, float y) {
+        GpuContext gpu = app.gpu;
+        float tw = gpu.textWidth(text, PILL_SIZE, GpuContext.MEDIUM), pw = tw + 20;
+        Render2D.fillRound(gpu, cx - pw / 2, y, pw, 22, 11, PILL);
+        gpu.textMid(text, cx - tw / 2, y + 11, PILL_SIZE, Ui.TEXT_2, GpuContext.MEDIUM);
+    }
+
+    /** Service message: hand-offs and delegation notes in a centred pill. */
+    private void service(Item it, float cx, float y) {
+        GpuContext gpu = app.gpu;
+        String[] lines = it.label().split("\n");
+        float pw = it.w(), ph = it.h();
+        Render2D.fillRound(gpu, cx - pw / 2, y, pw, ph, lines.length == 1 ? ph / 2 : 11, PILL);
+        float ly = y + 3;
+        for (String line : lines) {
+            float lw = gpu.textWidth(line, PILL_SIZE, GpuContext.REGULAR);
+            gpu.textMid(line, cx - lw / 2, ly + 8, PILL_SIZE, Ui.TEXT_2, GpuContext.REGULAR);
+            ly += 16;
+        }
+    }
+
+    private void drawEmpty(String key, float x, float top, float w, float h) {
+        GpuContext gpu = app.gpu;
+        String name = title(key);
+        String text;
+        if (Conversations.isBubble(key)) {
+            var b = app.layout.byId(Conversations.targetId(key));
+            text = b != null && b == app.layout.root() ? "Requests you send here are split into jobs for the team." : "Jobs for " + name + " show up here.";
+        } else {
+            text = "Messages here go straight to " + name + ".";
+        }
+        float cy = top + h / 2;
+        pill("No messages here yet", x + w / 2, cy - 22);
+        List<String> lines = gpu.wrap(text, Math.min(w - PAD * 2, 280), 12, GpuContext.REGULAR);
+        float ly = cy + 10;
+        for (String line : lines) {
+            gpu.textMid(line, x + (w - gpu.textWidth(line, 12, GpuContext.REGULAR)) / 2, ly + 8, 12, Ui.TEXT_3, GpuContext.REGULAR);
+            ly += 17;
+        }
+    }
+
+    // ── Attachments in messages ───────────────────────────────────────────
+
+    private static final float MEDIA_MAX = 320, MEDIA_GAP = 6, MEDIA_RADIUS = 9, FILE_ROW = 42, CELL_GAP = 3;
+
+    /** A picture or video tile, or a file row, placed in a message relative to the content's top-left corner. */
+    private record Cell(Attachments.Attachment file, float x, float y, float w, float h, boolean row) {}
+
+    private record Media(List<Cell> cells, float width, float height) {}
+
+    /** "Photo", "2 photos", "Video", "report.pdf", "3 files". */
+    static String filesLabel(List<Attachments.Attachment> files) {
+        long pictures = files.stream().filter(Attachments.Attachment::image).count(), videos = files.stream().filter(Attachments.Attachment::video).count();
+        if (files.size() == 1) return pictures == 1 ? "Photo" : videos == 1 ? "Video" : files.getFirst().name();
+        if (pictures == files.size()) return files.size() + " photos";
+        if (videos == files.size()) return files.size() + " videos";
+        return files.size() + " files";
+    }
+
+    /**
+     * Lays out a message's attachments within {@code maxW}: one picture or video at its own shape (height capped), two
+     * or more as a two-column grid (an odd last one spans both), then other files as rows under them.
+     */
+    private Media media(List<Attachments.Attachment> files, float maxW) {
+        if (files.isEmpty()) return null;
+        List<Attachments.Attachment> visual = new ArrayList<>(), other = new ArrayList<>();
+        for (Attachments.Attachment a : files) (a.image() || a.video() ? visual : other).add(a);
+        List<Cell> cells = new ArrayList<>();
+        float y = 0, width = 0;
+        if (visual.size() == 1) {
+            Attachments.Attachment a = visual.getFirst();
+            float aspect = a.w() > 0 && a.h() > 0 ? a.w() / (float) a.h() : 16 / 10f;
+            float w = maxW, h = Ui.clamp(w / aspect, 90, 300);
+            if (h >= 300 && w / aspect > 300) w = Math.max(140, Math.min(maxW, 300 * aspect));
+            cells.add(new Cell(a, 0, 0, w, h, false));
+            y = h;
+            width = w;
+        } else if (visual.size() > 1) {
+            float cw = (maxW - CELL_GAP) / 2, ch = Math.round(cw * .78f);
+            for (int i = 0; i < visual.size(); i++) {
+                boolean spanning = i == visual.size() - 1 && visual.size() % 2 == 1;
+                float cx = spanning ? 0 : (i % 2) * (cw + CELL_GAP);
+                cells.add(new Cell(visual.get(i), cx, y, spanning ? maxW : cw, ch, false));
+                if (spanning || i % 2 == 1) y += ch + CELL_GAP;
+            }
+            y -= CELL_GAP;
+            width = maxW;
+        }
+        for (Attachments.Attachment a : other) {
+            if (y > 0) y += 4;
+            float nameW = app.gpu.textWidth(a.name(), 12.5f, GpuContext.MEDIUM);
+            float w = Math.min(maxW, Math.max(180, 34 + 10 + nameW + 8));
+            cells.add(new Cell(a, 0, y, w, FILE_ROW - 4, true));
+            y += FILE_ROW - 4;
+            width = Math.max(width, w);
+        }
+        return new Media(cells, width, y);
+    }
+
+    private void drawMedia(Media media, int index, String key, float x, float y, boolean out) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        for (int i = 0; i < media.cells().size(); i++) {
+            Cell c = media.cells().get(i);
+            Attachments.Attachment a = c.file();
+            float cx = x + c.x(), cy = y + c.y();
+            String id = "chat.att." + index + "." + i;
+            Runnable open = a.image() ? () -> app.viewer.open(a, key) : () -> app.openExternally(app.attachments.path(a));
+            ui.region(id, cx, cy, c.w(), c.h(), Ui.CURSOR_HAND, open);
+            float hoverT = ui.ease("hover." + id, ui.hover(id));
+            if (c.row()) {
+                if (hoverT > .01f) Render2D.fillRound(gpu, cx - 4, cy - 2, c.w() + 8, c.h() + 4, 8, Ui.alpha(out ? 0xff4a4a4a : 0xff2a2a2a, hoverT));
+                Render2D.fillRound(gpu, cx, cy + 1, 34, 34, 8, out ? 0xff4a4a4a : 0xff2c2c2c);
+                String icon = a.video() ? "ui/file-video" : a.type().startsWith("text/") || a.type().equals("application/json") ? "ui/file-text" : "ui/file";
+                app.icons.draw(icon, cx + 9, cy + 10, 16, Ui.TEXT);
+                float tx = cx + 34 + 10, room = c.w() - 44;
+                gpu.textMid(gpu.ellipsize(a.name(), room, 12.5f, GpuContext.MEDIUM), tx, cy + 11, 12.5f, Ui.TEXT, GpuContext.MEDIUM);
+                gpu.textMid(Attachments.size(a.size()), tx, cy + 27, 11, out ? 0xff9a9a9a : Ui.TEXT_3, GpuContext.REGULAR);
+                ui.tooltip(id, "Open " + a.name());
+                continue;
+            }
+            AttachmentImages.Image image = app.images.thumbnail(a, c.w(), c.h(), MEDIA_RADIUS);
+            if (image != null) {
+                gpu.image(image.texture(), cx, cy, c.w(), c.h(), 0xffffffff);
+            } else {
+                Render2D.fillRound(gpu, cx, cy, c.w(), c.h(), MEDIA_RADIUS, out ? 0xff4a4a4a : 0xff2a2a2a);
+                app.icons.draw(a.video() ? "ui/file-video" : "ui/image", cx + c.w() / 2 - 11, cy + c.h() / 2 - 11, 22, Ui.TEXT_3);
+            }
+            if (hoverT > .01f) Render2D.fillRound(gpu, cx, cy, c.w(), c.h(), MEDIA_RADIUS, Ui.alpha(0xffffffff, .06f * hoverT));
+            if (a.video()) {
+                // A square play plate: the video opens in the system player.
+                float p = 40, px = cx + (c.w() - p) / 2, py = cy + (c.h() - p) / 2;
+                Palette.raw(true); // over the picture, so the same in every theme
+                Render2D.fillRound(gpu, px, py, p, p, 10, Ui.alpha(0xff000000, .62f + .2f * hoverT));
+                app.icons.draw("ui/play", px + 11, py + 11, 18, 0xfffefefe);
+                Palette.raw(false);
+                ui.tooltip(id, "Play " + a.name());
+            } else {
+                ui.tooltip(id, a.name() + "\tClick to view or mark up");
+            }
+        }
+    }
+
+    // ── Attaching from the composer ───────────────────────────────────────
+
+    private static final float CHIP = 44, CHIP_GAP = 6;
+
+    /** Height of the row(s) of files waiting in the composer (0 when none). */
+    private float pendingHeight(Conversations.Thread thread, float w) {
+        if (thread.pending.isEmpty()) return 0;
+        return chipRows(thread, w) * (CHIP + CHIP_GAP) + 10;
+    }
+
+    private float chipWidth(Attachments.Attachment a) {
+        if (a.image() || a.video()) return CHIP;
+        return Math.min(190, 34 + app.gpu.textWidth(a.name(), 12, GpuContext.MEDIUM) + 30);
+    }
+
+    private int chipRows(Conversations.Thread thread, float w) {
+        int rows = 1;
+        float cx = 0, room = w - 20;
+        for (Attachments.Attachment a : thread.pending) {
+            float cw = chipWidth(a);
+            if (cx > 0 && cx + cw > room) { rows++; cx = 0; }
+            cx += cw + CHIP_GAP;
+        }
+        return rows;
+    }
+
+    /** Files waiting to be sent: picture tiles and file chips, each with a remove button. */
+    private void drawPending(Conversations.Thread thread, float x, float y, float w) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        float cx = x + 10, cy = y + 10, room = w - 20;
+        for (int i = 0; i < thread.pending.size(); i++) {
+            Attachments.Attachment a = thread.pending.get(i);
+            float cw = chipWidth(a);
+            if (cx > x + 10 && cx - x - 10 + cw > room) { cx = x + 10; cy += CHIP + CHIP_GAP; }
+            String id = "chat.pending." + i;
+            ui.region(id, cx, cy, cw, CHIP, Ui.CURSOR_HAND, a.image() ? () -> app.viewer.open(a, activeKey()) : () -> app.openExternally(app.attachments.path(a)));
+            if (a.image() || a.video()) {
+                AttachmentImages.Image image = app.images.thumbnail(a, CHIP, CHIP, 8);
+                if (image != null) gpu.image(image.texture(), cx, cy, CHIP, CHIP, 0xffffffff);
+                else {
+                    Render2D.fillRound(gpu, cx, cy, CHIP, CHIP, 8, 0xff242424);
+                    app.icons.draw(a.video() ? "ui/file-video" : "ui/image", cx + 13, cy + 13, 18, Ui.TEXT_3);
+                }
+            } else {
+                Render2D.fillRound(gpu, cx, cy, cw, CHIP, 8, 0xff222222);
+                app.icons.draw("ui/file", cx + 10, cy + CHIP / 2 - 8, 16, Ui.TEXT_2);
+                gpu.textMid(gpu.ellipsize(a.name(), cw - 34 - 30, 12, GpuContext.MEDIUM), cx + 34, cy + CHIP / 2 - 7, 12, Ui.TEXT, GpuContext.MEDIUM);
+                gpu.textMid(Attachments.size(a.size()), cx + 34, cy + CHIP / 2 + 9, 10.5f, Ui.TEXT_3, GpuContext.REGULAR);
+            }
+            ui.tooltip(id, a.name());
+            // The remove button sits on the chip's top-right corner.
+            String xid = "chat.pending.remove." + i;
+            float bs = 18, bx = cx + cw - bs - 3, by = cy + 3;
+            ui.region(xid, bx, by, bs, bs, Ui.CURSOR_HAND, () -> thread.pending.remove(a));
+            float hoverT = ui.ease("hover." + xid, ui.hover(xid));
+            Palette.raw(true); // sits on the tile's picture, so the same in every theme
+            Render2D.fillRound(gpu, bx, by, bs, bs, 5, Ui.alpha(0xff000000, .7f + .2f * hoverT));
+            app.icons.draw("ui/x", bx + 4, by + 4, 10, Ui.mix(0xffd0d0d0, 0xfffefefe, hoverT));
+            Palette.raw(false);
+            ui.tooltip(xid, "Remove");
+            cx += cw + CHIP_GAP;
+        }
+    }
+
+    private void attachMenu(String key, float x, float y) {
+        List<Overlays.Item> items = List.of(
+                Overlays.Item.of("file", "File…", () -> pickFiles(key)),
+                Overlays.Item.of("monitor", "Screenshot of the screen", () -> screenshot(key)),
+                Overlays.Item.of("globe", "Capture a web page…", () -> capturePage(key, false)),
+                Overlays.Item.of("globe", "Capture a whole web page…", () -> capturePage(key, true)));
+        app.overlays.menu(x, y, items);
+    }
+
+    /** Adds stored files to a chat's composer, keeping at most ten; on the UI thread. */
+    void addPending(String key, List<Attachments.Attachment> files) {
+        if (files.isEmpty()) return;
+        Conversations.Thread thread = app.conversations.thread(key);
+        int room = Attachments.MAX_PER_MESSAGE - thread.pending.size();
+        for (Attachments.Attachment a : files) {
+            if (thread.pending.contains(a)) continue;
+            if (room-- <= 0) {
+                app.overlays.toast("A message can carry " + Attachments.MAX_PER_MESSAGE + " files; the rest weren't added.", Overlays.WARN);
+                break;
+            }
+            thread.pending.add(a);
+        }
+        if (key.equals(activeKey())) app.ui.focus("composer");
+    }
+
+    /** Copies files from disk into the store off the UI thread, then adds them to the composer of {@code key}. */
+    void attachPaths(String key, List<Path> paths) {
+        if (paths.isEmpty()) return;
+        Thread.ofVirtual().name("pointbridge-attach").start(() -> {
+            List<Attachments.Attachment> stored = new ArrayList<>();
+            List<String> problems = new ArrayList<>();
+            for (Path path : paths) {
+                try {
+                    stored.add(app.attachments.importFile(path));
+                } catch (Attachments.TooLarge e) {
+                    problems.add(path.getFileName() + " is " + e.getMessage());
+                } catch (java.io.IOException e) {
+                    problems.add(path.getFileName() + ": " + (e.getMessage() == null ? "couldn't be read" : e.getMessage()));
+                }
+            }
+            app.post(() -> {
+                addPending(key, stored);
+                if (!problems.isEmpty()) app.overlays.toast("Not attached: " + String.join("; ", problems), Overlays.WARN);
+            });
+        });
+    }
+
+    /** Files dropped on the window go to the open chat (the main bubble's when the list is showing). */
+    void dropFiles(List<Path> paths) {
+        String key = activeKey();
+        if (key == null) {
+            focusComposer();
+            key = activeKey();
+        }
+        if (key != null) attachPaths(key, paths);
+    }
+
+    private void pickFiles(String key) {
+        Thread.ofVirtual().name("pointbridge-file-picker").start(() -> {
+            List<Path> chosen = new ArrayList<>();
+            try {
+                Process p = new ProcessBuilder("zenity", "--file-selection", "--multiple", "--separator=\n", "--title=Attach files", "--filename=" + app.repo + "/")
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                if (p.waitFor() == 0) for (String line : out.split("\n")) if (!line.isBlank()) chosen.add(Path.of(line.strip()));
+            } catch (java.io.IOException e) {
+                app.post(() -> app.overlays.toast("Attaching files needs zenity, or drop files onto the window.", Overlays.WARN));
+                return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            attachPaths(key, chosen);
+        });
+    }
+
+    private void screenshot(String key) {
+        Thread.ofVirtual().name("pointbridge-screenshot").start(() -> {
+            try {
+                Thread.sleep(350); // let the menu fade out of the picture
+                byte[] png = Capture.screen();
+                Attachments.Attachment a = app.attachments.save(png, Capture.screenName());
+                app.post(() -> addPending(key, List.of(a)));
+            } catch (Capture.Failed e) {
+                app.post(() -> app.overlays.toast(e.getMessage(), Overlays.ERROR));
+            } catch (java.io.IOException e) {
+                app.post(() -> app.overlays.toast("Couldn't store the screenshot: " + e.getMessage(), Overlays.ERROR));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    private void capturePage(String key, boolean full) {
+        app.overlays.prompt(full ? "Capture a whole web page" : "Capture a web page",
+                "Loaded in headless Chrome at 1440 × 900" + (full ? ", then captured from top to bottom." : ". Localhost works, so you can capture a dev server."),
+                "", "Capture", "http://localhost:3000 or https://example.com", 4000, url -> {
+                    String shown;
+                    try {
+                        shown = Capture.checkUrl(url);
+                    } catch (Capture.Failed e) {
+                        app.overlays.toast(e.getMessage(), Overlays.WARN);
+                        return;
+                    }
+                    app.overlays.toast("Capturing " + shown + "…", Overlays.INFO);
+                    Thread.ofVirtual().name("pointbridge-capture").start(() -> {
+                        try {
+                            byte[] png = Capture.page(shown, 1440, 900, full);
+                            Attachments.Attachment a = app.attachments.save(png, Capture.pageName(shown));
+                            app.post(() -> addPending(key, List.of(a)));
+                        } catch (Capture.Failed e) {
+                            app.post(() -> app.overlays.toast(e.getMessage(), Overlays.ERROR));
+                        } catch (java.io.IOException e) {
+                            app.post(() -> app.overlays.toast("Couldn't store the capture: " + e.getMessage(), Overlays.ERROR));
+                        }
+                    });
+                });
+    }
+
+    /** Ctrl V in the composer with no text on the clipboard: attach the picture, or the files copied in a file manager. */
+    void pasteImage() {
+        String key = activeKey();
+        if (key == null) return;
+        Thread.ofVirtual().name("pointbridge-paste").start(() -> {
+            byte[] types = Attachments.run(List.of("wl-paste", "--list-types"), 3, 64_000);
+            if (types == null) return;
+            String type = null;
+            boolean files = false;
+            for (String t : new String(types, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                if (t.strip().equals("image/png")) { type = "image/png"; break; }
+                if (type == null && t.strip().startsWith("image/")) type = t.strip();
+                if (t.strip().equals("text/uri-list")) files = true;
+            }
+            if (type == null && files) {
+                byte[] list = Attachments.run(List.of("wl-paste", "--no-newline", "--type", "text/uri-list"), 3, 1_000_000);
+                List<Path> paths = new ArrayList<>();
+                if (list != null) for (String line : new String(list, java.nio.charset.StandardCharsets.UTF_8).split("\r?\n")) {
+                    if (!line.startsWith("file://")) continue;
+                    try { paths.add(Path.of(java.net.URI.create(line.strip()))); } catch (IllegalArgumentException ignored) { /* not a local file */ }
+                }
+                if (!paths.isEmpty()) attachPaths(key, paths);
+                return;
+            }
+            if (type == null) return;
+            byte[] image = Attachments.run(List.of("wl-paste", "--no-newline", "--type", type), 10, Attachments.MAX_BYTES);
+            if (image == null || image.length == 0) return;
+            try {
+                Attachments.Attachment a = app.attachments.save(image, "Pasted image");
+                app.post(() -> addPending(key, List.of(a)));
+            } catch (java.io.IOException e) {
+                app.post(() -> app.overlays.toast("Couldn't attach the pasted picture: " + e.getMessage(), Overlays.ERROR));
+            }
+        });
+    }
+
+    // ── Composer ──────────────────────────────────────────────────────────
+
+    private float composerHeight(Conversations.Thread thread, float w) {
+        float lineHeight = Math.round(SIZE * 1.45f);
+        int lines = thread.draft.isBlank() ? 1 : app.ui.layout(thread.draft.value(), w - 26, SIZE).size();
+        float field = Ui.clamp(lines * lineHeight + 24, 46, 190);
+        return pendingHeight(thread, w) + field + 36;
+    }
+
+    /** The composer box: the message field on top, a send (or stop) button in its bottom corner. */
+    private void drawComposer(String key, Conversations.Thread thread, float x, float y, float w, float h) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        String id = Conversations.targetId(key);
+        boolean group = Conversations.isBubble(key);
+        boolean focused = "composer".equals(ui.focus);
+        float focusT = ui.ease("chat.composer.focus", focused);
+        // No outline: the box is a slightly raised fill that lifts a step further while you type.
+        Render2D.fillRound(gpu, x, y, w, h, 12, Ui.mix(0xff151515, 0xff191919, focusT));
+
+        float chips = pendingHeight(thread, w);
+        if (chips > 0) drawPending(thread, x, y, w);
+        var root = app.layout.root();
+        String placeholder = group && root != null && root.id.equals(id) ? "Do something (hopefully)..." : "Message " + title(key) + "…";
+        ui.textField("composer", thread.draft, x, y + chips, w, h - 32 - chips, placeholder, SIZE, 13, 12, false);
+
+        float bs = 28, bx = x + w - bs - 8, by = y + h - bs - 8;
+        ui.iconButton("chat.attach", "paperclip", x + 6, by, bs, 16, "Attach a file, a screenshot or a web page", () -> attachMenu(key, x + 6, by));
+        boolean busy = app.execution != null && app.execution.busy();
+        if (busy) {
+            ui.region("chat.stop", bx, by, bs, bs, Ui.CURSOR_HAND, () -> app.execution.stop());
+            float hoverT = ui.ease("hover.chat.stop", ui.hover("chat.stop"));
+            float pressT = ui.ease("press.chat.stop", ui.held("chat.stop") ? 1 : 0, 30);
+            gpu.pushTransform();
+            gpu.scaleAbout(bx + bs / 2, by + bs / 2, 1 - pressT * .08f);
+            Render2D.fillRound(gpu, bx, by, bs, bs, 8, Ui.mix(0xff2e2e2e, 0xff383838, hoverT));
+            Render2D.fillRound(gpu, bx + bs / 2 - 4.5f, by + bs / 2 - 4.5f, 9, 9, 2, Ui.TEXT);
+            gpu.popTransform();
+            ui.tooltip("chat.stop", "Stop the run");
+        } else {
+            boolean enabled = !thread.draft.isBlank() || !thread.pending.isEmpty();
+            ui.region("chat.send", bx, by, bs, bs, enabled ? Ui.CURSOR_HAND : Ui.CURSOR_ARROW, () -> {
+                send();
+                focusComposer();
+            });
+            float on = ui.ease("chat.send.on", enabled);
+            float hoverT = ui.ease("hover.chat.send", enabled && ui.hover("chat.send"));
+            float pressT = ui.ease("press.chat.send", ui.held("chat.send") && enabled ? 1 : 0, 30);
+            gpu.pushTransform();
+            gpu.scaleAbout(bx + bs / 2, by + bs / 2, 1 - pressT * .08f);
+            Render2D.fillRound(gpu, bx, by, bs, bs, 8, Ui.mix(0xff222222, Ui.mix(0xffe6e6e6, 0xfffefefe, hoverT), on));
+            app.icons.draw("ui/arrow-up", bx + 6.5f, by + 6.5f, 15, Ui.mix(Ui.TEXT_4, 0xff0a0a0a, on));
+            gpu.popTransform();
+            if (enabled) ui.tooltip("chat.send", "Send\tCtrl Enter");
+        }
+    }
+}

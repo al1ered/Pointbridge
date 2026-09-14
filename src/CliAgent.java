@@ -1,0 +1,826 @@
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Headless agent turns: Claude Code ({@code claude -p --output-format stream-json}), Codex ({@code codex exec --json}),
+ * opencode ({@code opencode run --format json}) and Qwen Code ({@code qwen -o stream-json}). Parses their event streams
+ * into activity rows, enforces a timeout and an output cap, and tells usage limits apart from other failures so the
+ * runner can hand the turn to a teammate on another provider. Each agent's model, effort and extra arguments are
+ * passed on its command line.
+ */
+final class CliAgent implements AgentBackend {
+    static final long TIMEOUT_SECONDS = 20 * 60;
+    static final long OUTPUT_CAP = 2_000_000;
+    static final int STDERR_TAIL = 4096;
+
+    private static final Pattern LIMIT = Pattern.compile(
+            "usage limit|rate[ _-]?limit|quota|\\b429\\b|session limit|try again later|too many requests|limit reached|hit your limit|reached your limit|out of credits|credit balance is too low|resets? at",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SHELL_BARE = Pattern.compile("^(?:\\S*/)?(?:bash|sh|zsh)\\s+-l?c\\s+([^'\"\\s]+)\\s*$");
+    private static final Pattern SHELL_WRAPPER = Pattern.compile("^(?:\\S*/)?(?:bash|sh|zsh)\\s+-l?c\\s+(['\"])(.*)\\1\\s*$", Pattern.DOTALL);
+
+    /** opencode config for read-only turns: the edit tools (write, edit, patch) and the shell are denied, so they are not offered. */
+    static final String OPENCODE_READ_ONLY = "{\"permission\":{\"edit\":\"deny\",\"bash\":\"deny\"}}";
+
+    /** Executable per provider id; missing entries run the provider id itself. */
+    private final Map<String, String> executables;
+
+    CliAgent() { this(Map.of()); }
+
+    /** Executables are overridable so tests can drive the process plumbing with stand-in scripts. */
+    CliAgent(String claudeExe, String codexExe) { this(Map.of("claude", claudeExe, "codex", codexExe)); }
+
+    CliAgent(Map<String, String> executables) { this.executables = Map.copyOf(executables); }
+
+    // ── Command lines ─────────────────────────────────────────────────────
+
+    private static String model(Turn turn) { return turn.agent().model() == null ? "" : turn.agent().model().strip(); }
+
+    /** The agent's effort when its CLI offers it, else blank (a value from another provider is ignored). */
+    static String effort(Turn turn) {
+        String effort = turn.agent().effort().strip();
+        Providers.Provider provider = Providers.byId(turn.agent().provider());
+        return provider != null && !effort.isEmpty() && provider.hasEffort(effort) ? effort : "";
+    }
+
+    private static boolean hasSystem(Turn turn) { return turn.system() != null && !turn.system().isBlank(); }
+
+    static List<String> claudeCommand(Turn turn) { return claudeCommand(turn, List.of()); }
+
+    /**
+     * {@code skillRules} are permission rules that pre-approve the Pointbridge skill scripts ({@link AgentSkills#allowRules}).
+     * Edit turns pass them in the one trailing --allowedTools list, together with any the agent's extra arguments give;
+     * read-only turns deny the shell anyway and ignore them.
+     */
+    static List<String> claudeCommand(Turn turn, List<String> skillRules) {
+        List<String> cmd = new ArrayList<>(List.of("claude", "-p", "--output-format", "stream-json", "--verbose"));
+        if (!model(turn).isEmpty()) Collections.addAll(cmd, "--model", model(turn));
+        if (!effort(turn).isEmpty()) Collections.addAll(cmd, "--effort", effort(turn));
+        if (hasSystem(turn)) Collections.addAll(cmd, "--append-system-prompt", turn.system());
+        // Attached files live outside an isolated worktree; Claude reads them (images included) with its Read tool.
+        if (turn.readDir() != null) Collections.addAll(cmd, "--add-dir", turn.readDir().toString());
+        List<String> extra = splitArgs(turn.agent().args()), allowed = new ArrayList<>();
+        boolean skills = turn.canEdit() && !skillRules.isEmpty();
+        if (skills) extra = takeAllowedTools(extra, allowed);
+        cmd.addAll(extra);
+        // Variadic flags go last so nothing after them is swallowed; the prompt arrives on stdin.
+        if (turn.canEdit()) Collections.addAll(cmd, "--permission-mode", "acceptEdits");
+        else Collections.addAll(cmd, "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash");
+        if (skills) {
+            for (String rule : skillRules) if (!allowed.contains(rule)) allowed.add(rule);
+            cmd.add("--allowedTools");
+            cmd.addAll(allowed);
+        }
+        return cmd;
+    }
+
+    /**
+     * Moves the values of every --allowedTools / --allowed-tools in extra arguments ("--allowedTools a b" and
+     * "--allowedTools=a") into {@code into}, the way the CLI would read them, and returns the other arguments in order.
+     */
+    static List<String> takeAllowedTools(List<String> args, List<String> into) {
+        List<String> rest = new ArrayList<>();
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (arg.equals("--allowedTools") || arg.equals("--allowed-tools")) {
+                while (i + 1 < args.size() && !args.get(i + 1).startsWith("-")) into.add(args.get(++i));
+            } else if (arg.startsWith("--allowedTools=") || arg.startsWith("--allowed-tools=")) {
+                if (arg.indexOf('=') + 1 < arg.length()) into.add(arg.substring(arg.indexOf('=') + 1));
+            } else {
+                rest.add(arg);
+            }
+        }
+        return rest;
+    }
+
+    static List<String> codexCommand(Turn turn, Path lastMessage) {
+        List<String> cmd = new ArrayList<>(List.of("codex", "exec", "--json", "--color", "never", "--skip-git-repo-check",
+                "--sandbox", turn.canEdit() ? "workspace-write" : "read-only",
+                "-C", turn.dir().toString(), "--output-last-message", lastMessage.toString()));
+        if (!model(turn).isEmpty()) Collections.addAll(cmd, "-m", model(turn));
+        // The value is TOML: quoted, as in ~/.codex/config.toml.
+        if (!effort(turn).isEmpty()) Collections.addAll(cmd, "-c", "model_reasoning_effort=\"" + effort(turn) + "\"");
+        // Both sandboxes read anywhere, so attached files only need images passed in; --image splits its value on commas.
+        for (Path image : turn.images()) if (image.toString().indexOf(',') < 0) cmd.add("--image=" + image);
+        cmd.addAll(splitArgs(turn.agent().args()));
+        return cmd;
+    }
+
+    /** Read-only turns deny edits and the shell through OPENCODE_CONFIG_CONTENT (see {@link #environment}). */
+    static List<String> opencodeCommand(Turn turn) {
+        List<String> cmd = new ArrayList<>(List.of("opencode", "run", "--format", "json", "--dir", turn.dir().toString()));
+        if (!model(turn).isEmpty()) Collections.addAll(cmd, "-m", model(turn));
+        if (!effort(turn).isEmpty()) Collections.addAll(cmd, "--variant", effort(turn));
+        for (Path image : turn.images()) cmd.add("--file=" + image);
+        cmd.addAll(splitArgs(turn.agent().args()));
+        return cmd;
+    }
+
+    static List<String> qwenCommand(Turn turn) { return qwenCommand(turn, List.of()); }
+
+    /**
+     * Like {@link #claudeCommand(Turn, List)}: edit turns (auto-edit, which otherwise leaves the shell to approval nobody
+     * can give) get the skill rules and any --allowed-tools from the extra arguments, one "--allowed-tools=rule" each
+     * so no value can swallow the arguments after it; plan turns never run the shell and ignore them.
+     */
+    static List<String> qwenCommand(Turn turn, List<String> skillRules) {
+        List<String> cmd = new ArrayList<>(List.of("qwen", "-o", "stream-json", "--approval-mode", turn.canEdit() ? "auto-edit" : "plan"));
+        if (!model(turn).isEmpty()) Collections.addAll(cmd, "-m", model(turn));
+        if (hasSystem(turn)) Collections.addAll(cmd, "--append-system-prompt", turn.system());
+        if (turn.readDir() != null) cmd.add("--include-directories=" + turn.readDir());
+        List<String> extra = splitArgs(turn.agent().args());
+        if (turn.canEdit() && !skillRules.isEmpty()) {
+            List<String> allowed = new ArrayList<>();
+            extra = takeAllowedTools(extra, allowed);
+            for (String rule : skillRules) if (!allowed.contains(rule)) allowed.add(rule);
+            for (String rule : allowed) cmd.add("--allowed-tools=" + rule);
+        }
+        cmd.addAll(extra);
+        return cmd;
+    }
+
+    /** Environment changes for a turn: variables to set (null values are removed). */
+    static Map<String, String> environment(Turn turn) {
+        Map<String, String> env = new HashMap<>();
+        env.put("CLAUDECODE", null);
+        env.put("CLAUDE_CODE_ENTRYPOINT", null);
+        if ("opencode".equals(turn.agent().provider())) {
+            String config = opencodeConfig(turn);
+            if (config != null) env.put("OPENCODE_CONFIG_CONTENT", config);
+        }
+        return env;
+    }
+
+    /**
+     * opencode's inline config for a turn: read-only turns deny edits and the shell, and a turn with attached files may read
+     * the attachment store (outside the working folder opencode would otherwise ask, and nobody can answer). Null when
+     * neither applies, so opencode's own permissions stand.
+     */
+    static String opencodeConfig(Turn turn) {
+        if (turn.readDir() == null) return turn.canEdit() ? null : OPENCODE_READ_ONLY;
+        String outside = "\"external_directory\":{" + Conversations.quote(turn.readDir() + "/*") + ":\"allow\"}";
+        return turn.canEdit() ? "{\"permission\":{" + outside + "}}" : "{\"permission\":{\"edit\":\"deny\",\"bash\":\"deny\"," + outside + "}}";
+    }
+
+    /** Codex has no system-prompt flag, so the role and rules lead the prompt. */
+    static String codexPrompt(Turn turn) {
+        if (!hasSystem(turn)) return turn.prompt();
+        return turn.system().strip() + "\n\n---\n\n" + turn.prompt();
+    }
+
+    /** What goes to the CLI on stdin: Claude Code and Qwen Code take the role as a system prompt, the others lead with it. */
+    static String input(Turn turn) {
+        return switch (turn.agent().provider()) {
+            case "claude", "qwen" -> turn.prompt();
+            default -> codexPrompt(turn);
+        };
+    }
+
+    /**
+     * Splits extra arguments the way a POSIX shell would, without expansion: whitespace separates words, single quotes
+     * keep everything literally, double quotes keep spaces and honour backslash before " \\ $ and `, and a backslash
+     * outside quotes escapes the next character. An unclosed quote or trailing backslash is an error.
+     */
+    static List<String> splitArgs(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        StringBuilder word = new StringBuilder();
+        boolean inWord = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\'') {
+                int end = text.indexOf('\'', i + 1);
+                if (end < 0) throw new IllegalArgumentException("unclosed single quote");
+                word.append(text, i + 1, end);
+                i = end;
+                inWord = true;
+            } else if (c == '"') {
+                int j = i + 1;
+                for (; j < text.length() && text.charAt(j) != '"'; j++) {
+                    char d = text.charAt(j);
+                    if (d == '\\' && j + 1 < text.length() && "\"\\$`".indexOf(text.charAt(j + 1)) >= 0) word.append(text.charAt(++j));
+                    else word.append(d);
+                }
+                if (j >= text.length()) throw new IllegalArgumentException("unclosed double quote");
+                i = j;
+                inWord = true;
+            } else if (c == '\\') {
+                if (i + 1 >= text.length()) throw new IllegalArgumentException("trailing backslash");
+                char next = text.charAt(++i);
+                if (next != '\n') word.append(next); // backslash-newline continues the line
+                inWord = true;
+            } else if (Character.isWhitespace(c)) {
+                if (inWord) { out.add(word.toString()); word.setLength(0); inWord = false; }
+            } else {
+                word.append(c);
+                inWord = true;
+            }
+        }
+        if (inWord) out.add(word.toString());
+        return out;
+    }
+
+    /** A command for the Live output: shell-quoted, with the long system prompt shortened. */
+    static String commandLine(List<String> command) {
+        StringJoiner line = new StringJoiner(" ");
+        for (int i = 0; i < command.size(); i++) {
+            String arg = command.get(i);
+            boolean prompt = i > 0 && (command.get(i - 1).equals("--append-system-prompt"));
+            if (prompt) { line.add("'…'"); continue; }
+            line.add(arg.matches("[A-Za-z0-9_@%+=:,./-]+") ? arg : "'" + arg.replace("'", "'\\''") + "'");
+        }
+        return line.toString();
+    }
+
+    // ── Running ───────────────────────────────────────────────────────────
+
+    @Override
+    public String run(Turn turn, Listener listener, Cancel cancel) throws Exception {
+        cancel.check();
+        if (executables.isEmpty()) AgentSkills.ensureInstalled(); // real CLIs only: stand-in executables are tests
+        String provider = turn.agent().provider();
+        boolean codex = "codex".equals(provider);
+        List<String> args;
+        try {
+            args = splitArgs(turn.agent().args());
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Extra arguments for " + turn.agent().name() + " can't be read: " + e.getMessage());
+        }
+        Path lastMessage = codex ? Files.createTempFile("pointbridge-codex-", ".txt") : null;
+        try {
+            List<String> command = switch (provider) {
+                case "codex" -> codexCommand(turn, lastMessage);
+                case "opencode" -> opencodeCommand(turn);
+                case "qwen" -> qwenCommand(turn, executables.isEmpty() ? AgentSkills.allowRules("qwen") : List.of());
+                default -> claudeCommand(turn, executables.isEmpty() ? AgentSkills.allowRules("claude") : List.of());
+            };
+            String input = input(turn);
+            Stream stream = switch (provider) {
+                case "codex" -> new CodexStream(turn.dir());
+                case "opencode" -> new OpencodeStream(turn.dir());
+                case "qwen" -> new QwenStream(turn.dir());
+                default -> new ClaudeStream(turn.dir());
+            };
+            listener.output("$ " + commandLine(command) + (args.isEmpty() ? "" : "   (extra: " + commandLine(args) + ")") + "\n");
+            command.set(0, executables.getOrDefault(command.getFirst(), command.getFirst()));
+            ProcessBuilder builder = new ProcessBuilder(command).directory(turn.dir().toFile());
+            environment(turn).forEach((key, value) -> {
+                if (value == null) builder.environment().remove(key); else builder.environment().put(key, value);
+            });
+            Process process;
+            try {
+                process = builder.start();
+            } catch (IOException e) {
+                throw new IOException(Providers.label(provider) + " could not start — is `" + command.getFirst() + "` installed and on PATH? (" + e.getMessage() + ")");
+            }
+            Runnable unregister = cancel.onCancel(() -> terminate(process));
+            AtomicBoolean expired = new AtomicBoolean();
+            Thread watchdog = Thread.ofVirtual().name("pointbridge-timeout").start(() -> {
+                try {
+                    if (!process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) { expired.set(true); terminate(process); }
+                } catch (InterruptedException ignored) {
+                    // Turn finished first.
+                }
+            });
+            Tail stderr = new Tail(STDERR_TAIL);
+            Thread errors = Thread.ofVirtual().name("pointbridge-stderr").start(() -> {
+                try (Reader r = new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8)) {
+                    char[] buffer = new char[1024];
+                    int n;
+                    while ((n = r.read(buffer)) != -1) stderr.append(buffer, n);
+                } catch (IOException ignored) {
+                    // Process went away.
+                }
+            });
+            Thread.ofVirtual().name("pointbridge-stdin").start(() -> {
+                try (Writer w = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)) {
+                    w.write(input);
+                } catch (IOException ignored) {
+                    // The CLI exited before reading its prompt; stderr explains why.
+                }
+            });
+            boolean overflow = false;
+            try {
+                long total = 0;
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        total += line.length() + 1;
+                        if (total > OUTPUT_CAP) { overflow = true; terminate(process); break; }
+                        listener.output((line.length() > 4000 ? line.substring(0, 4000) + " …" : line) + "\n");
+                        stream.line(line, listener);
+                    }
+                }
+                int code = process.waitFor();
+                errors.join(2000);
+                if (cancel.cancelled()) throw new Stopped();
+                if (expired.get()) throw new IOException("Timed out after " + TIMEOUT_SECONDS / 60 + " minutes.");
+                if (overflow) throw new IOException("Output exceeded 2 MB; the turn was stopped.");
+                return stream.finish(code, stderr.text(), lastMessage);
+            } finally {
+                unregister.run();
+                watchdog.interrupt();
+                if (process.isAlive()) terminate(process);
+            }
+        } finally {
+            if (lastMessage != null) Files.deleteIfExists(lastMessage);
+        }
+    }
+
+    /** Destroys a process and its descendants, escalating to a forced kill after 1.5 s. */
+    static void terminate(Process p) {
+        if (p == null) return;
+        List<ProcessHandle> children = p.descendants().toList();
+        children.forEach(ProcessHandle::destroy);
+        p.destroy();
+        // A platform (non-daemon) thread so app exit waits for the forced kill.
+        Thread.ofPlatform().name("pointbridge-process-cleanup").start(() -> {
+            try { Thread.sleep(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            children.stream().filter(ProcessHandle::isAlive).forEach(ProcessHandle::destroyForcibly);
+            if (p.isAlive()) p.destroyForcibly();
+        });
+    }
+
+    // ── Shared helpers ────────────────────────────────────────────────────
+
+    static boolean limitWording(String text) { return text != null && LIMIT.matcher(text).find(); }
+
+    /** The most informative line mentioning a limit, for the hand-off message. */
+    static String limitLine(String text) {
+        if (text == null) return "usage limit reached";
+        for (String line : text.split("\\R")) if (limitWording(line)) return clip(line.strip(), 200);
+        return "usage limit reached";
+    }
+
+    /** Strips the {@code /usr/bin/bash -lc '…'} wrapper Codex puts around commands. */
+    static String stripShell(String command) {
+        if (command == null) return "";
+        Matcher m = SHELL_WRAPPER.matcher(command.strip());
+        if (m.matches()) {
+            String inner = m.group(2);
+            return m.group(1).equals("'") ? inner.replace("'\\''", "'") : inner.replace("\\\"", "\"");
+        }
+        Matcher bare = SHELL_BARE.matcher(command.strip());
+        return bare.matches() ? bare.group(1) : command.strip();
+    }
+
+    static String clip(String text, int max) {
+        if (text == null) return "";
+        String one = text.strip();
+        return one.length() <= max ? one : one.substring(0, Math.max(0, max - 1)).stripTrailing() + "…";
+    }
+
+    static String oneLine(String text, int max) { return clip(text == null ? "" : text.strip().replaceAll("\\s*\\R\\s*", " "), max); }
+
+    /** A path for display: relative to the working folder when inside it. */
+    static String display(Path dir, String path) {
+        if (path == null || path.isBlank()) return "";
+        try {
+            Path p = Path.of(path);
+            if (dir != null && p.isAbsolute() && p.normalize().startsWith(dir.toAbsolutePath().normalize())) return dir.toAbsolutePath().normalize().relativize(p.normalize()).toString();
+        } catch (InvalidPathException ignored) {
+            // Show as given.
+        }
+        return path;
+    }
+
+    /**
+     * The path for activity rows: relative to the working folder when inside it (the Live panel
+     * resolves it against the run folder), absolute otherwise; null when there is none.
+     */
+    static String absolute(Path dir, String path) {
+        if (path == null || path.isBlank()) return null;
+        return display(dir, path);
+    }
+
+    private static final class Tail {
+        private final StringBuilder text = new StringBuilder();
+        private final int max;
+
+        Tail(int max) { this.max = max; }
+
+        synchronized void append(char[] chars, int n) {
+            text.append(chars, 0, n);
+            if (text.length() > max) text.delete(0, text.length() - max);
+        }
+
+        synchronized String text() { return text.toString(); }
+    }
+
+    /** Incremental parser for one CLI's stdout. */
+    abstract static class Stream {
+        final Path dir;
+        String sessionId;
+        /** Non-JSON stdout lines (kept briefly for error wording). */
+        final StringBuilder stray = new StringBuilder();
+
+        Stream(Path dir) { this.dir = dir; }
+
+        abstract void line(String raw, Listener listener);
+
+        abstract String finish(int exitCode, String stderr, Path lastMessage) throws LimitReached, IOException;
+
+        void stray(String raw) {
+            if (raw.isBlank()) return;
+            stray.append(raw).append('\n');
+            if (stray.length() > 4096) stray.delete(0, stray.length() - 4096);
+        }
+    }
+
+    // ── Claude Code stream-json ───────────────────────────────────────────
+
+    static class ClaudeStream extends Stream {
+        String model, resultText, subtype, lastText, limitMessage;
+        Boolean isError;
+        boolean rateLimited;
+        Double cost;
+        Long apiStatus;
+
+        ClaudeStream(Path dir) { super(dir); }
+
+        String product() { return "Claude Code"; }
+
+        @Override
+        void line(String raw, Listener l) {
+            Map<String, Object> event = Json.object(raw);
+            if (event == null) { stray(raw); return; }
+            switch (Json.strOr(event, "", "type")) {
+                case "system" -> {
+                    if ("init".equals(Json.str(event, "subtype"))) {
+                        sessionId = Json.str(event, "session_id");
+                        model = Json.str(event, "model");
+                        l.doing("Starting" + (model == null ? "" : " " + model));
+                    }
+                }
+                case "rate_limit_event" -> {
+                    String status = Json.str(event, "rate_limit_info", "status");
+                    // "allowed" and "allowed_warning" still run; overage fields alone mean nothing.
+                    if (status != null && !status.startsWith("allowed")) {
+                        rateLimited = true;
+                        String type = Json.str(event, "rate_limit_info", "rateLimitType");
+                        limitMessage = "Claude " + (type == null ? "usage" : type.replace('_', '-')) + " limit reached";
+                    }
+                }
+                case "assistant" -> {
+                    for (Object block : Json.list(event, "message", "content")) assistantBlock(block, l);
+                }
+                case "user" -> {
+                    for (Object block : Json.list(event, "message", "content")) {
+                        if ("tool_result".equals(Json.str(block, "type")) && Json.bool(block, "is_error")) {
+                            Object content = Json.at(block, "content");
+                            String text = content instanceof String s ? s : Json.str(content, 0, "text");
+                            if (text != null && !text.isBlank()) l.activity("error", oneLine(text, 200), null);
+                        }
+                    }
+                }
+                case "result" -> {
+                    resultText = Json.str(event, "result");
+                    isError = Json.bool(event, "is_error");
+                    subtype = Json.str(event, "subtype");
+                    cost = Json.num(event, "total_cost_usd");
+                    Double status = Json.num(event, "api_error_status");
+                    apiStatus = status == null ? null : status.longValue();
+                    if (sessionId == null) sessionId = Json.str(event, "session_id");
+                }
+                default -> { /* thinking_tokens, stream deltas and future events are ignored */ }
+            }
+        }
+
+        private void assistantBlock(Object block, Listener l) {
+            switch (Json.strOr(block, "", "type")) {
+                case "thinking" -> {
+                    String text = Json.str(block, "thinking");
+                    l.doing("Thinking");
+                    if (text != null && !text.isBlank()) l.activity("think", oneLine(text, 200), null);
+                }
+                case "text" -> {
+                    String text = Json.str(block, "text");
+                    if (text != null && !text.isBlank()) {
+                        lastText = text;
+                        l.doing("Writing");
+                        l.activity("message", oneLine(text, 200), null);
+                    }
+                }
+                case "tool_use" -> tool(Json.strOr(block, "", "name"), Json.map(block, "input"), l);
+                default -> { }
+            }
+        }
+
+        void tool(String name, Map<String, Object> input, Listener l) {
+            String file = Json.str(input, "file_path");
+            if (file == null) file = Json.str(input, "notebook_path");
+            String shown = display(dir, file), abs = absolute(dir, file);
+            switch (name) {
+                case "Read" -> { l.doing("Reading " + shown); l.activity("read", "Read " + shown, abs); }
+                case "Grep" -> {
+                    String pattern = Json.strOr(input, "", "pattern"), where = display(dir, Json.str(input, "path"));
+                    String detail = "Searched for “" + clip(pattern, 80) + "”" + (where.isEmpty() ? "" : " in " + where);
+                    l.doing("Searching for “" + clip(pattern, 40) + "”");
+                    l.activity("search", detail, absolute(dir, Json.str(input, "path")));
+                }
+                case "Glob", "LS" -> {
+                    String pattern = Json.str(input, "pattern");
+                    if (pattern == null) pattern = display(dir, Json.str(input, "path"));
+                    l.doing("Listing " + clip(pattern, 40));
+                    l.activity("search", "Listed " + clip(pattern, 120), null);
+                }
+                case "Edit", "MultiEdit", "NotebookEdit" -> { l.doing("Editing " + shown); l.activity("edit", "Edited " + shown, abs); }
+                case "Write" -> { l.doing("Writing " + shown); l.activity("edit", "Wrote " + shown, abs); }
+                case "Bash" -> {
+                    String command = oneLine(Json.strOr(input, "", "command"), 240);
+                    l.doing("Running " + clip(command, 60));
+                    l.activity("command", command, null);
+                }
+                case "Task", "Agent" -> {
+                    String description = Json.str(input, "description");
+                    l.doing("Delegating " + clip(description, 50));
+                    l.activity("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null);
+                }
+                case "WebFetch" -> { l.doing("Fetching a page"); l.activity("search", "Fetched " + clip(Json.strOr(input, "", "url"), 160), null); }
+                case "WebSearch" -> { l.doing("Searching the web"); l.activity("search", "Web search: " + clip(Json.strOr(input, "", "query"), 160), null); }
+                case "TodoWrite" -> l.doing("Planning");
+                default -> { l.doing("Using " + name); l.activity("command", name, null); }
+            }
+        }
+
+        @Override
+        String finish(int exitCode, String stderr, Path lastMessage) throws LimitReached, IOException {
+            if (Boolean.FALSE.equals(isError) && resultText != null) return resultText.isBlank() && lastText != null ? lastText : resultText;
+            String detail = String.join("\n", resultText == null ? "" : resultText, stderr == null ? "" : stderr, stray.toString()).strip();
+            if (rateLimited || (apiStatus != null && apiStatus == 429) || limitWording(detail))
+                throw new LimitReached(limitMessage != null ? limitMessage : limitLine(detail));
+            if (isError == null && exitCode == 0 && lastText != null) return lastText;
+            String reason = detail.isEmpty() ? (subtype == null ? "no result" : subtype) : lastLines(detail, 3);
+            throw new IOException(product() + " failed" + (exitCode != 0 ? " (exit " + exitCode + ")" : "") + ": " + clip(reason, 400));
+        }
+    }
+
+    // ── Qwen Code stream-json ─────────────────────────────────────────────
+
+    /**
+     * Qwen Code's stream-json has Claude Code's shape (system init, assistant content blocks, result); its tools have
+     * their own names, and an API failure arrives as a successful result whose text starts with "[API Error:".
+     */
+    static final class QwenStream extends ClaudeStream {
+        QwenStream(Path dir) { super(dir); }
+
+        @Override String product() { return "Qwen Code"; }
+
+        @Override
+        void tool(String name, Map<String, Object> input, Listener l) {
+            String file = Json.str(input, "file_path");
+            if (file == null) file = Json.str(input, "absolute_path");
+            if (file == null) file = Json.str(input, "path");
+            String shown = display(dir, file), abs = absolute(dir, file);
+            switch (name) {
+                case "read_file", "read_many_files" -> { l.doing("Reading " + shown); l.activity("read", "Read " + shown, abs); }
+                case "grep_search" -> {
+                    String pattern = Json.strOr(input, "", "pattern");
+                    l.doing("Searching for “" + clip(pattern, 40) + "”");
+                    l.activity("search", "Searched for “" + clip(pattern, 80) + "”" + (shown.isEmpty() ? "" : " in " + shown), abs);
+                }
+                case "glob", "list_directory" -> {
+                    String pattern = Json.str(input, "pattern");
+                    if (pattern == null) pattern = shown;
+                    l.doing("Listing " + clip(pattern, 40));
+                    l.activity("search", "Listed " + clip(pattern, 120), null);
+                }
+                case "edit", "replace", "notebook_edit" -> { l.doing("Editing " + shown); l.activity("edit", "Edited " + shown, abs); }
+                case "write_file" -> { l.doing("Writing " + shown); l.activity("edit", "Wrote " + shown, abs); }
+                case "run_shell_command" -> {
+                    String command = oneLine(Json.strOr(input, "", "command"), 240);
+                    l.doing("Running " + clip(command, 60));
+                    l.activity("command", command, null);
+                }
+                case "agent", "task" -> {
+                    String description = Json.str(input, "description");
+                    l.doing("Delegating " + clip(description, 50));
+                    l.activity("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null);
+                }
+                case "web_fetch" -> { l.doing("Fetching a page"); l.activity("search", "Fetched " + clip(Json.strOr(input, "", "url"), 160), null); }
+                case "web_search" -> { l.doing("Searching the web"); l.activity("search", "Web search: " + clip(Json.strOr(input, "", "query"), 160), null); }
+                case "todo_write" -> l.doing("Planning");
+                default -> { l.doing("Using " + name); l.activity("command", name, null); }
+            }
+        }
+
+        @Override
+        String finish(int exitCode, String stderr, Path lastMessage) throws LimitReached, IOException {
+            if (resultText != null && resultText.strip().startsWith("[API Error")) {
+                if (limitWording(resultText)) throw new LimitReached(limitLine(resultText));
+                throw new IOException("Qwen Code failed: " + clip(oneLine(resultText, 400), 400));
+            }
+            return super.finish(exitCode, stderr, lastMessage);
+        }
+    }
+
+    // ── opencode run --format json ────────────────────────────────────────
+
+    /**
+     * opencode's JSON events: step_start / step_finish around each model step, text and reasoning parts, tool_use
+     * parts (reported once, when the tool has finished) and error. The reply is the text of the last step that wrote any.
+     */
+    static final class OpencodeStream extends Stream {
+        final StringBuilder errors = new StringBuilder();
+        String replyMessage, finishReason;
+        final StringBuilder reply = new StringBuilder();
+
+        OpencodeStream(Path dir) { super(dir); }
+
+        @Override
+        void line(String raw, Listener l) {
+            Map<String, Object> event = Json.object(raw);
+            if (event == null) { stray(raw); return; }
+            if (sessionId == null) sessionId = Json.str(event, "sessionID");
+            Map<String, Object> part = Json.map(event, "part");
+            switch (Json.strOr(event, "", "type")) {
+                case "step_start" -> l.doing("Thinking");
+                case "step_finish" -> finishReason = Json.str(part, "reason");
+                case "reasoning" -> {
+                    String text = Json.str(part, "text");
+                    l.doing("Thinking");
+                    if (text != null && !text.isBlank()) l.activity("think", oneLine(text, 200), null);
+                }
+                case "text" -> {
+                    String text = Json.str(part, "text");
+                    if (text == null || text.isBlank()) return;
+                    String message = Json.str(part, "messageID");
+                    if (!Objects.equals(message, replyMessage)) { reply.setLength(0); replyMessage = message; }
+                    if (!reply.isEmpty()) reply.append("\n\n");
+                    reply.append(text);
+                    l.doing("Writing");
+                    l.activity("message", oneLine(text, 200), null);
+                }
+                case "tool_use" -> tool(Json.strOr(part, "", "tool"), Json.map(part, "state"), l);
+                case "error" -> {
+                    String message = Json.str(event, "error", "data", "message");
+                    if (message == null) message = Json.str(event, "error", "message");
+                    if (message == null) message = Json.strOr(event, "unknown error", "error", "name");
+                    errors.append(message).append('\n');
+                    l.activity("error", oneLine(message, 200), null);
+                }
+                default -> { }
+            }
+        }
+
+        private void tool(String name, Map<String, Object> state, Listener l) {
+            Map<String, Object> input = Json.map(state, "input");
+            if ("error".equals(Json.str(state, "status"))) {
+                String error = Json.strOr(state, name + " failed", "error");
+                l.activity("error", oneLine(name + ": " + error, 200), null);
+                return;
+            }
+            String file = Json.str(input, "filePath");
+            String shown = display(dir, file), abs = absolute(dir, file);
+            switch (name) {
+                case "read" -> { l.doing("Reading " + shown); l.activity("read", "Read " + shown, abs); }
+                case "grep" -> {
+                    String pattern = Json.strOr(input, "", "pattern"), where = display(dir, Json.str(input, "path"));
+                    l.doing("Searching for “" + clip(pattern, 40) + "”");
+                    l.activity("search", "Searched for “" + clip(pattern, 80) + "”" + (where.isEmpty() ? "" : " in " + where), absolute(dir, Json.str(input, "path")));
+                }
+                case "glob", "list" -> {
+                    String pattern = Json.str(input, "pattern");
+                    if (pattern == null) pattern = display(dir, Json.str(input, "path"));
+                    l.doing("Listing " + clip(pattern, 40));
+                    l.activity("search", "Listed " + clip(pattern, 120), null);
+                }
+                case "edit", "multiedit", "patch" -> { l.doing("Editing " + shown); l.activity("edit", "Edited " + shown, abs); }
+                case "write" -> { l.doing("Writing " + shown); l.activity("edit", "Wrote " + shown, abs); }
+                case "bash" -> {
+                    String command = oneLine(Json.strOr(input, "", "command"), 240);
+                    l.doing("Running " + clip(command, 60));
+                    l.activity("command", command, null);
+                }
+                case "task" -> {
+                    String description = Json.str(input, "description");
+                    l.doing("Delegating " + clip(description, 50));
+                    l.activity("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null);
+                }
+                case "webfetch" -> { l.doing("Fetching a page"); l.activity("search", "Fetched " + clip(Json.strOr(input, "", "url"), 160), null); }
+                case "websearch", "codesearch" -> { l.doing("Searching the web"); l.activity("search", "Web search: " + clip(Json.strOr(input, "", "query"), 160), null); }
+                case "todowrite", "todoread" -> l.doing("Planning");
+                case "invalid" -> { }
+                default -> { l.doing("Using " + name); l.activity("command", name, null); }
+            }
+        }
+
+        @Override
+        String finish(int exitCode, String stderr, Path lastMessage) throws LimitReached, IOException {
+            if (errors.isEmpty() && exitCode == 0 && !reply.isEmpty()) return reply.toString().strip();
+            String detail = String.join("\n", errors.toString(), stderr == null ? "" : stderr, stray.toString()).strip();
+            if (limitWording(detail)) throw new LimitReached(limitLine(detail));
+            throw new IOException("opencode failed" + (exitCode != 0 ? " (exit " + exitCode + ")" : "") + ": " + clip(detail.isEmpty() ? "no reply" : lastLines(detail, 3), 400));
+        }
+    }
+
+    // ── Codex exec --json ─────────────────────────────────────────────────
+
+    static final class CodexStream extends Stream {
+        String lastMessageText;
+        boolean completed, failed;
+        final StringBuilder errors = new StringBuilder();
+
+        CodexStream(Path dir) { super(dir); }
+
+        @Override
+        void line(String raw, Listener l) {
+            Map<String, Object> event = Json.object(raw);
+            if (event == null) { stray(raw); return; }
+            switch (Json.strOr(event, "", "type")) {
+                case "thread.started" -> sessionId = Json.str(event, "thread_id");
+                case "turn.started" -> l.doing("Thinking");
+                case "turn.completed" -> completed = true;
+                case "turn.failed" -> { failed = true; error(Json.str(event, "error", "message"), l); }
+                case "error" -> error(Json.str(event, "message"), l);
+                case "item.started" -> started(Json.map(event, "item"), l);
+                case "item.completed" -> completedItem(Json.map(event, "item"), l);
+                default -> { }
+            }
+        }
+
+        private void error(String message, Listener l) {
+            if (message == null || message.isBlank()) return;
+            errors.append(message).append('\n');
+            l.activity("error", oneLine(message, 200), null);
+        }
+
+        private void started(Map<String, Object> item, Listener l) {
+            switch (Json.strOr(item, "", "type")) {
+                case "command_execution" -> l.doing("Running " + clip(oneLine(stripShell(Json.str(item, "command")), 200), 60));
+                case "file_change" -> {
+                    String path = Json.str(item, "changes", 0, "path");
+                    l.doing("Editing " + display(dir, path));
+                }
+                case "reasoning" -> l.doing("Thinking");
+                case "agent_message" -> l.doing("Writing");
+                default -> { }
+            }
+        }
+
+        // Activity is emitted on completion only: Codex reports each item twice (started, completed).
+        private void completedItem(Map<String, Object> item, Listener l) {
+            switch (Json.strOr(item, "", "type")) {
+                case "agent_message" -> {
+                    String text = Json.str(item, "text");
+                    if (text != null && !text.isBlank()) {
+                        lastMessageText = text;
+                        l.activity("message", oneLine(text, 200), null);
+                    }
+                }
+                case "command_execution" -> {
+                    String command = oneLine(stripShell(Json.str(item, "command")), 240);
+                    Double exit = Json.num(item, "exit_code");
+                    l.activity("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null);
+                }
+                case "file_change" -> {
+                    for (Object change : Json.list(item, "changes")) {
+                        String path = Json.str(change, "path");
+                        String verb = switch (Json.strOr(change, "", "kind")) {
+                            case "add" -> "Created ";
+                            case "delete" -> "Deleted ";
+                            default -> "Edited ";
+                        };
+                        l.activity("edit", verb + display(dir, path), absolute(dir, path));
+                    }
+                }
+                case "reasoning" -> {
+                    String text = Json.str(item, "text");
+                    if (text == null) text = Json.str(item, "summary", 0, "text");
+                    if (text == null) text = Json.str(item, "summary", 0);
+                    if (text != null && !text.isBlank()) l.activity("think", oneLine(text, 200), null);
+                }
+                case "web_search" -> l.activity("search", "Web search: " + clip(Json.strOr(item, "", "query"), 160), null);
+                case "mcp_tool_call" -> l.activity("command", "Tool " + Json.strOr(item, "", "tool"), null);
+                default -> { }
+            }
+        }
+
+        @Override
+        String finish(int exitCode, String stderr, Path lastMessage) throws LimitReached, IOException {
+            String text = null;
+            try {
+                if (lastMessage != null && Files.exists(lastMessage)) text = Files.readString(lastMessage, StandardCharsets.UTF_8);
+            } catch (IOException ignored) {
+                // Fall back to the streamed message.
+            }
+            if (text == null || text.isBlank()) text = lastMessageText;
+            if (!failed && text != null && !text.isBlank() && (completed || exitCode == 0)) return text.strip();
+            String detail = String.join("\n", errors.toString(), stderr == null ? "" : stderr.replace("Reading prompt from stdin...", ""), stray.toString()).strip();
+            if (limitWording(detail)) throw new LimitReached(limitLine(detail));
+            throw new IOException("Codex failed" + (exitCode != 0 ? " (exit " + exitCode + ")" : "") + ": " + clip(detail.isEmpty() ? "no reply" : lastLines(detail, 3), 400));
+        }
+    }
+
+    static String lastLines(String text, int n) {
+        List<String> lines = new ArrayList<>();
+        for (String line : text.split("\\R")) if (!line.isBlank()) lines.add(line.strip());
+        return String.join(" / ", lines.subList(Math.max(0, lines.size() - n), lines.size()));
+    }
+}

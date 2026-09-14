@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Pointbridge
+GenericName=AI coworking IDE
+Comment=Run a team of coding agents on your project
+Exec=sh "@ROOT@/run.sh"
+Path=@ROOT@
+Icon=@ROOT@/packaging/pointbridge.png
+Terminal=false
+Categories=Development;IDE;
+Keywords=agents;claude;codex;ide;
+StartupWMClass=pointbridge
+StartupNotify=true
