@@ -176,6 +176,10 @@ fun SettingsScreen(nav: Nav) {
                 }
             }
 
+            Section("Learn") {
+                LearnRow(nav)
+            }
+
             Section("About") {
                 Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Txt("Pointbridge for Android", Size.body, p.text2, modifier = Modifier.weight(1f))
@@ -250,5 +254,24 @@ fun ThemeOption(label: String, theme: Theme, on: Boolean, onClick: () -> Unit) {
         Box(Modifier.width(26.dp)) { if (on) Icon(R.drawable.ic_check, p.text, 16.dp) }
         Txt(label, Size.body, if (on) p.text else p.text2, modifier = Modifier.weight(1f))
         ThemeSwatches(theme)
+    }
+}
+
+/** The way into Learn Java, with where the user is in the course. */
+@Composable
+private fun LearnRow(nav: Nav) {
+    val p = pal
+    val learn = nav.learn
+    LaunchedEffect(Unit) { learn.refresh() }
+    val summary = dev.pointbridge.remote.net.LearnPlan.summary(learn.course, learn.progress)
+    Row(Modifier.fillMaxWidth().rowPress { nav.learnOpen = true; learn.refresh() }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(R.drawable.ic_graduation_cap, p.text2, 22.dp)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Txt("Learn Java", Size.body, p.text)
+            Spacer(Modifier.height(2.dp))
+            Txt(summary ?: "Lessons and exercises, checked on your PC", Size.small, p.text3)
+        }
+        Icon(R.drawable.ic_chevron_right, p.text3, 18.dp)
     }
 }

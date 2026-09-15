@@ -97,6 +97,9 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     /** The terminal is open full screen, showing session [terminalId] (null: the first one). */
     var terminalOpen by mutableStateOf(false)
     var terminalId by mutableStateOf<String?>(null)
+    /** The Learn Java overlay is open; [learn] keeps its pages and loaded course while closed. */
+    var learnOpen by mutableStateOf(false)
+    val learn by lazy { dev.pointbridge.remote.ui.learn.LearnState(app, scope) }
     var pickers: Pickers? = null
     /** The chat the open system picker attaches to. */
     var pickFor: String? = null
@@ -224,6 +227,7 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     /** Handles the system back gesture; false when there is nothing to go back from. */
     fun back(): Boolean {
         when {
+            learnOpen -> if (!learn.back()) learnOpen = false
             terminalOpen -> terminalOpen = false
             buildOpen -> buildOpen = false
             markup != null -> markup = null

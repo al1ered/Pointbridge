@@ -198,7 +198,7 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
 }
 
 @Composable
-private fun SymbolBar(onSymbol: (String) -> Unit) {
+internal fun SymbolBar(onSymbol: (String) -> Unit) {
     val p = pal
     Row(Modifier.fillMaxWidth().background(p.panel).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {

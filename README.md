@@ -12,6 +12,8 @@ The code editor has IntelliJ's live and postfix templates for Java and Kotlin (`
 
 A terminal opens in place of the Live panel (Alt F12): your login shell in real pseudo-terminals, with colours, full-screen programs, selection and scrollback, and the phone can use the same sessions.
 
+The phone app can teach you Java: a *Learn Java* course in its Settings with lessons, quizzes, a placement check and 81 exercises you write in the phone's editor, compiled and checked on your PC, with free AI hints and reviews that accept different approaches.
+
 Each project gets its own team, chats and attachments, kept in a data folder outside the project (`~/.local/share/pointbridge/projects/` by default, changeable in Settings). Switch projects from the *Project* menu above the file tree. The first start copies an older `.pointbridge` folder there.
 
 See [NATIVE.md](NATIVE.md) for the workspace, controls and how agent runs work, and [RENDERER.md](RENDERER.md) for the renderer and what was ported from nilmod.

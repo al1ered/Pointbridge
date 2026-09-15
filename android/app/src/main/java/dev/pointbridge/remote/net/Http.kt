@@ -33,8 +33,8 @@ class Http(val base: String, private val token: String) {
         }
     }
 
-    fun post(path: String, json: JSONObject): JSONObject {
-        val conn = open(path, "POST")
+    fun post(path: String, json: JSONObject, readTimeout: Int = 15000): JSONObject {
+        val conn = open(path, "POST", readTimeout = readTimeout)
         try {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")

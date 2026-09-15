@@ -1083,6 +1083,15 @@ final class GpuWorkspace {
         return demoTemplates;
     });
 
+    private Path demoLearn;
+
+    /** The phone's Java course (REMOTE.md, Learn): content from assets, progress in learn/ at the data folder root (a throwaway folder in demos and tests). */
+    final Learn learn = new Learn(Assets.root().resolve("learn/java"), () -> {
+        if (GpuWorkspace.this.persist) return GpuWorkspace.this.store.root.resolve("learn");
+        if (demoLearn == null) demoLearn = temporaryStore().resolve("learn");
+        return demoLearn;
+    });
+
     /** The open project's folder name, which templates turn into {project}. */
     String projectName() {
         Path name = projectPath().getFileName();

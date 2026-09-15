@@ -11,8 +11,8 @@ android {
         applicationId = "dev.pointbridge.remote"
         minSdk = 29
         targetSdk = 37
-        versionCode = 13
-        versionName = "0.9.4"
+        versionCode = 14
+        versionName = "0.9.5"
     }
 
     buildTypes {

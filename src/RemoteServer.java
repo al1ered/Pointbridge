@@ -713,6 +713,10 @@ final class RemoteServer {
                 }
                 return;
             }
+            if (path.startsWith("/v1/learn/")) {
+                send(ex, 200, learn(method, path, query, address, ex));
+                return;
+            }
             if (path.startsWith("/v1/screen/")) {
                 if (!screenEnabled) throw new HttpError(403, "Turn on Let the phone see and control this laptop in Pointbridge's Connect phone dialog");
                 switch (path) {
@@ -2422,6 +2426,73 @@ final class RemoteServer {
             else if (id != null) out.key("data").begin().key("id").value(id).end();
             return out.end().toString();
         });
+    }
+
+    // ── Learn ─────────────────────────────────────────────────────────────
+
+    /** Phones with a run, playground or review going: at most one each. */
+    private final Set<String> learnBusy = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** REMOTE.md, Learn: the course's reads answer the object itself, commands answer {ok, data} or {ok:false, error}. */
+    private String learn(String method, String path, Map<String, String> query, String address, HttpExchange ex) throws IOException {
+        Learn learn = app.learn;
+        try {
+            switch (path) {
+                case "/v1/learn/course", "/v1/learn/lesson", "/v1/learn/exercise", "/v1/learn/solution", "/v1/learn/placement", "/v1/learn/progress" -> {
+                    if (path.equals("/v1/learn/progress") && method.equals("POST")) {
+                        return learnData(learn.updateProgress(body(ex), java.time.LocalDate.now()));
+                    }
+                    requireMethod(method, "GET");
+                    Map<String, Object> out = switch (path) {
+                        case "/v1/learn/course" -> learn.courseJson();
+                        case "/v1/learn/lesson" -> learn.lessonJson(query.getOrDefault("id", ""));
+                        case "/v1/learn/exercise" -> learn.exerciseJson(query.getOrDefault("id", ""));
+                        case "/v1/learn/solution" -> learn.solutionJson(query.getOrDefault("id", ""));
+                        case "/v1/learn/placement" -> learn.placementJson();
+                        default -> learn.progress();
+                    };
+                    if (out == null) throw new HttpError(404, "Not found");
+                    return Json.write(out);
+                }
+                case "/v1/learn/run", "/v1/learn/playground", "/v1/learn/verify" -> {
+                    requireMethod(method, "POST");
+                    Map<String, Object> body = body(ex, 4 * Learn.MAX_SOURCE_CHARS + 64_000);
+                    List<Learn.Source> files = Learn.files(body.get("files"));
+                    if (!learnBusy.add(address)) return error("Your last run is still going; wait for it to finish.");
+                    try {
+                        if (path.equals("/v1/learn/playground")) {
+                            Object stdin = body.get("stdin");
+                            return learnData(Learn.playgroundJson(Learn.playground(files, stdin instanceof String s ? s : "")));
+                        }
+                        String exercise = text(body, "exercise", 120);
+                        if (path.equals("/v1/learn/run")) {
+                            Learn.RunResult run = learn.run(exercise, files);
+                            learn.recordRun(exercise, files, run, java.time.LocalDate.now());
+                            return learnData(Learn.runJson(run));
+                        }
+                        Learn.Review review = learn.verify(exercise, files, flag(body, "thorough", false));
+                        Map<String, Object> out = Learn.ordered("verdict", review.verdict().verdict(), "summary", review.verdict().summary(),
+                                "feedback", review.verdict().feedback(), "accepted", review.accepted(), "via", review.via(), "overridable", review.overridable(), "run", Learn.runJson(review.run()));
+                        return learnData(out);
+                    } finally {
+                        learnBusy.remove(address);
+                    }
+                }
+                case "/v1/learn/hint" -> {
+                    requireMethod(method, "POST");
+                    Map<String, Object> body = body(ex, 4 * Learn.MAX_SOURCE_CHARS + 64_000);
+                    String hint = learn.hint(text(body, "exercise", 120), Learn.files(body.get("files")), body.get("result"));
+                    return learnData(Learn.ordered("hint", hint));
+                }
+                default -> throw new HttpError(404, "Not found");
+            }
+        } catch (Learn.Refused | Learn.ContentException e) {
+            return error(e.getMessage());
+        }
+    }
+
+    private static String learnData(Map<String, Object> data) {
+        return new JsonOut().begin().key("ok").value(true).key("data").raw(Json.write(data)).end().toString();
     }
 
     // ── Templates ─────────────────────────────────────────────────────────

@@ -666,3 +666,80 @@ On `/v1/events`:
 A turn's first event may arrive before or after the snapshot lists it; a phone that missed events (a reconnect) reloads
 running turns with `/v1/chat/process`. When a message holding a turn arrives, the turn stops being live in that chat;
 its later `process` events (a report row, its end) still update the summary under that message.
+
+## Learn
+
+A Java course on the phone: lessons, quizzes and exercises the user writes in the phone's code editor, checked by
+compiling and running them on the PC. Content lives in `assets/learn/java/` in the desktop app, so it can grow
+without a new APK. Progress is kept in the data folder (`learn/progress.json`, global, not per project).
+
+### Content
+- `GET /v1/learn/course` → `{"id":"java","title":"Java","version":"…","units":[{"id","title","summary","level":"basics|core|advanced|modding","lessons":[{"id","title","minutes","exercises":["id",…]}]}],"placement":{"id","title","questions":n}}`.
+  `version` changes whenever content changes; the phone may cache everything under it.
+- `GET /v1/learn/lesson?id=` → `{"id","title","minutes","blocks":[…],"exercises":["id",…]}`. Blocks, in order:
+  `{"type":"text","md":"…"}` (a small Markdown subset: paragraphs, `**bold**`, `*italic*`, inline code, bullet lists, numbered lists (`1. `), `###` headings),
+  `{"type":"code","lang":"java","code":"…","caption"?:"…"}` (`lang` is `java` or `text`),
+  `{"type":"note","tone":"tip|warn|modding","md":"…"}`,
+  `{"type":"quiz","id","question":"…md…","options":["…"],"answer":0,"why":"…md…"}` (one correct option).
+- `GET /v1/learn/exercise?id=` → `{"id","title","lesson","minutes","prompt":"…md…","files":[{"name":"Main.java","code":"…starter…","editable":true}],"checks":[{"name":"…","description":"…","category":"behavior"}],"hints":["…md…"],"hasSolution":true}`.
+  A check's `category` is `behavior` (results and edge cases), `format` (layout, whitespace, message wording) or
+  `structure` (a shape or approach the task asks for, such as "no allocation" or "uses threads"). Most checks are
+  `behavior`. Checks judge what the code does, not how it's written, so different correct approaches pass.
+  Hidden test code is never sent. `GET /v1/learn/solution?id=` → `{"files":[{"name","code"}],"explanation":"…md…"}`
+  (the phone asks for it only after the user chooses to reveal it).
+- `GET /v1/learn/placement` → `{"questions":[{"id","unit","question","options","answer","why"}]}`: answers go into
+  progress; units whose questions were all right are marked `skipped` (the user can still open them).
+
+### Running code
+- `POST /v1/learn/run` `{"exercise":"id","files":[{"name","code"}]}` compiles the files with the PC's JDK (21 or newer,
+  found the same way builds find one) in a fresh temporary folder together with the exercise's hidden tests, and runs
+  them with a 10 s wall-clock limit, `-Xmx256m`, no Pointbridge environment variables and the temp folder as working
+  directory. Answers `data: {"compiled":true,"diagnostics":[{"file","line","col","severity":"error|warning","message"}],
+  "checks":[{"name","passed":true,"message":null,"error":false,"category":"behavior"}],"stdout":"…","stderr":"…","timedOut":false,
+  "crashed":false,"passed":true,"ms":312}`.
+  - `diagnostics` only ever name the student's files (never the hidden checks). `compiled:false` means no check ran
+    (each says so). When the code compiles but lacks something the checks need (a method, a class), every check fails
+    with a message saying what's missing.
+  - A check's `error` is true when the student's code threw during it (the message names the exception and the line,
+    e.g. `Your code threw ArithmeticException: / by zero (Main.java:3)`), when the checks couldn't use the code, or when
+    the program stopped before or during it (10 s limit, `System.exit`, out of memory).
+  - `crashed` is true when a check errored or the program exited abnormally (not counting `timedOut`).
+  - `stdout`/`stderr` are cut to 64 KB. Every run is saved to progress (an attempt, the latest code, and `passed` when it passed).
+- `POST /v1/learn/playground` `{"files":[{"name","code"}],"stdin"?:"…"}` compiles and runs `Main` with the same
+  limits, no checks: `data: {"compiled","diagnostics","stdout","stderr","timedOut","exitCode","ms"}`.
+- At most one run, playground or review at a time per phone; a second one while one is going answers `ok:false`.
+
+### Hints
+- `POST /v1/learn/hint` `{"exercise":"id","files":[…],"result"?:{last run data}}` asks a free fast model (opencode
+  Big Pickle, the same CLI agents use, in a scratch folder, 45 s limit) for one short hint about the user's current
+  code: what's wrong or what to try next, never the full solution. Answers `data: {"hint":"…md…"}`, or `ok:false`
+  when opencode isn't available (the phone then shows the exercise's written hints only).
+
+### AI review
+- `POST /v1/learn/verify` `{"exercise":"id","files":[…],"thorough"?:false}` re-runs the checks on the PC, then asks a
+  model (opencode in a scratch folder: Big Pickle, or `opencode/nemotron-3-ultra-free` with `thorough:true`; 60 s
+  limit, one retry when the answer isn't usable JSON) to review the approach, with the task, the reference solution as
+  a guide, the files and the check results. Answers
+  `data: {"verdict":"correct|incorrect|unsure","summary":"…","feedback":"…md…","accepted":true,"via":"checks|ai|null","overridable":["check name",…],"run":{run data}}`.
+  - `overridable` lists the failed checks the model was allowed to judge: failed `format` and `structure` checks that
+    didn't error.
+  - `accepted` is true when the run passed by itself (`via:"checks"`, the review is feedback only), or when all of
+    these hold (`via:"ai"`): it compiled, didn't time out or crash, no check errored, **every failed check is
+    overridable**, and the model said `correct` and that the failures are about approach only. A failed `behavior`
+    check is never accepted, whatever the model says.
+  - `ok:false` when the code doesn't compile, runs past 10 s, opencode is missing, or no usable answer came back.
+  - One review or run at a time per phone, as for runs. Reviews are saved to progress (`feedback`, `verdict`, and
+    `passed`/`via` when accepted).
+
+### Progress
+- `GET /v1/learn/progress` → `{"started":0,"lessons":{"id":{"read":true,"at":0}},"quizzes":{"id":{"correct":true}},
+  "exercises":{"id":{"passed":true,"via":"checks|ai","attempts":3,"at":0,"files":[{"name","code"}],"feedback":"…","verdict":"correct"}},
+  "units":{"id":"skipped|done"},"streak":{"days":4,"last":"2026-09-15"},"placementDone":false}`.
+  - An exercise's `files` holds the latest code, from a run, a review or a draft, and `at` is when that code was saved
+    (drafts update it too), so the phone can tell whether its local draft is newer.
+  - `passed` never goes back to false; `via` says how it passed (`checks` wins over `ai`); `feedback` and `verdict` are
+    the last review's, absent before any review; `attempts` counts runs and reviews, not drafts.
+  - A unit becomes `done` when every exercise in its lessons has passed.
+- `POST /v1/learn/progress` merges any of: `{"lesson":{"id","read":true}}`, `{"quiz":{"id","correct"}}`,
+  `{"draft":{"exercise","files"}}` (saves unfinished code), `{"placement":{"answers":{"questionId":optionIndex}}}`,
+  `{"reset":true}`. Answers the updated progress.

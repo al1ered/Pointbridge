@@ -42,6 +42,39 @@ import org.eclipse.tm4e.languageconfiguration.internal.model.LanguageConfigurati
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** TextMate scopes for each of the desktop's syntax kinds (Syntax.java), used by the editor theme and read-only code. */
+internal val SCOPE_KINDS: List<Pair<Int, String>> = listOf(
+    1 to "keyword, storage, storage.type, storage.modifier, keyword.control, variable.language",
+    2 to "entity.name.type, entity.name.class, support.class, support.type, entity.other.inherited-class, storage.type.java, storage.type.object",
+    3 to "entity.name.function, support.function, meta.function-call, meta.method-call entity.name.function",
+    4 to "string, string.quoted, markup.inline.raw",
+    5 to "constant.numeric",
+    6 to "comment, punctuation.definition.comment",
+    7 to "constant.language, support.constant, variable.other.constant, variable.other.enummember",
+    8 to "storage.type.annotation, meta.declaration.annotation, punctuation.definition.annotation, entity.name.function.decorator",
+    9 to "punctuation, meta.brace",
+    10 to "entity.name.tag",
+    11 to "entity.other.attribute-name",
+    12 to "variable.other.property, support.type.property-name, meta.object-literal.key, entity.name.tag.yaml, keyword.other.definition.ini",
+    13 to "constant.character.escape",
+    14 to "markup.heading, entity.name.section",
+    15 to "markup.underline.link, string.other.link",
+    16 to "variable, variable.parameter",
+    17 to "keyword.operator",
+)
+
+private val SELECTORS: List<Pair<String, Int>> = SCOPE_KINDS.flatMap { (kind, scopes) -> scopes.split(',').map { it.trim().substringAfterLast(' ') to kind } }
+
+/** The syntax kind for a token's scopes (outermost first): the most specific scope with the longest matching selector, else plain text. */
+fun syntaxKind(scopes: List<String>): Int {
+    for (scope in scopes.asReversed()) {
+        var best: Pair<String, Int>? = null
+        for (sel in SELECTORS) if ((scope == sel.first || scope.startsWith(sel.first + ".")) && sel.first.length > (best?.first?.length ?: -1)) best = sel
+        if (best != null) return best.second
+    }
+    return 0
+}
+
 /** TextMate grammars (bundled in assets/textmate) and a theme built from the app's palette. */
 object EditorSupport {
     @Volatile private var ready = false
@@ -86,29 +119,14 @@ object EditorSupport {
         val name = "pointbridge-" + p.theme.id
         if (themeName == name) return
         fun hex(c: Color) = String.format("#%08X", c.toArgb()).let { "#" + it.substring(3) + it.substring(1, 3) }
-        val rules = listOf(
-            1 to "keyword, storage, storage.type, storage.modifier, keyword.control, variable.language",
-            2 to "entity.name.type, entity.name.class, support.class, support.type, entity.other.inherited-class, storage.type.java, storage.type.object",
-            3 to "entity.name.function, support.function, meta.function-call, meta.method-call entity.name.function",
-            4 to "string, string.quoted, markup.inline.raw",
-            5 to "constant.numeric",
-            6 to "comment, punctuation.definition.comment",
-            7 to "constant.language, support.constant, variable.other.constant, variable.other.enummember",
-            8 to "storage.type.annotation, meta.declaration.annotation, punctuation.definition.annotation, entity.name.function.decorator",
-            9 to "punctuation, meta.brace",
-            10 to "entity.name.tag",
-            11 to "entity.other.attribute-name",
-            12 to "variable.other.property, support.type.property-name, meta.object-literal.key, entity.name.tag.yaml, keyword.other.definition.ini",
-            13 to "constant.character.escape",
-            14 to "markup.heading, entity.name.section",
-            15 to "markup.underline.link, string.other.link",
-            16 to "variable, variable.parameter",
-            17 to "keyword.operator",
-        )
         val tokens = JSONArray().put(JSONObject().put("settings", JSONObject().put("foreground", hex(p.syntax(0))).put("background", hex(p.canvas))))
-        for ((kind, scopes) in rules) tokens.put(JSONObject().put("scope", scopes).put("settings", JSONObject().put("foreground", hex(p.syntax(kind)))))
+        for ((kind, scopes) in SCOPE_KINDS) tokens.put(JSONObject().put("scope", scopes).put("settings", JSONObject().put("foreground", hex(p.syntax(kind)))))
         val theme = JSONObject().put("name", name).put("type", if (p.theme.light) "light" else "dark")
-            .put("colors", JSONObject().put("editor.background", hex(p.canvas)).put("editor.foreground", hex(p.syntax(0))))
+            // The editor chrome too: the scheme re-reads these from the theme, and unset ones fall back to Sora's own colours.
+            .put("colors", JSONObject().put("editor.background", hex(p.canvas)).put("editor.foreground", hex(p.syntax(0)))
+                .put("editorIndentGuide.background", hex(p.c(0xff262626))).put("editorIndentGuide.activeBackground", hex(p.c(0xff3a3a3a)))
+                .put("editor.lineHighlightBackground", hex(p.c(0xff1d1d1d))).put("editorLineNumber.foreground", hex(p.text4))
+                .put("editorLineNumber.activeForeground", hex(p.text2)).put("editorCursor.foreground", hex(p.text)))
             .put("tokenColors", tokens)
         val source = IThemeSource.fromInputStream(theme.toString().byteInputStream(), "$name.json", null)
         val model = ThemeModel(source, name).apply { isDark = !p.theme.light }
@@ -148,6 +166,9 @@ object EditorSupport {
         set(EditorColorScheme.TEXT_ACTION_WINDOW_BACKGROUND, p.c(0xff262626))
         set(EditorColorScheme.TEXT_ACTION_WINDOW_ICON_COLOR, p.text)
         set(EditorColorScheme.NON_PRINTABLE_CHAR, p.text4)
+        set(EditorColorScheme.PROBLEM_ERROR, p.red)
+        set(EditorColorScheme.PROBLEM_WARNING, p.amber)
+        set(EditorColorScheme.PROBLEM_TYPO, p.text3)
         return scheme
     }
 

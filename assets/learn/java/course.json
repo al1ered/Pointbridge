@@ -1,0 +1,154 @@
+{
+  "id": "java",
+  "title": "Java",
+  "units": [
+    {
+      "id": "u01",
+      "title": "Basics, properly",
+      "summary": "Types, control flow, methods, arrays and strings — the parts self-taught code usually gets slightly wrong.",
+      "level": "basics",
+      "lessons": [
+        "basics-types",
+        "basics-flow",
+        "basics-methods",
+        "basics-arrays",
+        "basics-strings"
+      ]
+    },
+    {
+      "id": "u02",
+      "title": "Classes and objects",
+      "summary": "Constructors, encapsulation, static members, equals and hashCode, and immutable objects you can trust.",
+      "level": "core",
+      "lessons": [
+        "classes-basics",
+        "classes-encapsulation",
+        "classes-static",
+        "classes-equality",
+        "classes-immutable"
+      ]
+    },
+    {
+      "id": "u03",
+      "title": "Interfaces, inheritance and composition",
+      "summary": "Polymorphism with interfaces, abstract base classes, why composition usually wins, and default methods.",
+      "level": "core",
+      "lessons": [
+        "oop-interfaces",
+        "oop-abstract",
+        "oop-composition",
+        "oop-defaults"
+      ]
+    },
+    {
+      "id": "u04",
+      "title": "Enums, records, sealed types and patterns",
+      "summary": "Modern Java for modelling data: enums with behaviour, records, sealed hierarchies and pattern-matching switch.",
+      "level": "core",
+      "lessons": [
+        "modern-enums",
+        "modern-records",
+        "modern-sealed",
+        "modern-patterns"
+      ]
+    },
+    {
+      "id": "u05",
+      "title": "Generics",
+      "summary": "Type parameters on classes and methods, bounds, wildcards and PECS, and what type erasure means for your code.",
+      "level": "core",
+      "lessons": [
+        "generics-classes",
+        "generics-bounds",
+        "generics-wildcards",
+        "generics-erasure"
+      ]
+    },
+    {
+      "id": "u06",
+      "title": "Collections in depth",
+      "summary": "Choosing and using lists, sets and maps well, sorting with comparators, and the special-purpose collections.",
+      "level": "core",
+      "lessons": [
+        "collections-lists",
+        "collections-maps",
+        "collections-sorting",
+        "collections-special"
+      ]
+    },
+    {
+      "id": "u07",
+      "title": "Lambdas and streams",
+      "summary": "Functional interfaces, lambdas and method references, streams and collectors — and when a plain loop is the better tool.",
+      "level": "core",
+      "lessons": [
+        "fp-lambdas",
+        "fp-method-refs",
+        "fp-streams",
+        "fp-hot-loops"
+      ]
+    },
+    {
+      "id": "u08",
+      "title": "Exceptions, stack traces and Optional",
+      "summary": "Throwing and handling errors well, try-with-resources, reading stack traces like a pro, and null-safety with Optional.",
+      "level": "core",
+      "lessons": [
+        "errors-basics",
+        "errors-resources",
+        "errors-stack-traces",
+        "errors-optional"
+      ]
+    },
+    {
+      "id": "u09",
+      "title": "Concurrency",
+      "summary": "Threads and races, synchronized and atomics, executors and futures, and handing work between a game's threads.",
+      "level": "advanced",
+      "lessons": [
+        "threads-races",
+        "threads-sync",
+        "threads-executors",
+        "threads-game"
+      ]
+    },
+    {
+      "id": "u10",
+      "title": "Performance on the JVM",
+      "summary": "Allocation and GC in per-frame code, boxing, measuring correctly, and when object pools help.",
+      "level": "advanced",
+      "lessons": [
+        "perf-allocation",
+        "perf-boxing",
+        "perf-measuring",
+        "perf-pooling"
+      ]
+    },
+    {
+      "id": "u11",
+      "title": "Reflection, annotations and how mixins work",
+      "summary": "Inspecting and calling code at runtime, reading annotations, what mixin injection really does, and why obfuscation breaks name lookups.",
+      "level": "modding",
+      "lessons": [
+        "reflect-basics",
+        "reflect-annotations",
+        "reflect-mixins",
+        "reflect-obfuscation"
+      ]
+    },
+    {
+      "id": "u12",
+      "title": "Files, config and a capstone module system",
+      "summary": "java.nio.file, a small config format, then a module system with settings, an event bus and saving — the core of a client mod, in plain Java.",
+      "level": "modding",
+      "lessons": [
+        "project-files",
+        "project-config",
+        "project-settings",
+        "project-modules",
+        "project-events",
+        "project-persistence"
+      ]
+    }
+  ]
+}

@@ -117,7 +117,7 @@ fun AppRoot(nav: Nav, onTheme: (Palette) -> Unit) {
     }
 
     CompositionLocalProvider(LocalPalette provides palette) {
-        BackHandler(enabled = nav.terminalOpen || nav.buildOpen || nav.viewer != null || nav.markup != null || nav.dialog != null || nav.chat != null || nav.file != null || nav.diff != null || nav.folder.isNotEmpty() || nav.tab != Tab.NODES) { nav.back() }
+        BackHandler(enabled = nav.learnOpen || nav.terminalOpen || nav.buildOpen || nav.viewer != null || nav.markup != null || nav.dialog != null || nav.chat != null || nav.file != null || nav.diff != null || nav.folder.isNotEmpty() || nav.tab != Tab.NODES) { nav.back() }
         Box(Modifier.fillMaxSize().background(palette.bg)) {
             if (pairing == null) PairScreen(nav) else Main(nav)
             if (pairing != null) {
@@ -125,6 +125,7 @@ fun AppRoot(nav: Nav, onTheme: (Palette) -> Unit) {
                 BuildOverlay(nav)
                 ScreenOverlay(nav)
                 TerminalOverlay(nav)
+                dev.pointbridge.remote.ui.learn.LearnOverlay(nav)
             }
             DialogHost(nav)
             ToastHost(nav, Modifier.align(Alignment.TopCenter))
