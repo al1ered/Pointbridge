@@ -1,7 +1,8 @@
 ---
 title: The nearest target, maybe
 lesson: errors-optional
-minutes: 7
+minutes: 12
+needs: boolean-logic, collections-basics, comparators, lambda-basics, optional, primitive-types, program-structure, static-methods, streams
 ---
 @@prompt
 `Target.java` (given) is `record Target(String name, double distance)`. In `Main.java` write:

@@ -1,7 +1,8 @@
 ---
 title: Find hooks by annotation
 lesson: reflect-obfuscation
-minutes: 9
+minutes: 15
+needs: annotations, boolean-logic, class-tokens, collections-basics, comparators, for-each, if-else, instanceof-pattern, new-objects, program-structure, reflection, static-methods, string-concat, string-equals, throw-illegal-argument, try-catch-basics, unknown-wildcard
 ---
 @@prompt
 `Hook.java` (given) is a runtime method annotation `@Hook("name")`. Obfuscated classes have meaningless method names, so hooks must be found by their annotation value.

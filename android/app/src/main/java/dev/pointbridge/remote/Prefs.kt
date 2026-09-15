@@ -37,6 +37,10 @@ class Prefs(context: Context) {
     private val _screenQuality = MutableStateFlow(sp.getString("screenQuality", "medium") ?: "medium")
     val screenQuality: StateFlow<String> = _screenQuality.asStateFlow()
 
+    /** Grey AI suggestions while typing code (the PC's own switch and Ollama still decide whether any come). */
+    private val _inlineAi = MutableStateFlow(sp.getBoolean("inlineAi", true))
+    val inlineAi: StateFlow<Boolean> = _inlineAi.asStateFlow()
+
     private val marks = MutableStateFlow(loadMarks())
     val readMarks: StateFlow<Map<String, Long>> = marks.asStateFlow()
 
@@ -47,6 +51,7 @@ class Prefs(context: Context) {
     fun setWrapCode(on: Boolean) { _wrapCode.value = on; sp.edit().putBoolean("wrapCode", on).apply() }
     fun setTermSize(size: Float) { _termSize.value = size; sp.edit().putFloat("termSize", size).apply() }
     fun setScreenFps(fps: Int) { _screenFps.value = fps; sp.edit().putInt("screenFps", fps).apply() }
+    fun setInlineAi(on: Boolean) { _inlineAi.value = on; sp.edit().putBoolean("inlineAi", on).apply() }
     fun setScreenQuality(id: String) { _screenQuality.value = id; sp.edit().putString("screenQuality", id).apply() }
 
     /** Marks a chat read up to [seq]. */

@@ -773,6 +773,11 @@ final class RemoteServer {
                     requireMethod(method, "POST");
                     yield complete(body(ex, 4 * COMPLETE_CHARS + 16_000));
                 }
+                case "/v1/complete/inline" -> {
+                    requireMethod(method, "POST");
+                    inlineComplete(ex, body(ex, 4 * COMPLETE_CHARS + 16_000));
+                    yield null;
+                }
                 default -> {
                     if (!path.startsWith("/v1/") || method.equals("GET")) throw new HttpError(404, "Not found");
                     requireMethod(method, "POST");
@@ -1935,11 +1940,71 @@ final class RemoteServer {
     static final int COMPLETE_CHARS = 1_000_000;
 
     /** /v1/complete: suggestions at a cursor in unsaved text. */
-    private String complete(Map<String, Object> body) throws IOException {
+    /** Where a completion request is: a project file, or a learn exercise's files with nothing of the project (REMOTE.md, Editing). */
+    private record CompletionPlace(Path file, String relative, Syntax.Lang lang, SymbolIndex.GroupView world) {}
+
+    /** A learn exercise's files live here for completion: never a real folder, so no project symbol can match them. */
+    private static final Path LEARN_ROOT = Path.of("/pointbridge-learn");
+
+    private CompletionPlace completionPlace(Map<String, Object> body) {
+        String langName = optionalText(body, "lang", 40);
+        if ("learn".equals(optionalText(body, "context", 20))) {
+            String name = text(body, "path", 200);
+            if (name.isBlank() || name.contains("/") || name.contains("\\") || name.indexOf('\0') >= 0 || name.startsWith(".")) throw new HttpError(400, "path is the exercise file's name");
+            Map<String, String> others = new LinkedHashMap<>();
+            if (body.get("files") instanceof List<?> list) {
+                if (list.size() > 20) throw new HttpError(400, "At most 20 files");
+                int total = 0;
+                for (Object f : list) {
+                    String n = Json.str(f, "name"), code = Json.str(f, "code");
+                    if (n == null || code == null || n.contains("/") || n.startsWith(".")) throw new HttpError(400, "files are {name, code}");
+                    total += code.length();
+                    if (total > COMPLETE_CHARS) throw new HttpError(413, "The files are too large");
+                    if (!n.equals(name)) others.put(n, code);
+                }
+            }
+            Syntax.Lang lang = langFor(name, langName);
+            return new CompletionPlace(LEARN_ROOT.resolve(name), name, lang, Completion.worldOf(lang, LEARN_ROOT, others));
+        }
         String path = text(body, "path", 4096);
+        Path root = projectRoot();
+        if (path.startsWith("/") || path.indexOf('\\') >= 0 || path.indexOf('\0') >= 0) throw new HttpError(403, "That path is outside the project");
+        for (String segment : path.split("/")) if (segment.startsWith(".")) throw new HttpError(403, "That path is outside the project");
+        Path file;
+        try {
+            file = root.toRealPath().resolve(path).normalize();
+            if (!file.startsWith(root.toRealPath())) throw new HttpError(403, "That path is outside the project");
+        } catch (InvalidPathException e) {
+            throw new HttpError(400, "Invalid path");
+        } catch (IOException e) {
+            throw new HttpError(404, "The project folder isn't there");
+        }
+        Syntax.Lang lang = langFor(file.getFileName() == null ? "" : file.getFileName().toString(), langName);
+        SymbolIndex index = SymbolIndex.forProject(root);
+        SymbolIndex.Family family = switch (lang) { case JAVA, KOTLIN, GROOVY -> SymbolIndex.Family.JAVA; case JAVASCRIPT, TYPESCRIPT -> SymbolIndex.Family.JS; case PYTHON -> SymbolIndex.Family.PYTHON; default -> null; };
+        return new CompletionPlace(file, path, lang, family == null ? SymbolIndex.GroupView.EMPTY : index.view().group(SymbolIndex.group(family)));
+    }
+
+    private static Syntax.Lang langFor(String fileName, String langName) {
+        Syntax.Lang lang = Syntax.detect(fileName);
+        if (langName != null) {
+            Syntax.Lang named = null;
+            for (Syntax.Lang l : Syntax.Lang.values()) if (l.name().equalsIgnoreCase(langName) || Syntax.displayName(l).equalsIgnoreCase(langName)) named = l;
+            if (named == null) throw new HttpError(400, "Unknown lang " + langName);
+            lang = named;
+        }
+        return lang;
+    }
+
+    private String complete(Map<String, Object> body) throws IOException {
         String content = text(body, "text", COMPLETE_CHARS);
         float line = number(body, "line"), col = number(body, "col");
         if (line < 0 || col < 0) throw new HttpError(400, "line and col are 0 or more");
+        if ("learn".equals(optionalText(body, "context", 20))) {
+            CompletionPlace place = completionPlace(body);
+            return completionJson(Completion.completeIn(place.world(), place.lang(), place.file(), content, (int) line, (int) col));
+        }
+        String path = text(body, "path", 4096);
         String langName = optionalText(body, "lang", 40);
         Path root = projectRoot();
         // The file may not exist yet (a new, unsaved one): check the path's shape only.
@@ -1959,7 +2024,80 @@ final class RemoteServer {
             if (named == null) throw new HttpError(400, "Unknown lang " + langName);
             lang = named;
         }
-        Completion.Result result = Completion.complete(SymbolIndex.forProject(root), lang, file, content, (int) line, (int) col);
+        return completionJson(Completion.complete(SymbolIndex.forProject(root), lang, file, content, (int) line, (int) col));
+    }
+
+    /** The model behind {@code /v1/complete/inline}; tests put a stand-in here, null asks the PC's Ollama. */
+    volatile InlineCompletion.Transport inlineTransport;
+
+    /** How long an inline answer may take before the phone gets an empty one. */
+    static final long INLINE_LIMIT_MS = 15_000;
+
+    /**
+     * {@code /v1/complete/inline}: the desktop's ghost-text completion for the phone. While the model works the answer
+     * trickles spaces (valid JSON whitespace), so a phone that gave up closes the connection, the next write fails and
+     * the model's stream is stopped at once.
+     */
+    private void inlineComplete(HttpExchange ex, Map<String, Object> body) throws IOException {
+        String content = text(body, "text", COMPLETE_CHARS);
+        float line = number(body, "line"), col = number(body, "col");
+        if (line < 0 || col < 0) throw new HttpError(400, "line and col are 0 or more");
+        CompletionPlace place = completionPlace(body);
+        if (!app.aiCompletion) {
+            send(ex, 200, error("AI code completion is off on the PC (Settings, AI code completion)"));
+            return;
+        }
+        int maxLines = body.get("maxLines") instanceof Number n ? Math.max(1, Math.min(8, n.intValue())) : Math.max(1, app.aiLines);
+        String model = app.aiModel == null || app.aiModel.isBlank() ? InlineCompletion.DEFAULT_MODEL : app.aiModel;
+        int cursor = Completion.offsetOf(content, (int) line, (int) col);
+        InlineCompletion.Request request = InlineCompletion.request(model, maxLines, place.lang(), place.relative(), content, cursor, place.world());
+        if (request == null) {
+            send(ex, 200, new JsonOut().begin().key("ok").value(true).key("data").begin().key("text").value("").end().end().toString());
+            return;
+        }
+        InlineCompletion.Transport transport = inlineTransport != null ? inlineTransport : InlineCompletion.ollama(InlineCompletion.base());
+        CompletableFuture<String> done = new CompletableFuture<>();
+        InlineCompletion.Call call = transport.start(request, partial -> { }, done::complete, failure -> done.completeExceptionally(new IOException(failure)));
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
+        ex.sendResponseHeaders(200, 0);
+        long deadline = System.currentTimeMillis() + INLINE_LIMIT_MS;
+        try (OutputStream out = ex.getResponseBody()) {
+            String answer;
+            while (true) {
+                try {
+                    answer = done.get(100, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (TimeoutException waiting) {
+                    if (System.currentTimeMillis() > deadline) {
+                        call.cancel();
+                        answer = "";
+                        break;
+                    }
+                    try {
+                        out.write(' ');
+                        out.flush();
+                    } catch (IOException gone) {
+                        call.cancel();
+                        return;
+                    }
+                } catch (ExecutionException failed) {
+                    String why = failed.getCause() == null || failed.getCause().getMessage() == null ? "no answer" : failed.getCause().getMessage();
+                    out.write(error("The PC's AI completion didn't answer (is Ollama running?): " + why).getBytes(StandardCharsets.UTF_8));
+                    return;
+                } catch (InterruptedException interrupted) {
+                    call.cancel();
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            String text = InlineCompletion.shape(answer, maxLines, request.lineBefore(), request.lineSuffix(), request.nextLines());
+            out.write(new JsonOut().begin().key("ok").value(true).key("data").begin().key("text").value(text).key("model").value(model).end().end().toString()
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static String completionJson(Completion.Result result) {
         JsonOut out = new JsonOut().begin().key("ok").value(true).key("data").begin().key("prefix").value(result.prefix()).key("items").beginArray();
         for (Completion.Item it : result.items()) {
             out.begin().key("label").value(it.label()).key("insert").value(it.insert()).key("kind").value(it.kind()).key("detail").value(it.detail())

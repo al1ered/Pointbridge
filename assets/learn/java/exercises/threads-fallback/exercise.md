@@ -1,7 +1,8 @@
 ---
 title: A future with a fallback
 lesson: threads-executors
-minutes: 8
+minutes: 12
+needs: executors, lambda-basics, primitive-types, program-structure, static-methods
 ---
 @@prompt
 Write `static CompletableFuture<String> withFallback(CompletableFuture<String> source, long timeoutMs, String fallback)` in `Main.java`. The returned future completes with:
@@ -9,6 +10,8 @@ Write `static CompletableFuture<String> withFallback(CompletableFuture<String> s
 - the source's value if it arrives within `timeoutMs`,
 - `fallback` if the source takes longer,
 - `fallback` if the source fails with any exception.
+
+You'll need `completeOnTimeout`, `exceptionally` and `TimeUnit.MILLISECONDS` (see *CompletableFuture* and *Shutting down*).
 @@checks
 fast value: a quick result passes through
 timeout: a slow result is replaced by the fallback

@@ -2,6 +2,7 @@
 title: Clamp a value
 lesson: basics-flow
 minutes: 5
+needs: if-else, primitive-types, println, program-structure, static-methods
 ---
 @@prompt
 Write `static int clamp(int value, int min, int max)` in `Main.java`. It returns `min` when `value` is below `min`, `max` when it's above `max`, and `value` otherwise. You can assume `min <= max`.

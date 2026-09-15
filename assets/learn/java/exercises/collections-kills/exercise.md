@@ -1,13 +1,16 @@
 ---
 title: Count kills and group them
 lesson: collections-maps
-minutes: 7
+minutes: 12
+needs: collections-basics, for-each, lambda-basics, maps, new-objects, program-structure, static-methods
 ---
 @@prompt
 `Kill.java` (given) is `record Kill(String killer, String weapon)`. In `Main.java` write:
 
 - `static Map<String, Integer> killsByPlayer(List<Kill> kills)` — how many kills each killer has.
 - `static Map<String, List<String>> killersByWeapon(List<Kill> kills)` — for each weapon, the killers who used it, in the order the kills happened (a killer can appear more than once).
+
+You'll need `computeIfAbsent` (see *The methods that save you code*).
 @@checks
 counts per player: each killer's kills are counted
 grouping by weapon: each weapon lists its killers in order

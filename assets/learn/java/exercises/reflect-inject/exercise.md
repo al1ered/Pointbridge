@@ -1,7 +1,8 @@
 ---
 title: Simulate injection points
 lesson: reflect-mixins
-minutes: 12
+minutes: 20
+needs: access-modifiers, class-tokens, classes-objects, collections-basics, final-fields, for-each, functional-interfaces, if-else, lambda-basics, maps, new-objects, special-collections
 ---
 @@prompt
 Build a tiny plain-Java version of what Mixin generates. Given: `At.java` (`HEAD`, `RETURN`), `CallbackInfo.java` (`cancel()`, `isCancelled()`, `setReturnValue(Object)`, `getReturnValue()`) and `Callback.java` (`void run(CallbackInfo info)`).
@@ -14,6 +15,8 @@ Write `Injector` in `Injector.java`:
   2. Otherwise run `original`, store its result with `info.setReturnValue(result)`, run the `RETURN` callbacks in order (they may replace the return value), and return `info.getReturnValue()`.
 
 Callbacks for other method names never run.
+
+You'll need `List.of` (see *Unmodifiable lists* in *Lists and changing them safely*).
 @@checks
 no injections: invoking with no callbacks returns the original result
 head runs first: HEAD callbacks run in order before the original

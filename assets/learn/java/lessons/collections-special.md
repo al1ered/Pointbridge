@@ -1,7 +1,8 @@
 ---
 title: EnumMap, EnumSet, ArrayDeque and PriorityQueue
-minutes: 9
-exercises: collections-fps, collections-keybinds
+minutes: 13
+exercises: collections-last-three, collections-fps, collections-keybinds
+teaches: special-collections
 ---
 Beyond the big three, a few collections are the right tool often enough to know by heart.
 
@@ -26,6 +27,9 @@ It doesn't accept `null`.
 
 ### PriorityQueue
 Always hands you the smallest element first (by natural order or a comparator). Great for "next scheduled task" or "closest node" in pathfinding — note that iterating it is *not* in sorted order; only `poll` is.
+
+### Read-only views
+`Collections.unmodifiableMap(map)` wraps a map so callers can read it but not change it (`put` throws). Unlike `Map.copyOf`, it's a *view*: your own later changes to the map still show through, which is exactly what you want for a registry you keep updating.
 
 :::modding
 An FPS or CPS counter is a sliding window over recent frame times; pathfinding (A*) keeps its open set in a `PriorityQueue` ordered by estimated cost.

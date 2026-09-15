@@ -1,7 +1,8 @@
 ---
 title: Pattern matching: instanceof, switch and records
-minutes: 10
-exercises: modern-shapes, modern-describe
+minutes: 14
+exercises: modern-text-length, modern-shapes, modern-describe
+teaches: pattern-guards, record-patterns, unknown-wildcard
 ---
 Pattern matching removes the "check type, then cast" boilerplate.
 
@@ -23,10 +24,13 @@ static String describe(Object o) {
         case Integer n when n < 0 -> "negative " + n;
         case Integer n -> "number " + n;
         case String s -> "text of " + s.length();
+        case List<?> list -> "list of " + list.size();
         default -> "something else";
     };
 }
 ```
+
+`List<?>` means "a list of some element type I don't know": you can still ask for its `size()`, but because of how generics work (unit 5) a pattern can't check `List<String>` at runtime.
 
 ### Record patterns
 Deconstruct a record right in the pattern — and nest patterns:

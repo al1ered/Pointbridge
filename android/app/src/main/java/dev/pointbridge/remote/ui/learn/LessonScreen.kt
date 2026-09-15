@@ -6,6 +6,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -191,6 +193,28 @@ private fun LessonEnd(nav: Nav, lesson: Lesson, progress: LearnProgress) {
     val learn = nav.learn
     val course = learn.course ?: return
     Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val allPassed = lesson.exercises.all { progress.passed(it) }
+        if (progress.read(lesson.id)) {
+            val unit = course.unitOf(lesson.id)
+            val unitDone = unit != null && progress.units[unit.id] == "done"
+            val reduced = learnReducedMotion(nav)
+            val pop = remember(lesson.id) { androidx.compose.animation.core.Animatable(if (reduced) 1f else .6f) }
+            LaunchedEffect(lesson.id) { if (!reduced) pop.animateTo(1f, androidx.compose.animation.core.spring(dampingRatio = .5f, stiffness = 500f)) }
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.green.copy(alpha = .1f)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(26.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }.clip(RoundedCornerShape(13.dp)).background(p.green), contentAlignment = Alignment.Center) {
+                    Icon(if (unitDone) R.drawable.ic_graduation_cap else R.drawable.ic_check, p.c(0xff0b0b0b), 15.dp)
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Txt(when { unitDone -> "Unit complete"; allPassed || lesson.exercises.isEmpty() -> "Lesson complete"; else -> "Lesson read" }, Size.secondary, p.text, FontWeight.Medium)
+                    Txt(when {
+                        unitDone -> unit!!.title
+                        allPassed || lesson.exercises.isEmpty() -> "Nicely done. The next lesson is ready"
+                        else -> "Now try it: the practice below makes it stick"
+                    }, Size.small, p.text3, maxLines = 2)
+                }
+            }
+        }
         if (lesson.exercises.isNotEmpty()) {
             Txt(if (lesson.exercises.size == 1) "Practice" else "Practice   ${lesson.exercises.size} exercises", Size.small, p.text3, FontWeight.Medium, Modifier.padding(start = 4.dp))
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.panel)) {

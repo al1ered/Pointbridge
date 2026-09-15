@@ -1,7 +1,8 @@
 ---
 title: Reflection: looking at classes at runtime
-minutes: 10
-exercises: reflect-call, reflect-fields
+minutes: 14
+exercises: reflect-simple-name, reflect-call, reflect-fields
+teaches: reflection
 ---
 **Reflection** lets code inspect and use classes it didn't know about at compile time: list their fields and methods, read private state, call methods by name.
 
@@ -23,6 +24,9 @@ Object result = method.invoke(target);                 // call it
 
 ### The costs
 Reflection is slow compared with direct calls (look things up once and cache the `Method`), bypasses compile-time checking (a typo is a runtime error), and on newer Java versions deep reflection into JDK internals is blocked by the module system.
+
+### Names and flags
+`c.getName()` is the full name (`java.lang.String`), `c.getSimpleName()` the short one (`String`). Every `Field` and `Method` has `getName()`, and `isSynthetic()` is true for members the compiler generated (skip those when listing a class's own fields).
 
 :::modding
 Mods reach into Minecraft's private fields with reflection or, better, with Fabric's access wideners and mixin `@Accessor`s — which generate direct access at load time and don't pay reflection's cost every call.

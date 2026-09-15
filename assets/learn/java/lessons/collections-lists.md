@@ -1,9 +1,24 @@
 ---
 title: Lists and changing them safely
-minutes: 9
-exercises: collections-remove-dead, collections-unique
+minutes: 13
+exercises: collections-remove-short, collections-remove-dead, collections-unique
+teaches: lambda-basics, list-api
 ---
 `ArrayList` is the default list: fast random access and fast appends. `LinkedList` is almost never faster in practice (poor memory locality), so reach for `ArrayList` unless you have measured otherwise. `ArrayDeque` is the right choice for queues and stacks.
+
+### Lambdas in one minute
+Collection methods often take a small piece of code as an argument. A **lambda** writes it inline: parameters, an arrow, and the result. Unit 7 covers them properly; this is enough to read them.
+
+```java
+x -> x * 2                          // one parameter: returns x * 2
+(a, b) -> a + b                     // two parameters
+e -> {                              // a block when you need several lines
+    log(e);
+    return e.isDead();
+}
+```
+
+When the lambda only calls one existing method, a **method reference** names that method instead: `e -> e.isDead()` becomes `Entity::isDead`, and `(a, b) -> Integer.sum(a, b)` becomes `Integer::sum`.
 
 ### Removing while iterating
 This throws `ConcurrentModificationException`:

@@ -1,5 +1,6 @@
 package dev.pointbridge.remote.ui.learn
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.pointbridge.remote.R
+import dev.pointbridge.remote.net.CodePlace
 import dev.pointbridge.remote.net.ExerciseFile
 import dev.pointbridge.remote.net.LearnAnswer
 import dev.pointbridge.remote.net.RunResult
@@ -56,7 +58,10 @@ import dev.pointbridge.remote.ui.common.Icon
 import dev.pointbridge.remote.ui.common.IconButton
 import dev.pointbridge.remote.ui.common.Spinner
 import dev.pointbridge.remote.ui.common.Txt
+import dev.pointbridge.remote.ui.explorer.EditorAssist
+import dev.pointbridge.remote.ui.explorer.EditorAssistLayer
 import dev.pointbridge.remote.ui.explorer.EditorSupport
+import dev.pointbridge.remote.ui.explorer.ghostColors
 import dev.pointbridge.remote.ui.explorer.SymbolBar
 import dev.pointbridge.remote.ui.explorer.createEditor
 import dev.pointbridge.remote.ui.theme.Mono
@@ -90,16 +95,21 @@ fun PlaygroundScreen(nav: Nav) {
             subscribeEvent(ContentChangeEvent::class.java) { _, _ -> version++ }
         }
     }
-    DisposableEffect(editor) { onDispose { learn.playground = editor.text.toString(); editor.release() } }
-    LaunchedEffect(p) { EditorSupport.applyTheme(p); editor.colorScheme = EditorSupport.colors(p) }
+    val assist = remember(editor) {
+        EditorAssist(editor, nav.remote, CodePlace.Learn("Main.java") { listOf(ExerciseFile("Main.java", editor.text.toString())) }, scope) { nav.app.prefs.inlineAi.value }
+    }
+    DisposableEffect(editor) { onDispose { learn.playground = editor.text.toString(); assist.release(); editor.release() } }
+    LaunchedEffect(p) { EditorSupport.applyTheme(p); editor.colorScheme = EditorSupport.colors(p); editor.ghostColors(p) }
     LaunchedEffect(codeSize) { editor.setTextSize(codeSize) }
     LaunchedEffect(version) { if (version > 0) { delay(800); learn.playground = editor.text.toString() } }
     LaunchedEffect(stdin) { learn.playgroundStdin = stdin }
 
     fun run() {
+        if (running) return
         running = true
         error = null
         showOutput = true
+        assist.dismissAll()
         editor.hideSoftInput()
         scope.launch {
             when (val a = learn.repo.playground(listOf(ExerciseFile("Main.java", editor.text.toString())), stdin)) {
@@ -108,6 +118,13 @@ fun PlaygroundScreen(nav: Nav) {
             }
             running = false
         }
+    }
+
+    LaunchedEffect(assist) { assist.onRun = { if (offline == null) run() } }
+    LaunchedEffect(showOutput) { assist.suspended = showOutput }
+    // Back closes the list or ghost text, then the output, then the input field; only then the playground.
+    BackHandler(enabled = assist.visible || assist.ghostShown || showOutput) {
+        if (!assist.back()) showOutput = false
     }
 
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
@@ -124,6 +141,7 @@ fun PlaygroundScreen(nav: Nav) {
         }
         Box(Modifier.weight(1f).fillMaxWidth().padding(top = 6.dp).background(p.canvas)) {
             AndroidView({ editor }, Modifier.fillMaxSize())
+            if (!showOutput) EditorAssistLayer(assist)
             androidx.compose.animation.AnimatedVisibility(showOutput, Modifier.align(Alignment.BottomCenter), enter = slideInVertically { it / 3 } + fadeIn(), exit = slideOutVertically { it / 3 } + fadeOut()) {
                 Column(Modifier.fillMaxWidth().fillMaxHeight(.6f).clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)).background(p.c(0xff121212))
                     .clickable(remember { MutableInteractionSource() }, null) {}) {
@@ -167,6 +185,6 @@ fun PlaygroundScreen(nav: Nav) {
             if (offline != null) Txt(offline, Size.tiny, p.text3, modifier = Modifier.padding(end = 10.dp))
             Button(if (running) "Running" else "Run", kind = ButtonKind.PRIMARY, icon = R.drawable.ic_play, height = 40.dp, enabled = !running && offline == null) { run() }
         }
-        SymbolBar { s -> if (s == "\t") editor.insertText("    ", 4) else editor.insertText(s, s.length) }
+        SymbolBar { s -> assist.symbol(s) }
     }
 }

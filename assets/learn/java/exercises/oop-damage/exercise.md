@@ -1,7 +1,8 @@
 ---
 title: Kinds of damage
 lesson: oop-interfaces
-minutes: 8
+minutes: 12
+needs: access-modifiers, classes-objects, collections-basics, compound-assignment, final-fields, for-each, interfaces, math-helpers, override, primitive-types, program-structure, static-methods, this-keyword
 ---
 @@prompt
 `DamageSource.java` (given) declares `double damageAgainst(double armor)`. Write two implementations:

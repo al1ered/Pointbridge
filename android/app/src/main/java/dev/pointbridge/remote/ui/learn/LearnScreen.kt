@@ -6,6 +6,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -67,10 +70,21 @@ private fun LearnRoot(nav: Nav) {
     LaunchedEffect(Unit) { learn.refresh() }
     // Inner pages first; at Home, back closes the overlay (Nav.back does that).
     BackHandler(enabled = learn.pages.size > 1) { learn.back() }
+    // Going deeper slides in from the right, going back from the left; a replaced page (Next) moves on like deeper.
+    val depth = learn.pages.size
+    val lastDepth = remember { intArrayOf(depth) }
+    val forward = depth >= lastDepth[0]
+    SideEffect { lastDepth[0] = depth }
     Box(Modifier.fillMaxSize().background(p.bg).clickable(remember { MutableInteractionSource() }, null) {}) {
         AnimatedContent(
             learn.page, label = "learn-page",
-            transitionSpec = { if (reduced) fadeIn(tween(0)) togetherWith fadeOut(tween(0)) else fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+            transitionSpec = {
+                if (reduced) fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                else {
+                    val sign = if (forward) 1 else -1
+                    (slideInHorizontally(tween(240)) { sign * it / 6 } + fadeIn(tween(200))) togetherWith (slideOutHorizontally(tween(200)) { -sign * it / 10 } + fadeOut(tween(140)))
+                }
+            },
         ) { page ->
             when (page) {
                 LearnPage.Home -> LearnHome(nav)

@@ -1,7 +1,8 @@
 ---
 title: Boxing and primitive collections
-minutes: 9
-exercises: perf-intlist
+minutes: 13
+exercises: perf-primitive-sum, perf-intlist
+teaches: boxing
 ---
 Generics need objects, so `List<Integer>` stores **boxed** `Integer` objects. Each box is an object with a header — around 16 bytes to hold 4 bytes of data — plus a reference in the list, and summing means chasing pointers all over memory.
 

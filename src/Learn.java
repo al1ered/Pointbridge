@@ -873,7 +873,39 @@ final class Learn {
         p.append("Your hint:");
         String answer = ask(p.toString(), FAST_MODEL, HINT_LIMIT_MS).strip();
         if (answer.isEmpty()) throw new Refused("The hint came back empty; try again.");
-        return clip(answer, 2000);
+        String hint = clip(answer, 2000);
+        recordAiHint(exerciseId, hint);
+        return hint;
+    }
+
+    /** How many AI hints an exercise keeps; older ones drop off. */
+    static final int AI_HINTS_KEPT = 10;
+
+    /** Keeps an AI hint with the exercise, so reopening it shows every hint the student already got. */
+    void recordAiHint(String exerciseId, String hint) {
+        synchronized (progressLock) {
+            Map<String, Object> p = readProgress();
+            Map<String, Object> entry = exerciseEntry(p, exerciseId);
+            Map<String, Object> hints = hintsOf(entry);
+            @SuppressWarnings("unchecked")
+            List<Object> ai = new ArrayList<>((List<Object>) hints.get("ai"));
+            ai.add(hint);
+            while (ai.size() > AI_HINTS_KEPT) ai.removeFirst();
+            hints.put("ai", ai);
+            entry.put("hints", hints);
+            saveProgress(p);
+        }
+    }
+
+    /** An exercise entry's {@code hints}: {@code shown} written hints and the {@code ai} hints received, oldest first. */
+    private static Map<String, Object> hintsOf(Map<String, Object> entry) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        Double shown = entry.get("hints") instanceof Map<?, ?> h && h.get("shown") instanceof Number n ? n.doubleValue() : null;
+        out.put("shown", shown == null ? 0L : shown.longValue());
+        List<Object> ai = new ArrayList<>();
+        if (entry.get("hints") instanceof Map<?, ?> h && h.get("ai") instanceof List<?> list) for (Object o : list) if (o instanceof String str) ai.add(str);
+        out.put("ai", ai);
+        return out;
     }
 
     /**
@@ -1114,6 +1146,23 @@ final class Learn {
                 Map<String, Object> entry = exerciseEntry(p, id);
                 entry.put("files", filesJson(files));
                 entry.put("at", now);
+            }
+            if (change.get("hints") instanceof Map<?, ?> hintChange) {
+                String id = Json.str(hintChange, "exercise");
+                if (id == null || !c.exercises().containsKey(id)) throw new Refused("Unknown exercise " + id);
+                Map<String, Object> entry = exerciseEntry(p, id);
+                Map<String, Object> hints = hintsOf(entry);
+                // Revealed hints only ever grow: an older phone's smaller count doesn't hide what was already read.
+                long written = c.exercises().get(id).hints().size();
+                if (hintChange.get("shown") instanceof Number n) hints.put("shown", Math.max((Long) hints.get("shown"), Math.max(0, Math.min(written, n.longValue()))));
+                if (hintChange.get("ai") instanceof List<?> list) {
+                    List<Object> ai = new ArrayList<>();
+                    for (Object o : list) if (o instanceof String str && !str.isBlank()) ai.add(clip(str, 2000));
+                    while (ai.size() > AI_HINTS_KEPT) ai.removeFirst();
+                    @SuppressWarnings("unchecked") List<Object> kept = (List<Object>) hints.get("ai");
+                    if (ai.size() >= kept.size()) hints.put("ai", ai);
+                }
+                entry.put("hints", hints);
             }
             if (change.get("placement") instanceof Map<?, ?> placement) {
                 Map<?, ?> answers = placement.get("answers") instanceof Map<?, ?> a ? a : Map.of();

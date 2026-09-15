@@ -1,7 +1,8 @@
 ---
 title: Positions that work in a HashSet
 lesson: classes-equality
-minutes: 8
+minutes: 12
+needs: access-modifiers, boolean-logic, classes-objects, equals-hashcode, final-fields, if-else, instanceof-pattern, objects-helpers, override, primitive-types, string-concat, this-keyword
 ---
 @@prompt
 `BlockPos.java` has three `final int` fields `x`, `y`, `z` and a constructor. Override:

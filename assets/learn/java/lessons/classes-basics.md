@@ -1,7 +1,8 @@
 ---
 title: Classes, fields and constructors
-minutes: 9
-exercises: classes-vec3, classes-cooldown
+minutes: 13
+exercises: classes-point, classes-vec3, classes-cooldown
+teaches: access-modifiers, classes-objects, constructor-chaining, final-fields, this-keyword
 ---
 A **class** describes a kind of object: its state (fields) and what it can do (methods). A **constructor** runs when you write `new` and should leave the object fully set up.
 
@@ -20,6 +21,8 @@ public class Vec3 {
     }
 }
 ```
+
+`private` means only code inside this class can read or change the field; `public` means any class can. The next lesson shows why hiding fields matters.
 
 ### Instance methods use `this`
 Inside an instance method, fields refer to *this* object. `this.x` and plain `x` mean the same thing unless a parameter or local shadows the field — which is exactly why constructors write `this.x = x`.

@@ -177,6 +177,26 @@ data class FileView(
 /** A completion suggestion from the PC (REMOTE.md, Editing); [replace] is set for templates (a postfix one also replaces the expression before the dot). */
 data class Completion(val label: String, val insert: String, val kind: String, val detail: String?, val import: String?, val caret: Int? = null, val replace: Int? = null)
 
+/** Where code being completed lives: a project file, or a learn exercise whose world is its own files (REMOTE.md, Editing). */
+sealed interface CodePlace {
+    fun body(text: String, line: Int, col: Int): JSONObject
+
+    /** This place with anything read from editors taken now, on the calling (UI) thread, so a request can use it anywhere. */
+    fun snapshot(): CodePlace = this
+
+    data class Project(val path: String) : CodePlace {
+        override fun body(text: String, line: Int, col: Int): JSONObject = JSONObject().put("path", path).put("text", text).put("line", line).put("col", col)
+    }
+
+    /** [name] is the file's bare name; [files] gives every file of the exercise as it is now. */
+    class Learn(val name: String, val files: () -> List<ExerciseFile>) : CodePlace {
+        override fun snapshot(): CodePlace = files().let { taken -> Learn(name) { taken } }
+
+        override fun body(text: String, line: Int, col: Int): JSONObject = JSONObject().put("context", "learn").put("path", name).put("text", text).put("line", line).put("col", col)
+            .put("files", org.json.JSONArray().apply { files().forEach { put(JSONObject().put("name", it.name).put("code", it.code)) } })
+    }
+}
+
 /** Where a project lives and how it builds (REMOTE.md, Projects). */
 data class ProjectEntry(val id: String?, val path: String, val name: String, val current: Boolean, val opened: Long, val tool: String?)
 

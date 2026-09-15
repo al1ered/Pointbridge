@@ -1,7 +1,8 @@
 ---
 title: Methods, parameters and overloading
-minutes: 8
-exercises: basics-distance, basics-average
+minutes: 11
+exercises: basics-overload, basics-distance, basics-average
+teaches: overloading, pass-by-value, varargs
 ---
 A method is a named piece of work with **parameters** in and a **return value** out. `static` methods belong to the class; you call them as `Main.clamp(...)` or just `clamp(...)` from inside the class.
 

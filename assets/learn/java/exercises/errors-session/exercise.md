@@ -1,7 +1,8 @@
 ---
 title: Always close the session
 lesson: errors-resources
-minutes: 8
+minutes: 12
+needs: collections-basics, compound-assignment, for-each, new-objects, primitive-types, program-structure, static-methods, throw-illegal-argument, try-catch-basics, try-with-resources
 ---
 @@prompt
 `Session.java` (given) is an `AutoCloseable` with `void send(String message) throws IOException` (it throws for the message `"boom"`) and `boolean isClosed()`.

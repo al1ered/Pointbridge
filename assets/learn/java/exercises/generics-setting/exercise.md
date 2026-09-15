@@ -1,7 +1,8 @@
 ---
 title: A typed setting
 lesson: generics-classes
-minutes: 8
+minutes: 12
+needs: access-modifiers, classes-objects, final-fields, generic-classes, objects-helpers, primitive-types, string-equals, this-keyword
 ---
 @@prompt
 Write the generic class `Setting<T>` in `Setting.java`:

@@ -1,7 +1,8 @@
 ---
 title: Interfaces and polymorphism
-minutes: 9
-exercises: oop-shapes, oop-damage
+minutes: 13
+exercises: oop-bow, oop-shapes, oop-damage
+teaches: interfaces
 ---
 An **interface** is a contract: a list of methods a type promises to have. Code written against the interface works with every class that implements it — that's **polymorphism**.
 

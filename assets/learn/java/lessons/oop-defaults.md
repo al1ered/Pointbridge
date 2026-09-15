@@ -1,7 +1,8 @@
 ---
 title: Default methods and static interface methods
-minutes: 8
-exercises: oop-toggleable
+minutes: 11
+exercises: oop-shout, oop-toggleable
+teaches: default-methods
 ---
 Since Java 8 an interface can contain **default methods** (with a body) and **static methods**. Defaults let an interface give every implementation a behaviour for free, built on the abstract methods.
 

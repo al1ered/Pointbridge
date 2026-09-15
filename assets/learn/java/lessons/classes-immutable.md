@@ -1,9 +1,35 @@
 ---
 title: Immutability and defensive copies
-minutes: 9
-exercises: classes-waypoint
+minutes: 13
+exercises: classes-copy-tags, classes-waypoint
+teaches: collections-basics, immutability
 ---
 An **immutable** object can't change after it's built. That removes a whole class of bugs: you can share it between threads, use it as a map key, and cache it, and nobody can change it behind your back.
+
+### Lists, sets and maps in one minute
+You'll meet these three all over the course; unit 6 goes deeper. Import them from `java.util`. The type in angle brackets says what they hold, and it must be an object type, so a list of numbers is `List<Integer>`, not `List<int>`.
+
+```java
+List<String> tags = new ArrayList<>();      // a growable, ordered list
+tags.add("home");
+tags.addAll(List.of("safe", "base"));        // List.of makes a fixed list
+String first = tags.get(0);                  // "home"
+int count = tags.size();                     // 3
+boolean has = tags.contains("safe");         // true
+tags.remove("base");
+boolean none = tags.isEmpty();               // false
+for (String tag : tags) System.out.println(tag);
+
+Set<String> seen = new HashSet<>();          // no duplicates, no order
+seen.add("Steve");
+boolean again = seen.add("Steve");           // false: already there
+
+Map<String, Integer> kills = new HashMap<>(); // keys to values
+kills.put("Steve", 3);
+int steve = kills.get("Steve");              // 3
+int alex = kills.getOrDefault("Alex", 0);    // 0 when the key is missing
+boolean known = kills.containsKey("Alex");   // false
+```
 
 ### The recipe
 1. Make the class `final` (or give it only private constructors).

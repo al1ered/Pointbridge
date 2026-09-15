@@ -1,7 +1,8 @@
 ---
 title: Keybinds in an EnumMap
 lesson: collections-special
-minutes: 8
+minutes: 12
+needs: access-modifiers, boolean-logic, class-tokens, classes-objects, collections-basics, enums, final-fields, for-each, if-else, lambda-basics, list-api, maps, new-objects, primitive-types, special-collections
 ---
 @@prompt
 `Action.java` (given) is an enum of actions (`TOGGLE_GUI`, `ZOOM`, `FREECAM`, `PANIC`). Write `Keybinds` in `Keybinds.java`:
@@ -11,6 +12,8 @@ minutes: 8
 - `Action actionFor(int key)` — the action on that key, or `null`.
 - `void unbind(Action action)`.
 - `java.util.Map<Action, Integer> all()` — every binding, in the enum's declaration order.
+
+You'll need `entrySet`, `getKey`, `getOrDefault` and `getValue` (see *Iterating* in *Maps: counting, grouping and defaults*, *The methods that save you code* in *Maps: counting, grouping and defaults* and *Read-only views*).
 @@checks
 bind and look up: keys and actions find each other
 one action per key: rebinding a used key removes it from the old action

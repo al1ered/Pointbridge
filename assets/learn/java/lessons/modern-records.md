@@ -1,7 +1,8 @@
 ---
 title: Records
-minutes: 9
-exercises: modern-target
+minutes: 13
+exercises: modern-pos-north, modern-target
+teaches: records
 ---
 A `record` is a class whose job is to carry data. One line gives you private final fields, a constructor, accessors, `equals`, `hashCode` and `toString`:
 

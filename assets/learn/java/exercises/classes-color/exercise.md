@@ -1,7 +1,8 @@
 ---
 title: Colours through factories
 lesson: classes-static
-minutes: 9
+minutes: 15
+needs: access-modifiers, boolean-logic, chars, classes-objects, constants, final-fields, hex-and-bits, if-else, new-objects, parse-numbers, primitive-types, static-fields, static-methods, string-concat, string-format, string-methods, this-keyword, throw-illegal-argument, try-catch-basics
 ---
 @@prompt
 Finish `Color.java`. The constructor is `private`; colours are made only by static factories:
@@ -11,6 +12,8 @@ Finish `Color.java`. The constructor is `private`; colours are made only by stat
 - `int red()`, `int green()`, `int blue()`.
 - `String toHex()` — `"#RRGGBB"` in upper case.
 - The constants `static final Color BLACK` and `static final Color WHITE`.
+
+You'll need parsing text into numbers, everyday String methods, hex literals and bit operators and catching an exception with try/catch (see *Converting between numbers* in *Types, numbers and conversions*, *Everyday methods* in *Strings and StringBuilder* and *Hex and bits*).
 @@checks
 rgb parts: rgb stores each part
 rejects out of range parts: values outside 0..255 throw

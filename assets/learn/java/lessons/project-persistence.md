@@ -1,7 +1,7 @@
 ---
 title: Capstone 4: saving and loading module state
-minutes: 9
-exercises: project-save-load
+minutes: 13
+exercises: project-save-line, project-save-load
 ---
 Players expect their modules, keybinds and settings to survive a restart. The last piece is a **save format** and a **tolerant loader**.
 

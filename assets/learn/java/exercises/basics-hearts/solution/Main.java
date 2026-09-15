@@ -1,0 +1,14 @@
+public class Main {
+    static double hearts(int health) {
+        return health / 2.0;
+    }
+
+    static int fullHearts(int health) {
+        return health / 2;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(hearts(7));
+        System.out.println(fullHearts(7));
+    }
+}

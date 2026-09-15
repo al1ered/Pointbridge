@@ -1,7 +1,8 @@
 ---
 title: Object pools vs escape analysis
-minutes: 9
-exercises: perf-pool
+minutes: 13
+exercises: perf-array-pool, perf-pool
+teaches: pooling
 ---
 An **object pool** keeps finished objects and hands them out again instead of allocating new ones. It used to be common advice; today it's a specialised tool.
 
@@ -24,6 +25,9 @@ Pools also have real costs: you must **reset** objects correctly, a stale refere
 
 ### A careful pool
 Reset on release (so the next user gets a clean object), cap the number kept (so it can't grow forever), and count creations so you can see whether it's working.
+
+### Handing an object to a caller
+A pool method can lend an object for the duration of a callback: take a `Consumer<T>`, call `use.accept(object)`, and release the object afterwards in `finally`. An `ArrayDeque` works as the free list: `push` to return an object, `pop` or `poll` to take one.
 
 :::modding
 Minecraft pools some things itself (for example `BlockPos.Mutable` reuse in loops, and render buffers). Reusing one `BlockPos.Mutable` while scanning blocks is a good pattern; pooling every `Vec3d` usually isn't.

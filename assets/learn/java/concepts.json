@@ -1,0 +1,721 @@
+{
+ "concepts": [
+  {
+   "id": "program-structure",
+   "title": "A class with a main method",
+   "lesson": "basics-types",
+   "detect": "MAIN_METHOD|MAIN_CLASS",
+   "mention": "public static void main"
+  },
+  {
+   "id": "println",
+   "title": "Printing with System.out.println",
+   "lesson": "basics-types",
+   "detect": "System\\.out\\.print",
+   "mention": "System\\.out\\.println"
+  },
+  {
+   "id": "static-methods",
+   "title": "Static methods with parameters and a return value",
+   "lesson": "basics-types",
+   "detect": "static\\s+(?!final\\b|class\\b|void\\s+main)[\\w<>\\[\\],.? ]+\\s+\\w+\\s*\\(",
+   "mention": "### How an exercise file looks"
+  },
+  {
+   "id": "chars",
+   "title": "char values in single quotes",
+   "lesson": "basics-types",
+   "detect": "'c'",
+   "mention": "single quotes"
+  },
+  {
+   "id": "primitive-types",
+   "title": "Primitive types: int, long, double, boolean, char",
+   "lesson": "basics-types",
+   "detect": "\\b(int|long|double|float|boolean|char|byte|short)\\b",
+   "mention": "\\*\\*primitive types\\*\\*"
+  },
+  {
+   "id": "var",
+   "title": "Local type inference with var",
+   "lesson": "basics-types",
+   "detect": "\\bvar\\s+\\w+\\s*=",
+   "mention": "`var`"
+  },
+  {
+   "id": "number-literals",
+   "title": "Number literals: 1_000, 5L, 0.5f",
+   "lesson": "basics-types",
+   "detect": "\\d_\\d|\\b\\d+[lLfF]\\b",
+   "mention": "1_000_000"
+  },
+  {
+   "id": "arithmetic",
+   "title": "Arithmetic and remainder with %",
+   "lesson": "basics-types",
+   "detect": "[\\w)\\]]\\s*%\\s*[\\w(]",
+   "mention": "remainder"
+  },
+  {
+   "id": "compound-assignment",
+   "title": "+=, -=, ++ and --",
+   "lesson": "basics-types",
+   "detect": "\\+=|-=|\\*=|/=|%=|\\+\\+|--",
+   "mention": "hp \\+= 5"
+  },
+  {
+   "id": "integer-division",
+   "title": "Integer division drops the fraction",
+   "lesson": "basics-types",
+   "mention": "Integer division"
+  },
+  {
+   "id": "double-division",
+   "title": "Making a division happen in double",
+   "lesson": "basics-types",
+   "detect": "/\\s*\\d+\\.\\d+|\\(double\\)\\s*\\w+\\s*/",
+   "mention": "20\\.0"
+  },
+  {
+   "id": "widening",
+   "title": "Widening conversions happen automatically",
+   "lesson": "basics-types",
+   "detect": "\\((long|double)\\)",
+   "mention": "\\*\\*[Ww]idening\\*\\*"
+  },
+  {
+   "id": "narrowing-cast",
+   "title": "Narrowing casts like (int) truncate",
+   "lesson": "basics-types",
+   "detect": "\\((int|short|byte|char|float)\\)",
+   "mention": "\\(int\\) 3\\.99"
+  },
+  {
+   "id": "math-round",
+   "title": "Math.round returns a long",
+   "lesson": "basics-types",
+   "detect": "Math\\.round",
+   "mention": "Math\\.round"
+  },
+  {
+   "id": "math-floor-ceil",
+   "title": "Math.floor and Math.ceil return double",
+   "lesson": "basics-types",
+   "detect": "Math\\.(floor|ceil)",
+   "mention": "Math\\.floor"
+  },
+  {
+   "id": "math-helpers",
+   "title": "Math.min, max, abs, sqrt, pow and PI",
+   "lesson": "basics-types",
+   "detect": "Math\\.(min|max|abs|sqrt|pow|hypot|PI|signum|clamp)\\b",
+   "mention": "Math\\.sqrt"
+  },
+  {
+   "id": "overflow",
+   "title": "Overflow and MIN_VALUE/MAX_VALUE",
+   "lesson": "basics-types",
+   "detect": "(Integer|Long|Double)\\.(MAX_VALUE|MIN_VALUE)|Math\\.(addExact|multiplyExact)",
+   "mention": "Integer\\.MAX_VALUE"
+  },
+  {
+   "id": "parse-numbers",
+   "title": "Parsing text into numbers",
+   "lesson": "basics-types",
+   "detect": "(Integer|Long|Double|Float|Boolean)\\.(parse\\w+)",
+   "mention": "Integer\\.parseInt"
+  },
+  {
+   "id": "number-to-text",
+   "title": "Turning values into text",
+   "lesson": "basics-types",
+   "detect": "String\\.valueOf|(Integer|Long|Double|Boolean)\\.toString\\(",
+   "mention": "String\\.valueOf"
+  },
+  {
+   "id": "string-concat",
+   "title": "Joining text and values with +",
+   "lesson": "basics-types",
+   "detect": "\\\"\\\"\\s*\\+|\\+\\s*\\\"\\\"",
+   "mention": "\\\"Health: \\\" \\+"
+  },
+  {
+   "id": "string-case",
+   "title": "toLowerCase and equalsIgnoreCase",
+   "lesson": "basics-flow",
+   "detect": "\\.(toLowerCase|toUpperCase|equalsIgnoreCase)\\(",
+   "mention": "equalsIgnoreCase"
+  },
+  {
+   "id": "if-else",
+   "title": "if and else",
+   "lesson": "basics-flow",
+   "detect": "\\bif\\s*\\(",
+   "mention": "`if`/`else`"
+  },
+  {
+   "id": "boolean-logic",
+   "title": "Comparisons and &&, ||, !",
+   "lesson": "basics-flow",
+   "detect": "&&|\\|\\||!\\w|!\\(|==|!=|<=|>=",
+   "mention": "`&&`"
+  },
+  {
+   "id": "ternary",
+   "title": "The conditional operator ? :",
+   "lesson": "basics-flow",
+   "detect": "[\\w)\\]]\\s*\\?\\s*[^:;?<>]+?\\s:\\s",
+   "mention": "hp > 0 \\? hp : 0"
+  },
+  {
+   "id": "switch-expression",
+   "title": "Switch expressions with arrows",
+   "lesson": "basics-flow",
+   "detect": "\\bswitch\\s*\\(",
+   "mention": "### Switch expressions"
+  },
+  {
+   "id": "yield",
+   "title": "yield in a switch block",
+   "lesson": "basics-flow",
+   "detect": "\\byield\\b",
+   "mention": "yield"
+  },
+  {
+   "id": "for-loop",
+   "title": "Counting for loops",
+   "lesson": "basics-flow",
+   "detect": "\\bfor\\s*\\([^;:)]*;",
+   "mention": "for \\(int i = 0"
+  },
+  {
+   "id": "for-each",
+   "title": "The enhanced for loop",
+   "lesson": "basics-flow",
+   "detect": "\\bfor\\s*\\([^;)]*[^:]:[^:]",
+   "mention": "for \\(Item item : items\\)"
+  },
+  {
+   "id": "while-loop",
+   "title": "while loops",
+   "lesson": "basics-flow",
+   "detect": "\\bwhile\\s*\\(",
+   "mention": "while \\(condition\\)"
+  },
+  {
+   "id": "break-continue",
+   "title": "break and continue",
+   "lesson": "basics-flow",
+   "detect": "\\bbreak\\s*;|\\bcontinue\\s*;",
+   "mention": "`continue` skips"
+  },
+  {
+   "id": "labeled-break",
+   "title": "Labelled break",
+   "lesson": "basics-flow",
+   "detect": "\\bbreak\\s+\\w+\\s*;|\\bcontinue\\s+\\w+\\s*;",
+   "mention": "break outer"
+  },
+  {
+   "id": "pass-by-value",
+   "title": "Java passes copies",
+   "lesson": "basics-methods",
+   "mention": "Java passes copies"
+  },
+  {
+   "id": "overloading",
+   "title": "Overloading methods",
+   "lesson": "basics-methods",
+   "mention": "### Overloading"
+  },
+  {
+   "id": "varargs",
+   "title": "Varargs parameters",
+   "lesson": "basics-methods",
+   "detect": "\\w\\s*\\.\\.\\.\\s+\\w",
+   "mention": "int\\.\\.\\. values"
+  },
+  {
+   "id": "arrays",
+   "title": "Arrays, indexes and length",
+   "lesson": "basics-arrays",
+   "detect": "\\w\\s*\\[\\]\\s*\\w|new\\s+\\w+\\s*\\[|\\.length\\b(?!\\s*\\()|=\\s*\\{\\s*[\\w'\\\"{-]",
+   "mention": "slots\\.length"
+  },
+  {
+   "id": "arrays-2d",
+   "title": "2D arrays",
+   "lesson": "basics-arrays",
+   "detect": "\\[\\]\\s*\\[\\]|\\w\\]\\s*\\[\\w",
+   "mention": "### 2D arrays"
+  },
+  {
+   "id": "arrays-util",
+   "title": "java.util.Arrays helpers",
+   "lesson": "basics-arrays",
+   "detect": "\\bArrays\\.",
+   "mention": "### java\\.util\\.Arrays"
+  },
+  {
+   "id": "string-equals",
+   "title": "Comparing strings with equals",
+   "lesson": "basics-strings",
+   "detect": "\\.equals(IgnoreCase)?\\(",
+   "mention": "### equals, not =="
+  },
+  {
+   "id": "string-methods",
+   "title": "Everyday String methods",
+   "lesson": "basics-strings",
+   "detect": "\\.(charAt|substring|indexOf|lastIndexOf|contains|startsWith|endsWith|split|strip|trim|isBlank|replace|repeat|chars)\\s*\\(",
+   "mention": "### Everyday methods"
+  },
+  {
+   "id": "string-format",
+   "title": "Formatting text with %d, %s and %.1f",
+   "lesson": "basics-strings",
+   "detect": "\\.formatted\\(|String\\.format\\(",
+   "mention": "%\\.1f"
+  },
+  {
+   "id": "new-objects",
+   "title": "Creating objects with new",
+   "lesson": "basics-strings",
+   "detect": "\\bnew\\s+[A-Z]\\w*\\s*[(<]",
+   "mention": "new StringBuilder\\(\\)"
+  },
+  {
+   "id": "stringbuilder",
+   "title": "Building text with StringBuilder",
+   "lesson": "basics-strings",
+   "detect": "\\bStringBuilder\\b",
+   "mention": "### StringBuilder"
+  },
+  {
+   "id": "classes-objects",
+   "title": "Writing classes with fields and constructors",
+   "lesson": "classes-basics",
+   "detect": "\\bclass\\s+(?!Main\\b)\\w+",
+   "mention": "A \\*\\*constructor\\*\\*"
+  },
+  {
+   "id": "this-keyword",
+   "title": "this and field shadowing",
+   "lesson": "classes-basics",
+   "detect": "\\bthis\\s*\\.",
+   "mention": "this\\.x = x"
+  },
+  {
+   "id": "final-fields",
+   "title": "final fields and variables",
+   "lesson": "classes-basics",
+   "detect": "\\bfinal\\b",
+   "mention": "final: set once"
+  },
+  {
+   "id": "constructor-chaining",
+   "title": "Calling another constructor with this(...)",
+   "lesson": "classes-basics",
+   "detect": "\\bthis\\s*\\(",
+   "mention": "`this\\(\\.\\.\\.\\)`"
+  },
+  {
+   "id": "access-modifiers",
+   "title": "private and public",
+   "lesson": "classes-basics",
+   "detect": "\\b(private|protected|public)\\b",
+   "mention": "`private` means"
+  },
+  {
+   "id": "throw-illegal-argument",
+   "title": "Throwing IllegalArgumentException and IllegalStateException",
+   "lesson": "classes-encapsulation",
+   "detect": "\\bthrow\\s+new\\b",
+   "mention": "IllegalStateException"
+  },
+  {
+   "id": "constants",
+   "title": "Constants with static final",
+   "lesson": "classes-encapsulation",
+   "detect": "\\bstatic\\s+final\\s+[\\w<>\\[\\],.? ]+\\s+\\w+\\s*=",
+   "mention": "static final int MAX = 64"
+  },
+  {
+   "id": "static-fields",
+   "title": "static fields and factories",
+   "lesson": "classes-static",
+   "detect": "\\bstatic\\s+(?!final\\b)[\\w<>\\[\\],.? ]+\\s+\\w+\\s*(=|;)",
+   "mention": "static final int MAX_STACK"
+  },
+  {
+   "id": "hex-and-bits",
+   "title": "Hex literals and bit operators",
+   "lesson": "classes-static",
+   "detect": "0x[0-9a-fA-F]|<<|>>>?\\s*\\d|\\w\\s*&\\s*\\w|\\w\\s*\\|\\s*\\w|\\w\\s*\\^\\s*\\w",
+   "mention": "### Hex and bits"
+  },
+  {
+   "id": "try-catch-basics",
+   "title": "Catching an exception with try/catch",
+   "lesson": "classes-static",
+   "detect": "\\btry\\s*\\{|\\bcatch\\s*\\(",
+   "mention": "catch \\(NumberFormatException"
+  },
+  {
+   "id": "override",
+   "title": "@Override",
+   "lesson": "classes-equality",
+   "detect": "@Override",
+   "mention": "@Override"
+  },
+  {
+   "id": "equals-hashcode",
+   "title": "Overriding equals, hashCode and toString",
+   "lesson": "classes-equality",
+   "detect": "boolean\\s+equals\\s*\\(\\s*Object|int\\s+hashCode\\s*\\(|String\\s+toString\\s*\\(",
+   "mention": "### The contract"
+  },
+  {
+   "id": "instanceof-pattern",
+   "title": "instanceof with a binding variable",
+   "lesson": "classes-equality",
+   "detect": "\\binstanceof\\b",
+   "mention": "instanceof BlockPos other"
+  },
+  {
+   "id": "objects-helpers",
+   "title": "Objects.equals and Objects.hash",
+   "lesson": "classes-equality",
+   "detect": "\\bObjects\\.",
+   "mention": "Objects\\.hash"
+  },
+  {
+   "id": "collections-basics",
+   "title": "Using List, Set and Map",
+   "lesson": "classes-immutable",
+   "detect": "\\b(List|ArrayList|Set|HashSet|Map|HashMap|Collection)\\s*<|(List|Set|Map)\\.of\\(",
+   "mention": "### Lists, sets and maps in one minute"
+  },
+  {
+   "id": "immutability",
+   "title": "Immutable classes and defensive copies",
+   "lesson": "classes-immutable",
+   "detect": "(List|Set|Map)\\.copyOf|final\\s+class",
+   "mention": "### The recipe"
+  },
+  {
+   "id": "interfaces",
+   "title": "Interfaces and implements",
+   "lesson": "oop-interfaces",
+   "detect": "\\binterface\\s+\\w+|\\bimplements\\b",
+   "mention": "### Program to the interface"
+  },
+  {
+   "id": "inheritance",
+   "title": "extends, abstract classes and super",
+   "lesson": "oop-abstract",
+   "detect": "\\bclass\\s+\\w+(<[^>]*>)?\\s+extends\\b|\\babstract\\b|\\bsuper\\s*[.(]",
+   "mention": "### Interface or abstract class\\?"
+  },
+  {
+   "id": "composition",
+   "title": "Composition over inheritance",
+   "lesson": "oop-composition",
+   "mention": "### Composition: has-a"
+  },
+  {
+   "id": "default-methods",
+   "title": "Default methods in interfaces",
+   "lesson": "oop-defaults",
+   "detect": "\\bdefault\\s+[\\w<>\\[\\],.? ]+\\s+\\w+\\s*\\(",
+   "mention": "default"
+  },
+  {
+   "id": "enums",
+   "title": "Enums, values() and valueOf",
+   "lesson": "modern-enums",
+   "detect": "\\benum\\s+\\w+|\\.values\\(\\)|\\.valueOf\\(|\\.ordinal\\(\\)",
+   "mention": "### What every enum gets"
+  },
+  {
+   "id": "records",
+   "title": "Records",
+   "lesson": "modern-records",
+   "detect": "\\brecord\\s+\\w+",
+   "mention": "### Compact constructors validate"
+  },
+  {
+   "id": "sealed-types",
+   "title": "Sealed interfaces and classes",
+   "lesson": "modern-sealed",
+   "detect": "\\bsealed\\b|\\bpermits\\b",
+   "mention": "sealed"
+  },
+  {
+   "id": "switch-patterns",
+   "title": "Switching over types",
+   "lesson": "modern-sealed",
+   "detect": "\\bcase\\s+[A-Z][\\w.]*\\s+\\w+\\s*(->|when)|\\bcase\\s+[A-Z][\\w.]*\\s*\\(",
+   "mention": "case Tick t ->"
+  },
+  {
+   "id": "pattern-guards",
+   "title": "Guards with when and case null",
+   "lesson": "modern-patterns",
+   "detect": "\\bwhen\\b|case\\s+null",
+   "mention": "### Switch patterns and guards"
+  },
+  {
+   "id": "unknown-wildcard",
+   "title": "List<?> and other unknown type arguments",
+   "lesson": "modern-patterns",
+   "detect": "<\\s*\\?\\s*>",
+   "mention": "List<\\?>"
+  },
+  {
+   "id": "record-patterns",
+   "title": "Record patterns",
+   "lesson": "modern-patterns",
+   "detect": "\\bcase\\s+[A-Z][\\w.]*\\s*\\(|\\binstanceof\\s+[A-Z][\\w.]*\\s*\\(",
+   "mention": "### Record patterns"
+  },
+  {
+   "id": "generic-classes",
+   "title": "Writing generic classes",
+   "lesson": "generics-classes",
+   "detect": "\\b(class|interface|record)\\s+\\w+\\s*<",
+   "mention": "### A generic class"
+  },
+  {
+   "id": "generic-methods",
+   "title": "Writing generic methods",
+   "lesson": "generics-classes",
+   "detect": "<\\s*[A-Z]\\w*(\\s+extends[^>]*)?>\\s+[\\w<>\\[\\]?]+\\s+\\w+\\s*\\(",
+   "mention": "### A generic method"
+  },
+  {
+   "id": "bounded-generics",
+   "title": "Bounded type parameters",
+   "lesson": "generics-bounds",
+   "detect": "<\\s*[A-Z]\\w*\\s+extends\\b",
+   "mention": "### The flexible version"
+  },
+  {
+   "id": "comparable",
+   "title": "Comparable and compareTo",
+   "lesson": "generics-bounds",
+   "detect": "\\bComparable\\b|\\.compareTo\\(",
+   "mention": "compareTo"
+  },
+  {
+   "id": "comparable-super",
+   "title": "Comparable<? super T>",
+   "lesson": "generics-bounds",
+   "detect": "Comparable\\s*<\\s*\\?\\s*super",
+   "mention": "Comparable<\\? super T>"
+  },
+  {
+   "id": "wildcards",
+   "title": "Wildcards ? extends and ? super",
+   "lesson": "generics-wildcards",
+   "detect": "\\?\\s*extends\\b|(?<!Comparable<)\\?\\s*super\\b",
+   "mention": "PECS"
+  },
+  {
+   "id": "class-tokens",
+   "title": "Class tokens and erasure",
+   "lesson": "generics-erasure",
+   "detect": "\\bClass\\s*<|\\.class\\b|\\.cast\\(|\\.isInstance\\(",
+   "mention": "### Class tokens"
+  },
+  {
+   "id": "lambda-basics",
+   "title": "Lambdas and method references in one minute",
+   "lesson": "collections-lists",
+   "detect": "(?m)^(?!.*\\bcase\\b)(?!.*\\bdefault\\s*->).*(\\b[a-z]\\w*|\\([^()]*\\))\\s*->|::",
+   "mention": "### Lambdas in one minute"
+  },
+  {
+   "id": "list-api",
+   "title": "removeIf, iterators and LinkedHashSet",
+   "lesson": "collections-lists",
+   "detect": "\\.removeIf\\(|\\bIterator\\b|\\bLinkedHashSet\\b|\\bListIterator\\b",
+   "mention": "### Removing while iterating"
+  },
+  {
+   "id": "maps",
+   "title": "merge, computeIfAbsent and iterating maps",
+   "lesson": "collections-maps",
+   "detect": "\\b(TreeMap|LinkedHashMap)\\b|\\.(merge|computeIfAbsent|computeIfPresent|putIfAbsent|entrySet|keySet)\\(",
+   "mention": "### The methods that save you code"
+  },
+  {
+   "id": "comparators",
+   "title": "Comparators and sorting",
+   "lesson": "collections-sorting",
+   "detect": "\\bComparator\\b|\\.sort\\(|\\.thenComparing",
+   "mention": "### Building comparators"
+  },
+  {
+   "id": "special-collections",
+   "title": "EnumMap, EnumSet, ArrayDeque and PriorityQueue",
+   "lesson": "collections-special",
+   "detect": "\\b(EnumMap|EnumSet|ArrayDeque|Deque|PriorityQueue)\\b",
+   "mention": "### EnumMap and EnumSet"
+  },
+  {
+   "id": "lambda-capture",
+   "title": "Capturing variables in lambdas",
+   "lesson": "fp-lambdas",
+   "detect": "\\bAtomic\\w+",
+   "mention": "### Capturing variables"
+  },
+  {
+   "id": "functional-interfaces",
+   "title": "Predicate, Function, Supplier and friends",
+   "lesson": "fp-lambdas",
+   "detect": "\\b(Predicate|Function|Supplier|Consumer|BiFunction|BiConsumer|UnaryOperator|BinaryOperator|IntPredicate|LongSupplier|IntSupplier|ToIntFunction|Runnable|Callable)\\b",
+   "mention": "Predicate"
+  },
+  {
+   "id": "method-refs",
+   "title": "The four kinds of method reference",
+   "lesson": "fp-method-refs",
+   "detect": "::new\\b|\\bthis::|\\bsuper::",
+   "mention": "The four kinds"
+  },
+  {
+   "id": "streams",
+   "title": "Streams: filter, map, sorted and collect",
+   "lesson": "fp-streams",
+   "detect": "\\.stream\\(\\)|\\bStream\\b|\\bIntStream\\b|\\bCollectors\\.",
+   "mention": "### Common steps"
+  },
+  {
+   "id": "exceptions",
+   "title": "Checked exceptions, throws and finally",
+   "lesson": "errors-basics",
+   "detect": "\\bfinally\\b|\\bthrows\\b",
+   "mention": "### catch narrowly"
+  },
+  {
+   "id": "try-with-resources",
+   "title": "try-with-resources and custom exceptions",
+   "lesson": "errors-resources",
+   "detect": "\\btry\\s*\\(|\\bclass\\s+\\w+\\s+extends\\s+\\w*(Exception|Error)\\b",
+   "mention": "### Custom exceptions"
+  },
+  {
+   "id": "stack-traces",
+   "title": "Reading stack traces",
+   "lesson": "errors-stack-traces",
+   "mention": "### Mixin traces"
+  },
+  {
+   "id": "optional",
+   "title": "Optional",
+   "lesson": "errors-optional",
+   "detect": "\\bOptional\\b",
+   "mention": "Optional"
+  },
+  {
+   "id": "threads",
+   "title": "Threads, start and join",
+   "lesson": "threads-races",
+   "detect": "\\bThread\\b|\\bRunnable\\b",
+   "mention": "### The race"
+  },
+  {
+   "id": "atomics",
+   "title": "Atomic counters for threads",
+   "lesson": "threads-races",
+   "detect": "\\.(incrementAndGet|addAndGet|compareAndSet|decrementAndGet)\\(",
+   "mention": "AtomicInteger"
+  },
+  {
+   "id": "synchronized-volatile",
+   "title": "synchronized, volatile and compare-and-set",
+   "lesson": "threads-sync",
+   "detect": "\\bsynchronized\\b|\\bvolatile\\b|compareAndSet",
+   "mention": "### synchronized"
+  },
+  {
+   "id": "executors",
+   "title": "Executors, futures and CompletableFuture",
+   "lesson": "threads-executors",
+   "detect": "\\bExecutorService\\b|\\bExecutors\\.|\\bFuture\\b|\\bCompletableFuture\\b",
+   "mention": "CompletableFuture"
+  },
+  {
+   "id": "thread-handoff",
+   "title": "Handing work to the game thread",
+   "lesson": "threads-game",
+   "detect": "\\bConcurrentLinkedQueue\\b|\\bBlockingQueue\\b|\\bConcurrent\\w+",
+   "mention": "### Details that matter"
+  },
+  {
+   "id": "allocation",
+   "title": "Allocation in per-frame code",
+   "lesson": "perf-allocation",
+   "mention": "### Where per-frame allocations hide"
+  },
+  {
+   "id": "boxing",
+   "title": "Boxing and primitive collections",
+   "lesson": "perf-boxing",
+   "mention": "### Avoiding boxing"
+  },
+  {
+   "id": "nanotime",
+   "title": "Measuring with System.nanoTime",
+   "lesson": "perf-measuring",
+   "detect": "System\\.nanoTime",
+   "mention": "System\\.nanoTime"
+  },
+  {
+   "id": "pooling",
+   "title": "Object pools",
+   "lesson": "perf-pooling",
+   "mention": "### A careful pool"
+  },
+  {
+   "id": "reflection",
+   "title": "Reflection: Class, Method and Field",
+   "lesson": "reflect-basics",
+   "detect": "\\bgetDeclared\\w+|\\.getMethod\\(|\\.getField\\(|\\.invoke\\(|setAccessible|\\bMethod\\b|\\bField\\b",
+   "mention": "### The key classes"
+  },
+  {
+   "id": "annotations",
+   "title": "Declaring and reading annotations",
+   "lesson": "reflect-annotations",
+   "detect": "@interface|getAnnotation|isAnnotationPresent|@Retention",
+   "mention": "### Reading annotations"
+  },
+  {
+   "id": "mixins-concept",
+   "title": "How mixin injection works",
+   "lesson": "reflect-mixins",
+   "mention": "### What that becomes"
+  },
+  {
+   "id": "obfuscation",
+   "title": "Why obfuscation breaks reflection",
+   "lesson": "reflect-obfuscation",
+   "mention": "### Fixes"
+  },
+  {
+   "id": "nio-files",
+   "title": "Reading and writing files with java.nio.file",
+   "lesson": "project-files",
+   "detect": "\\bFiles\\.|\\bPath\\b|Path\\.of",
+   "mention": "### Save atomically"
+  },
+  {
+   "id": "config-parsing",
+   "title": "Parsing a config format",
+   "lesson": "project-config",
+   "mention": "### Errors people can act on"
+  }
+ ]
+}

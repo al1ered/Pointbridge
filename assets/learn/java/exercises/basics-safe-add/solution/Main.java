@@ -1,9 +1,7 @@
 public class Main {
     static int safeAdd(int a, int b) {
         long sum = (long) a + b;
-        if (sum > Integer.MAX_VALUE) return Integer.MAX_VALUE;
-        if (sum < Integer.MIN_VALUE) return Integer.MIN_VALUE;
-        return (int) sum;
+        return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, sum));
     }
 
     public static void main(String[] args) {

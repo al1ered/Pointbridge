@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.pointbridge.remote.R
+import dev.pointbridge.remote.net.CodePlace
 import dev.pointbridge.remote.net.FileView
 import dev.pointbridge.remote.ui.Dialog
 import dev.pointbridge.remote.ui.Nav
@@ -107,7 +108,10 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
             }
         }
     }
-    DisposableEffect(editor) { onDispose { editor.release() } }
+    val assist = remember(editor) {
+        EditorAssist(editor, nav.remote, if (EditorSupport.scope(path) != null) CodePlace.Project(path) else null, scope) { nav.app.prefs.inlineAi.value }
+    }
+    DisposableEffect(editor) { onDispose { assist.release(); editor.release() } }
     LaunchedEffect(p) {
         EditorSupport.applyTheme(p)
         editor.colorScheme = EditorSupport.colors(p)
@@ -151,6 +155,8 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
         nav.dialog = Dialog.Confirm("Discard changes?", "Your edits to ${path.substringAfterLast('/')} haven't been saved.", "Discard", danger = true) { nav.file = null }
     }
     BackHandler(enabled = dirty && nav.dialog == null) { leave() }
+    // Registered after leaving, so back closes the suggestion list or ghost text first.
+    BackHandler(enabled = (assist.visible || assist.ghostShown) && nav.dialog == null) { assist.back() }
 
     /** A breadcrumb tapped: back to the Explorer at that folder. */
     fun openFolder(folder: String) {
@@ -178,6 +184,7 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
         }
         Box(Modifier.weight(1f).fillMaxWidth().background(p.canvas)) {
             AndroidView({ editor }, Modifier.fillMaxSize())
+            EditorAssistLayer(assist)
             AskBar(nav, path, file, editor, selection, Modifier.align(Alignment.BottomCenter))
         }
         StatusStrip(snapshot?.project?.name.orEmpty(), path.substringBeforeLast('/', ""), name, onFolder = ::openFolder) {
@@ -191,8 +198,11 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
             }
         }
         if (!locked) SymbolBar { symbol ->
-            val text = if (symbol == "\t") indent.unit else symbol
-            editor.insertText(text, text.length)
+            if (symbol == "\t" && (assist.visible || editor.ghost != null)) assist.tab()
+            else {
+                val text = if (symbol == "\t") indent.unit else symbol
+                editor.insertText(text, text.length)
+            }
         }
     }
 }
@@ -205,7 +215,7 @@ internal fun SymbolBar(onSymbol: (String) -> Unit) {
         SYMBOLS.forEach { s ->
             Box(Modifier.height(38.dp).widthIn(min = 38.dp).clip(RoundedCornerShape(8.dp)).background(p.c(0xff1f1f1f)).pressable(pressedScale = .9f) { onSymbol(s) }.padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center) {
-                Txt(if (s == "\t") "Tab" else s, if (s == "\t") Size.small else Size.body, p.text, FontWeight.Medium, family = if (s == "\t") dev.pointbridge.remote.ui.theme.Inter else Mono)
+                Txt(if (s == "\t") "Tab ↹" else s, if (s == "\t") Size.small else Size.body, p.text, FontWeight.Medium, family = if (s == "\t") dev.pointbridge.remote.ui.theme.Inter else Mono)
             }
         }
     }

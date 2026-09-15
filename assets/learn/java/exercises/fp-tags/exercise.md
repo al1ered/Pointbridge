@@ -1,10 +1,13 @@
 ---
 title: Every tag, once
 lesson: fp-streams
-minutes: 7
+minutes: 12
+needs: collections-basics, lambda-basics, program-structure, static-methods, streams, string-case
 ---
 @@prompt
 `Waypoint.java` (given) is `record Waypoint(String name, List<String> tags)`. Write `static List<String> allTags(List<Waypoint> waypoints)` in `Main.java`: every tag from every waypoint, **lower-cased**, without duplicates, sorted alphabetically.
+
+You'll need `distinct` and `flatMap` (see *Common steps*).
 @@checks
 flattens tags: tags from all waypoints are included
 lower case and unique: tags differing only in case appear once, lower-cased

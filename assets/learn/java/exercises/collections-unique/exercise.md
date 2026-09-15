@@ -1,10 +1,13 @@
 ---
 title: Unique in first-seen order
 lesson: collections-lists
-minutes: 6
+minutes: 10
+needs: collections-basics, for-each, if-else, new-objects, program-structure, static-methods, string-case
 ---
 @@prompt
 Write `static List<String> uniqueInOrder(List<String> items)` in `Main.java`. It returns a new list without duplicates, keeping the **first** occurrence of each item in its original position order. Comparison ignores letter case, and the returned item is the first spelling seen: `["Sword", "bow", "sword", "BOW"]` gives `["Sword", "bow"]`.
+
+You'll need `Locale.ROOT` (see *Comparing text* in *Conditions, switch and loops*).
 @@checks
 removes duplicates: repeated items appear once
 keeps first order: items stay in the order first seen

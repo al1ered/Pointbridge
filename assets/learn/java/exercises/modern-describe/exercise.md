@@ -1,7 +1,8 @@
 ---
 title: Describe anything
 lesson: modern-patterns
-minutes: 8
+minutes: 12
+needs: collections-basics, pattern-guards, program-structure, static-methods, string-concat, string-methods, switch-expression, switch-patterns, unknown-wildcard
 ---
 @@prompt
 Write `static String describe(Object value)` in `Main.java` using a pattern-matching `switch` with guards:
@@ -13,6 +14,8 @@ Write `static String describe(Object value)` in `Main.java` using a pattern-matc
 - any other `String` → `text of 5 characters` (its length)
 - a `java.util.List` → `list of 3` (its size)
 - anything else → `something else`
+
+You'll need guards with when and case null, List<?> and other unknown type arguments and `size` (see *Switch patterns and guards*).
 @@checks
 null: null is nothing
 integers: negative and other integers are told apart

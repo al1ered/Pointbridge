@@ -1,7 +1,8 @@
 ---
 title: Game threads: handing work to the main thread
-minutes: 10
-exercises: threads-main-queue
+minutes: 14
+exercises: threads-drain-queue, threads-main-queue
+teaches: thread-handoff
 ---
 Minecraft's client runs game logic and rendering on one **main (render) thread**. Almost nothing in `client.world` or `client.player` is thread-safe, so the rule is simple: **only touch game state on the main thread**.
 
@@ -29,6 +30,9 @@ public void runPending() {                               // main thread, each ti
 - Tasks added **while draining** should usually run next tick, not in the same loop — otherwise a task that re-schedules itself spins forever. Drain only the tasks that were queued when draining started.
 - A task that throws must not stop the other tasks from running; log it and continue.
 - Know which thread you're on: store the main `Thread` at startup and compare with `Thread.currentThread()`.
+
+### Reporting errors from a queue
+A task that throws shouldn't stop the queue. Catch per task and print to the error stream, `System.err.println("task failed: " + e)`, then carry on with the next one.
 
 :::modding
 `MinecraftClient.execute`, `isOnThread()` and the render thread checks you see in crash reports ("Rendersystem called from wrong thread") are exactly this pattern. Packet mixins that modify the world must hop to the main thread first.

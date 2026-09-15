@@ -1,7 +1,8 @@
 ---
 title: Sealed interfaces
-minutes: 9
-exercises: modern-events
+minutes: 13
+exercises: modern-hit-damage, modern-events
+teaches: sealed-types, switch-patterns
 ---
 A `sealed` interface lists exactly which types may implement it. That turns "some kind of event" into a **closed set** the compiler knows about.
 
@@ -24,6 +25,8 @@ static String describe(Event e) {
     };
 }
 ```
+
+`case Tick t ->` matches when `e` is a `Tick` and gives you it as the variable `t`, already typed as `Tick`, so `t.tick()` works without a cast. The next lesson adds guards and patterns that take records apart.
 
 ### Sealed vs enum
 An enum is a fixed set of *values*; a sealed hierarchy is a fixed set of *types*, each carrying its own data. Records plus sealed interfaces are Java's version of what other languages call algebraic data types.

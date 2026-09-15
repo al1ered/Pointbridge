@@ -1,7 +1,8 @@
 ---
 title: Streams and collectors
-minutes: 11
-exercises: fp-kill-stats, fp-arraylist, fp-tags
+minutes: 15
+exercises: fp-upper-names, fp-kill-stats, fp-arraylist, fp-tags
+teaches: streams
 ---
 A **stream** is a pipeline over a sequence of values: a source, some intermediate steps, and one terminal operation that produces a result.
 

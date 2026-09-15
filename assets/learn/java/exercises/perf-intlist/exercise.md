@@ -1,7 +1,8 @@
 ---
 title: A growable int list
 lesson: perf-boxing
-minutes: 9
+minutes: 15
+needs: access-modifiers, arrays, arrays-util, boolean-logic, classes-objects, compound-assignment, constructor-chaining, for-loop, if-else, math-helpers, new-objects, primitive-types, string-concat, throw-illegal-argument
 ---
 @@prompt
 Write `IntList` in `IntList.java`, a list of `int`s backed by an `int[]` (no boxing):
@@ -12,6 +13,8 @@ Write `IntList` in `IntList.java`, a list of `int`s backed by an `int[]` (no box
 - `int size()`, `long sum()`, `int[] toArray()` (a copy of exactly `size` elements).
 
 Adding values when there's room must **not allocate**.
+
+You'll need calling another constructor with this(...) (see *Several constructors* in *Classes, fields and constructors*).
 @@checks
 add and get: values are stored in order
 grows: many values fit

@@ -1,7 +1,8 @@
 ---
 title: Particles in parallel arrays
 lesson: perf-allocation
-minutes: 12
+minutes: 20
+needs: access-modifiers, arrays, boolean-logic, break-continue, classes-objects, compound-assignment, final-fields, for-loop, if-else, primitive-types
 ---
 @@prompt
 Write `Particles` in `Particles.java` using **parallel `float` arrays** (no particle objects):
@@ -22,5 +23,7 @@ no allocation [structure]: thousands of updates allocate practically nothing
 Fields: `final float[] x, y, vx, vy, life;` all of length `capacity`, and `int count`.
 @@hint
 To remove index `i`, copy index `count - 1` into `i` for every array, decrement `count`, and process `i` again.
+@@hint
+`int last = --count; x[i] = x[last]; y[i] = y[last]; vx[i] = vx[last]; vy[i] = vy[last]; life[i] = life[last]; continue;` — and only `i++` when the particle survived.
 @@explanation
 Parallel primitive arrays hold all particle data without a single object per particle, and swap-remove deletes in constant time. The update loop only touches primitives, so it produces no garbage no matter how many frames run.

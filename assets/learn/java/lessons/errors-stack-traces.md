@@ -1,7 +1,8 @@
 ---
 title: Reading stack traces properly
-minutes: 10
-exercises: errors-trace-reader
+minutes: 14
+exercises: errors-first-frame, errors-trace-reader
+teaches: stack-traces
 ---
 A stack trace is the JVM telling you exactly what happened. Read it in this order:
 

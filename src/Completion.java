@@ -50,14 +50,15 @@ final class Completion {
     }
 
     static Result complete(SymbolIndex index, Syntax.Lang lang, Path file, String text, int line, int col) {
-        SymbolIndex.Family family = switch (lang) {
-            case JAVA -> SymbolIndex.Family.JAVA;
-            case KOTLIN -> SymbolIndex.Family.KOTLIN;
-            case GROOVY -> SymbolIndex.Family.GROOVY;
-            case JAVASCRIPT, TYPESCRIPT -> SymbolIndex.Family.JS;
-            case PYTHON -> SymbolIndex.Family.PYTHON;
-            default -> null;
-        };
+        return completeIn(index == null ? null : family(lang) == null ? SymbolIndex.GroupView.EMPTY : index.view().group(SymbolIndex.group(family(lang))), lang, file, text, line, col);
+    }
+
+    /**
+     * Completion against a given world instead of the project's index: a learn exercise's own files, say
+     * ({@link #worldOf}). {@code indexed} null means no index at all.
+     */
+    static Result completeIn(SymbolIndex.GroupView indexed, Syntax.Lang lang, Path file, String text, int line, int col) {
+        SymbolIndex.Family family = family(lang);
         Ctx c = new Ctx();
         c.lang = lang;
         c.family = family;
@@ -72,7 +73,39 @@ final class Completion {
             return finish(c);
         }
         c.buffer = SymbolIndex.parse(family, c.file, text);
-        c.group = index == null ? SymbolIndex.GroupView.EMPTY : withBuffer(index.view().group(SymbolIndex.group(family)), c);
+        c.group = indexed == null ? SymbolIndex.GroupView.EMPTY : withBuffer(indexed, c);
+        return completeParsed(c, start);
+    }
+
+    /** The symbols of a few in-memory files (each named by {@code path} under {@code root}), as completion's world. */
+    static SymbolIndex.GroupView worldOf(Syntax.Lang lang, Path root, Map<String, String> files) {
+        SymbolIndex.Family family = family(lang);
+        if (family == null) return SymbolIndex.GroupView.EMPTY;
+        List<SymbolIndex.Symbol> all = new ArrayList<>();
+        for (var f : files.entrySet()) {
+            Syntax.Lang fileLang = Syntax.detect(f.getKey());
+            if (family(fileLang) != family) continue;
+            all.addAll(SymbolIndex.parse(family, root.resolve(f.getKey()).toAbsolutePath().normalize(), f.getValue()).symbols());
+        }
+        return SymbolIndex.groupView(all);
+    }
+
+    private static SymbolIndex.Family family(Syntax.Lang lang) {
+        return switch (lang) {
+            case JAVA -> SymbolIndex.Family.JAVA;
+            case KOTLIN -> SymbolIndex.Family.KOTLIN;
+            case GROOVY -> SymbolIndex.Family.GROOVY;
+            case JAVASCRIPT, TYPESCRIPT -> SymbolIndex.Family.JS;
+            case PYTHON -> SymbolIndex.Family.PYTHON;
+            default -> null;
+        };
+    }
+
+    /** Everything after the buffer is parsed and the world is set: members after a dot, else names in scope. */
+    private static Result completeParsed(Ctx c, int start) {
+        Syntax.Lang lang = c.lang;
+        SymbolIndex.Family family = c.family;
+        String text = c.text;
         readImports(c);
 
         int dot = start - 1;

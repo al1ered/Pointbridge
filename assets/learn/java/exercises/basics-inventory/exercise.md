@@ -1,7 +1,8 @@
 ---
 title: Inventory slots
 lesson: basics-arrays
-minutes: 8
+minutes: 12
+needs: arrays, boolean-logic, compound-assignment, for-each, for-loop, if-else, primitive-types, println, program-structure, static-methods, string-concat
 ---
 @@prompt
 An inventory is an `int[]` where each element is the item count in that slot (`0` means empty). In `Main.java` write:

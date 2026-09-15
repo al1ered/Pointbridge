@@ -35,6 +35,7 @@ public class LearnTests {
         Path root = Assets.root().resolve("learn/java");
         Learn.Course course = Learn.load(root);
         content(course, only.isEmpty() && !Boolean.getBoolean("learn.partial"));
+        coverage(course, root);
         exercises(course, only);
         if (!only.isEmpty()) {
             System.out.println("PASS (exercises starting with \"" + only + "\" only)");
@@ -95,6 +96,132 @@ public class LearnTests {
         long structure = course.exercises().values().stream().flatMap(e -> e.checks().stream()).filter(c -> c.category().equals("structure")).count();
         long behavior = course.exercises().values().stream().flatMap(e -> e.checks().stream()).filter(c -> c.category().equals("behavior")).count();
         if (counts) check(format >= 5 && structure >= 5 && behavior > 4 * (format + structure), "mostly behavior checks, some format and structure: " + behavior + "/" + format + "/" + structure);
+    }
+
+    // ── Coverage: nothing is used before a lesson has shown it ────────────
+
+    /**
+     * concepts.json names every idea the course teaches and the lesson that teaches it (its {@code mention} must appear in that
+     * lesson). Lessons list what they teach ({@code teaches:}) and exercises what they need ({@code needs:}); a need must be
+     * taught in the exercise's lesson or earlier, and every concept a reference solution visibly uses ({@code detect}) must be
+     * listed. Every JDK method or constant a reference solution calls must be shown in its lesson or an earlier one, and each
+     * lesson starts with a warm-up of at most 6 minutes.
+     */
+    static void coverage(Learn.Course course, Path root) throws Exception {
+        Map<String, Object> json = Json.object(Files.readString(root.resolve("concepts.json")));
+        check(json != null, "concepts.json parses");
+        List<String> order = new ArrayList<>();
+        for (Learn.Unit u : course.units()) order.addAll(u.lessons());
+        Map<String, String> lessonText = new java.util.HashMap<>();
+        Map<String, Map<String, String>> lessonFields = new java.util.HashMap<>();
+        for (String id : order) {
+            var fm = frontMatter(Files.readString(root.resolve("lessons").resolve(id + ".md")));
+            lessonFields.put(id, fm.getKey());
+            lessonText.put(id, fm.getValue());
+        }
+        Map<String, Map<String, Object>> concepts = new java.util.LinkedHashMap<>();
+        List<String> problems = new ArrayList<>();
+        for (Object o : Json.list(json, "concepts")) {
+            @SuppressWarnings("unchecked") Map<String, Object> c = (Map<String, Object>) o;
+            String id = Json.str(c, "id"), lesson = Json.str(c, "lesson");
+            if (concepts.put(id, c) != null) problems.add("concept " + id + " is listed twice");
+            if (!order.contains(lesson)) problems.add("concept " + id + " names an unknown lesson " + lesson);
+            else if (!Pattern.compile(Json.str(c, "mention"), Pattern.MULTILINE).matcher(lessonText.get(lesson)).find())
+                problems.add("concept " + id + ": lesson " + lesson + " doesn't show it (no match for " + Json.str(c, "mention") + ")");
+        }
+        for (String id : order) {
+            List<String> teaches = listField(lessonFields.get(id), "teaches");
+            List<String> expected = concepts.values().stream().filter(c -> id.equals(Json.str(c, "lesson"))).map(c -> Json.str(c, "id")).sorted().toList();
+            if (!teaches.stream().sorted().toList().equals(expected)) problems.add("lesson " + id + " says it teaches " + teaches + " but concepts.json has " + expected);
+        }
+        for (int i = 0; i < order.size(); i++) {
+            String lessonId = order.get(i);
+            StringBuilder shown = new StringBuilder();
+            for (int j = 0; j <= i; j++) shown.append(lessonText.get(order.get(j))).append('\n');
+            List<String> exercises = course.lessons().get(lessonId).exercises();
+            for (int k = 0; k < exercises.size(); k++) {
+                Learn.Exercise e = course.exercises().get(exercises.get(k));
+                if (k == 0 && e.minutes() > 6) problems.add(e.id() + ": the first exercise of " + lessonId + " should be a warm-up of at most 6 minutes, not " + e.minutes());
+                List<String> needs = listField(frontMatter(Files.readString(root.resolve("exercises").resolve(e.id()).resolve("exercise.md"))).getKey(), "needs");
+                String solution = strip(e.solution().stream().map(Learn.Source::code).reduce("", (a, b) -> a + "\n" + b));
+                String given = strip(e.files().stream().filter(s -> !s.editable()).map(Learn.Source::code).reduce("", (a, b) -> a + "\n" + b));
+                for (String n : needs) {
+                    Map<String, Object> c = concepts.get(n);
+                    if (c == null) problems.add(e.id() + " needs an unknown concept " + n);
+                    else if (order.indexOf(Json.str(c, "lesson")) > i) problems.add(e.id() + " (" + lessonId + ") needs " + n + ", which is only taught later in " + Json.str(c, "lesson"));
+                }
+                for (Map<String, Object> c : concepts.values()) {
+                    String detect = Json.str(c, "detect");
+                    if (detect != null && Pattern.compile(detect).matcher(solution).find() && !needs.contains(Json.str(c, "id")))
+                        problems.add(e.id() + ": the solution uses " + Json.str(c, "id") + " but needs: doesn't list it");
+                }
+                for (String token : apiTokens(solution, given))
+                    if (!mentioned(token, shown.toString())) problems.add(e.id() + " (" + lessonId + "): " + token + " is used before any lesson shows it");
+            }
+        }
+        if (!problems.isEmpty()) throw new AssertionError(problems.size() + " coverage problem(s):\n" + String.join("\n", problems));
+    }
+
+    static Map.Entry<Map<String, String>, String> frontMatter(String text) {
+        List<String> lines = text.lines().toList();
+        Map<String, String> fields = new java.util.LinkedHashMap<>();
+        int i = 1;
+        for (; i < lines.size() && !lines.get(i).strip().equals("---"); i++) {
+            int colon = lines.get(i).indexOf(':');
+            fields.put(lines.get(i).substring(0, colon).strip(), lines.get(i).substring(colon + 1).strip());
+        }
+        return Map.entry(fields, String.join("\n", lines.subList(i + 1, lines.size())));
+    }
+
+    static List<String> listField(Map<String, String> fields, String key) {
+        List<String> out = new ArrayList<>();
+        for (String s : fields.getOrDefault(key, "").split(",")) if (!s.isBlank()) out.add(s.strip());
+        return out;
+    }
+
+    /** Solution code without text blocks, comments, string and char contents or imports, with main written as markers. */
+    static String strip(String src) {
+        src = src.replaceAll("(?s)\"\"\".*?\"\"\"", "\"\"");
+        src = src.replaceAll("//[^\n]*", "");
+        src = src.replaceAll("(?s)/\\*.*?\\*/", "");
+        src = src.replaceAll("\"(\\\\.|[^\"\\\\\n])*\"", "\"\"");
+        src = src.replaceAll("'(\\\\.|[^'\\\\])'", "'c'");
+        src = src.replaceAll("(?m)^\\s*import\\s+[^;]+;", "");
+        src = src.replaceAll("public\\s+static\\s+void\\s+main\\s*\\(\\s*String\\s*\\[\\]\\s*\\w+\\s*\\)", "MAIN_METHOD()");
+        return src.replaceAll("public\\s+class\\s+Main\\b", "MAIN_CLASS");
+    }
+
+    /** JDK calls in the code: {@code Type.member} for types the exercise doesn't declare, and {@code .method} for methods it doesn't. */
+    static Set<String> apiTokens(String code, String given) {
+        String all = code + "\n" + given;
+        Set<String> types = new LinkedHashSet<>(), methods = new LinkedHashSet<>(), tokens = new java.util.TreeSet<>();
+        Matcher m = Pattern.compile("\\b(?:class|record|enum|interface)\\s+(\\w+)").matcher(all);
+        while (m.find()) types.add(m.group(1));
+        m = Pattern.compile("(?:^|\\n)\\s*(?:@\\w+\\s+)*(?:(?:public|private|protected|static|final|abstract|default|synchronized|native)\\s+)*(?:<[^>]+>\\s+)?[\\w<>\\[\\],.? ]+?\\s+(\\w+)\\s*\\([^;{]*\\)\\s*(?:throws[^{;]*)?\\{").matcher(all);
+        while (m.find()) methods.add(m.group(1));
+        m = Pattern.compile("(?:^|\\n)\\s*(?:(?:public|private|protected|static|abstract|default)\\s+)*[\\w<>\\[\\],.? ]+\\s+(\\w+)\\s*\\([^;{)]*\\)\\s*;").matcher(all);
+        while (m.find()) methods.add(m.group(1));
+        m = Pattern.compile("\\brecord\\s+\\w+\\s*(?:<[^>]*>)?\\s*\\(([^)]*)\\)").matcher(all);
+        while (m.find()) for (String part : m.group(1).split(",")) {
+            String[] words = part.strip().split("\\s+");
+            if (!words[words.length - 1].isEmpty()) methods.add(words[words.length - 1]);
+        }
+        m = Pattern.compile("\\b([A-Z]\\w*)\\.([a-zA-Z_]\\w*)").matcher(code);
+        while (m.find()) if (!types.contains(m.group(1)) && !m.group(1).equals("Main")) tokens.add(m.group(1) + "." + m.group(2));
+        m = Pattern.compile("([\\w)\\]>\"'])\\s*\\.\\s*([a-z]\\w*)\\s*\\(").matcher(code);
+        Pattern trailingType = Pattern.compile("\\b([A-Z]\\w*)$");
+        while (m.find()) {
+            Matcher t = trailingType.matcher(code.substring(0, m.start() + 1));
+            if (t.find() && !types.contains(t.group(1)) && !m.group(1).equals(")")) continue;
+            if (!methods.contains(m.group(2))) tokens.add("." + m.group(2));
+        }
+        return tokens;
+    }
+
+    static boolean mentioned(String token, String text) {
+        if (!token.startsWith(".")) return text.contains(token);
+        String n = Pattern.quote(token.substring(1));
+        return Pattern.compile("\\." + n + "\\b|\\b" + n + "\\(|`" + n + "`").matcher(text).find();
     }
 
     // ── Exercises: solutions pass, starters fail ──────────────────────────
@@ -300,6 +427,7 @@ public class LearnTests {
             check(Boolean.FALSE.equals(config.get("snapshot")) && "deny".equals(Json.str(config, "permission", "edit")) && "deny".equals(Json.str(config, "permission", "bash")), "snapshots off, no edits or shell: " + config);
             Path pwd = Path.of(Files.readString(dir.resolve("pwd-1.txt")).strip());
             check(!Files.exists(pwd), "the scratch folder is deleted afterwards");
+            check(List.of(hint).equals(Json.list(learn.progress(), "exercises", "basics-clamp", "hints", "ai")), "an AI hint is kept with the exercise: " + Json.at(learn.progress(), "exercises", "basics-clamp"));
 
             // A passing run: the review is feedback only, status stays via checks.
             Files.writeString(dir.resolve("reply.txt"), "{\"verdict\":\"incorrect\",\"summary\":\"Hmm\",\"feedback\":\"Consider Math.clamp.\",\"failedChecksAreApproachOnly\":false}");
@@ -418,6 +546,17 @@ public class LearnTests {
 
             p = learn.updateProgress(Map.of("draft", Map.of("exercise", "basics-clamp", "files", List.of(Map.of("name", "Main.java", "code", "draft code")))), day.plusDays(4));
             check("draft code".equals(Json.str(p, "exercises", "basics-clamp", "files", 0, "code")) && Json.num(p, "exercises", "basics-clamp", "attempts").longValue() == 0, "drafts save code without an attempt");
+
+            // Revealed hints are remembered: never more than the exercise has, never fewer than before.
+            int written = course.exercises().get("basics-clamp").hints().size();
+            p = learn.updateProgress(Map.of("hints", Map.of("exercise", "basics-clamp", "shown", 2)), day.plusDays(4));
+            check(Json.num(p, "exercises", "basics-clamp", "hints", "shown").longValue() == Math.min(2, written) && Json.list(p, "exercises", "basics-clamp", "hints", "ai").isEmpty(), "hints shown saved: " + Json.at(p, "exercises", "basics-clamp"));
+            p = learn.updateProgress(Map.of("hints", Map.of("exercise", "basics-clamp", "shown", 1)), day.plusDays(4));
+            check(Json.num(p, "exercises", "basics-clamp", "hints", "shown").longValue() == Math.min(2, written), "an older, smaller count doesn't hide hints");
+            p = learn.updateProgress(Map.of("hints", Map.of("exercise", "basics-clamp", "shown", 99, "ai", List.of("Try a ternary."))), day.plusDays(4));
+            check(Json.num(p, "exercises", "basics-clamp", "hints", "shown").longValue() == written && List.of("Try a ternary.").equals(Json.list(p, "exercises", "basics-clamp", "hints", "ai")), "clamped to the written hints, AI hints taken");
+            check("draft code".equals(Json.str(p, "exercises", "basics-clamp", "files", 0, "code")), "hints don't touch the draft");
+            expectRefused(() -> learn.updateProgress(Map.of("hints", Map.of("exercise", "nope", "shown", 1)), day), "Unknown exercise");
 
             Map<String, Object> answers = new java.util.LinkedHashMap<>();
             String unit = course.placement().getFirst().unit();

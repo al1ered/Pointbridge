@@ -1,7 +1,8 @@
 ---
 title: A main-thread task queue
 lesson: threads-game
-minutes: 10
+minutes: 15
+needs: access-modifiers, boolean-logic, break-continue, classes-objects, compound-assignment, final-fields, for-loop, functional-interfaces, if-else, new-objects, primitive-types, string-concat, thread-handoff, threads, try-catch-basics
 ---
 @@prompt
 Write `MainThreadQueue` in `MainThreadQueue.java`:
@@ -10,6 +11,8 @@ Write `MainThreadQueue` in `MainThreadQueue.java`:
 - `void execute(Runnable task)` — callable from **any** thread.
 - `boolean isMainThread()` — whether the caller is the main thread.
 - `int runPending()` — called on the main thread: runs, in order, the tasks that were queued **when it started**, and returns how many ran. Tasks queued by those tasks wait for the next call. A task that throws doesn't stop the others (it still counts as run).
+
+You'll need handing work to the game thread and `System.err` (see *Details that matter* and *Reporting errors from a queue*).
 @@checks
 runs in order: queued tasks run in the order they were added
 tasks from other threads: tasks from many threads are all run exactly once

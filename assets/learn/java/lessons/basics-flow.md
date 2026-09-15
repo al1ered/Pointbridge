@@ -1,10 +1,11 @@
 ---
 title: Conditions, switch and loops
-minutes: 10
+minutes: 14
 exercises: basics-clamp, basics-difficulty
+teaches: boolean-logic, break-continue, for-each, for-loop, if-else, labeled-break, string-case, switch-expression, ternary, while-loop, yield
 ---
 ### if, else and the ternary
-`if`/`else` needs a `boolean`, never a number. For picking between two values, the conditional operator is shorter: `int shown = hp > 0 ? hp : 0;`.
+`if`/`else` needs a `boolean`, never a number. Conditions compare with `==`, `!=`, `<`, `<=`, `>` and `>=`, and combine with `&&` (and), `||` (or) and `!` (not): `if (hp > 0 && !invulnerable)`. For picking between two values, the conditional operator is shorter: `int shown = hp > 0 ? hp : 0;`.
 
 ### Switch expressions
 Modern Java's `switch` with arrows is an **expression**: it produces a value, has no fall-through, and the compiler checks you covered every case of an enum.
@@ -41,8 +42,9 @@ for (int y = 0; y < height; y++) {
 }
 ```
 
+### Comparing text
 :::tip
-Compare `String`s with `.equals`, and use `equalsIgnoreCase` or `toLowerCase()` when case shouldn't matter. `switch` on strings uses `equals` for you.
+Compare `String`s with `.equals`, and use `equalsIgnoreCase` or `toLowerCase()` when case shouldn't matter. In real code write `toLowerCase(Locale.ROOT)` (with `import java.util.Locale;`): `Locale.ROOT` stops a Turkish system from turning `"TITLE"` into `"tıtle"`. `switch` on strings uses `equals` for you.
 :::
 
 :::quiz flow-continue

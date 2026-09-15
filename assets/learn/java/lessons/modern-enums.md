@@ -1,7 +1,8 @@
 ---
 title: Enums with fields and behaviour
-minutes: 9
-exercises: modern-category, modern-direction
+minutes: 13
+exercises: modern-tier-damage, modern-category, modern-direction
+teaches: enums
 ---
 An `enum` is a class with a fixed set of instances. It's far safer than string or int constants: the compiler knows every possible value, `switch` can check you covered them all, and you can't pass a typo.
 

@@ -1,7 +1,7 @@
 ---
 title: Capstone 3: an event bus
-minutes: 10
-exercises: project-event-bus
+minutes: 14
+exercises: project-signal, project-event-bus
 ---
 Modules react to things happening: a tick, a packet, a key press, rendering. Instead of every system calling every module directly, they **post events** to an **event bus**, and modules **subscribe** to the events they care about.
 
@@ -24,6 +24,11 @@ if (!result.isCancelled()) handle(packet);
 
 ### Generics for type safety
 `<E> Runnable subscribe(Class<E> type, int priority, Consumer<? super E> handler)` lets `bus.subscribe(TickEvent.class, 0, e -> e.tick())` compile with `e` typed as `TickEvent` — the class token drives the type (erasure again).
+
+### Helpers for the bus
+- `type.isInstance(event)` is `instanceof` for a `Class` object you only have at runtime.
+- A handler is a `Consumer<T>`; run it with `handler.accept(event)`.
+- Order listeners with `Comparator.comparingInt(Listener::priority).thenComparingLong(Listener::order)` — priority first, then registration order.
 
 :::modding
 Priority plus cancellation is exactly how conflicting modules are resolved in a client: an anti-knockback handler at high priority cancels the packet event before a logger at low priority would ever record it.

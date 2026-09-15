@@ -1,7 +1,7 @@
 ---
 title: When not to use streams
-minutes: 9
-exercises: fp-no-alloc
+minutes: 13
+exercises: fp-count-alive, fp-no-alloc
 ---
 Streams are expressive, but they aren't free. Every pipeline creates objects — the stream stages, often a lambda, an `Optional`, and boxed numbers when you use `Stream<Integer>` instead of `IntStream`. For a list processed once when a menu opens, that doesn't matter. For code that runs **every frame or every tick**, it's garbage the collector has to clean up, and GC pauses show up as stutter.
 

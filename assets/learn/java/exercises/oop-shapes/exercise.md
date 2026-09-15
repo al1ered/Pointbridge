@@ -1,7 +1,8 @@
 ---
 title: Shapes behind one interface
 lesson: oop-interfaces
-minutes: 8
+minutes: 12
+needs: access-modifiers, classes-objects, collections-basics, compound-assignment, final-fields, for-each, interfaces, math-helpers, override, primitive-types, program-structure, static-methods, this-keyword
 ---
 @@prompt
 `Shape.java` (given) declares `double area()`. Write:
@@ -9,6 +10,8 @@ minutes: 8
 - `Circle` in `Circle.java` — `Circle(double radius)`, implements `Shape`.
 - `Rect` in `Rect.java` — `Rect(double width, double height)`, implements `Shape`.
 - `static double totalArea(List<Shape> shapes)` in `Main.java` — the sum of all areas (`0` for an empty list).
+
+You'll need `Math.PI` (see *The Math class* in *Types, numbers and conversions*).
 @@checks
 circle area: a circle's area is pi times radius squared
 rect area: a rectangle's area is width times height

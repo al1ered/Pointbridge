@@ -453,6 +453,12 @@ The phone edits project files; saves go through the desktop, which reloads any c
 | `/v1/file/save` | `{"path","text","hash","force"?}` | writes `text` (UTF-8, exactly as sent; a byte order mark the file had is kept) if the file still has `hash`, atomically, keeping its permissions. Answers `data: {"hash"}` with the new hash and `message` the desktop's toast. When the file changed on the PC since `hash`: `ok:false` with `data: {"conflict": true, "hash": "<current>"}` (send `force:true` to overwrite; `hash` may then be left out). Refused when the desktop has the file open with unsaved changes, and for binary files. At most 4 MB. The path rules are those of the reads |
 | `/v1/file/create` | `{"path","text"?}` | creates a new file (and missing folders) under the same path rules. Refused when it exists. Answers `data: {"hash"}` |
 | `/v1/complete` | `{"path","text","line","col","lang"?}` | completion at a 0-based `line`/`col` of the unsaved `text` (at most 1 MB). The file doesn't have to exist yet. `lang` overrides the language told from the file name (a `lang` name from `/v1/file`, e.g. `KOTLIN`). Answers `data: {"prefix":"get","items":[{"label":"getName()","insert":"getName()","kind":"method","detail":"String  Player","import":null,"caret":null}]}` |
+| `/v1/complete/inline` | `{"path","text","line","col","lang"?,"maxLines"?}` or the learn form below | the desktop's AI ghost-text completion at the cursor: the PC's local Ollama model, the same prompt and trimming as the desktop editor, `maxLines` 1 to 8 (default the PC's *AI suggestion length*). Answers `data: {"text":"…","model":"qwen2.5-coder:3b-base"}` with the text to insert at the cursor (`""` when there's nothing worth suggesting), or `ok:false` when *AI code completion* is off on the PC or Ollama doesn't answer. Until the answer is ready the response sends spaces (JSON whitespace) every 100 ms: read the body to the end and parse it. Closing the connection stops the model at once, so a phone cancels by aborting the request. Gives up after 15 s with `""` |
+
+**Learn exercises** (`/v1/complete` and `/v1/complete/inline`): send `"context":"learn"`, `"path"` the file's bare name
+(`Main.java`) and `"files":[{"name","code"}]` with the exercise's files (the one being edited may be among them; `text` is
+used for it). The world is then just those files, the JDK and templates: nothing from the open project, which also means
+no project path rules apply. At most 20 files.
 
 `/v1/complete` items, best first, at most 50 (templates that rank lower still follow at the end):
 - `kind` is `keyword`, `class`, `interface`, `enum`, `method`, `field`, `variable`, `constant`, `property`,
@@ -733,13 +739,16 @@ without a new APK. Progress is kept in the data folder (`learn/progress.json`, g
 
 ### Progress
 - `GET /v1/learn/progress` → `{"started":0,"lessons":{"id":{"read":true,"at":0}},"quizzes":{"id":{"correct":true}},
-  "exercises":{"id":{"passed":true,"via":"checks|ai","attempts":3,"at":0,"files":[{"name","code"}],"feedback":"…","verdict":"correct"}},
+  "exercises":{"id":{"passed":true,"via":"checks|ai","attempts":3,"at":0,"files":[{"name","code"}],"feedback":"…","verdict":"correct","hints":{"shown":2,"ai":["…md…"]}}},
   "units":{"id":"skipped|done"},"streak":{"days":4,"last":"2026-09-15"},"placementDone":false}`.
   - An exercise's `files` holds the latest code, from a run, a review or a draft, and `at` is when that code was saved
     (drafts update it too), so the phone can tell whether its local draft is newer.
   - `passed` never goes back to false; `via` says how it passed (`checks` wins over `ai`); `feedback` and `verdict` are
     the last review's, absent before any review; `attempts` counts runs and reviews, not drafts.
   - A unit becomes `done` when every exercise in its lessons has passed.
+  - `hints` (absent until a hint was revealed): `shown` is how many of the exercise's written hints were revealed, and
+    `ai` the AI hints it got, oldest first, the last 10. `/v1/learn/hint` adds its answer to `ai` itself.
 - `POST /v1/learn/progress` merges any of: `{"lesson":{"id","read":true}}`, `{"quiz":{"id","correct"}}`,
   `{"draft":{"exercise","files"}}` (saves unfinished code), `{"placement":{"answers":{"questionId":optionIndex}}}`,
-  `{"reset":true}`. Answers the updated progress.
+  `{"hints":{"exercise","shown"?:n,"ai"?:["…"]}}` (`shown` is clamped to the written hints and never goes down; `ai`
+  replaces the list only when it isn't shorter), `{"reset":true}`. Answers the updated progress.

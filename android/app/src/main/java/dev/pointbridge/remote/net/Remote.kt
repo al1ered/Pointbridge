@@ -574,13 +574,18 @@ class Remote(private val context: Context) {
      * Completion at [line]/[col] of the unsaved [text], from the PC's project index. Blocking, with short timeouts:
      * it runs on the editor's completion thread and an answer that comes late is useless.
      */
-    fun completeBlocking(path: String, text: String, line: Int, col: Int): Pair<String, List<Completion>>? {
+    fun completeBlocking(path: String, text: String, line: Int, col: Int): Pair<String, List<Completion>>? =
+        completeBlocking(CodePlace.Project(path), text, line, col, null)
+
+    /** Completion at a cursor for a project file or a learn exercise (REMOTE.md, Editing); [started] gets the connection so it can be aborted. */
+    fun completeBlocking(place: CodePlace, text: String, line: Int, col: Int, started: ((java.net.HttpURLConnection) -> Unit)?): Pair<String, List<Completion>>? {
         val h = http() ?: return null
-        val conn = h.open("/v1/complete", "POST", connectTimeout = 1200, readTimeout = 1500)
+        val conn = h.open("/v1/complete", "POST", connectTimeout = 1200, readTimeout = 2500)
+        started?.invoke(conn)
         return try {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            conn.outputStream.use { it.write(JSONObject().put("path", path).put("text", text).put("line", line).put("col", col).toString().toByteArray()) }
+            conn.outputStream.use { it.write(place.body(text, line, col).toString().toByteArray()) }
             if (conn.responseCode != 200) return null
             val result = Parse.result(JSONObject(conn.inputStream.use { it.readBytes().decodeToString() }))
             val data = result.data?.takeIf { result.ok } ?: return null
@@ -592,6 +597,32 @@ class Remote(private val context: Context) {
                     if (o.has("caret") && !o.isNull("caret")) o.optInt("caret") else null,
                     if (o.has("replace") && !o.isNull("replace")) o.optInt("replace") else null)
             }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * The PC's AI ghost text at a cursor (REMOTE.md, `/v1/complete/inline`): the text to insert, "" for none, or null
+     * when it isn't available (off on the PC, Ollama not running, offline). Blocks; [started] gets the connection, and
+     * disconnecting it cancels the request here and stops the model on the PC.
+     */
+    fun inlineBlocking(place: CodePlace, text: String, line: Int, col: Int, maxLines: Int?, started: (java.net.HttpURLConnection) -> Unit): String? {
+        val h = http() ?: return null
+        val conn = h.open("/v1/complete/inline", "POST", connectTimeout = 1500, readTimeout = 17_000)
+        started(conn)
+        return try {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body = place.body(text, line, col)
+            if (maxLines != null) body.put("maxLines", maxLines)
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (conn.responseCode != 200) return null
+            // The PC sends spaces while the model works; the JSON follows them.
+            val result = Parse.result(JSONObject(conn.inputStream.use { it.readBytes().decodeToString() }.trim()))
+            if (!result.ok) null else result.data?.optString("text") ?: ""
         } catch (_: Exception) {
             null
         } finally {

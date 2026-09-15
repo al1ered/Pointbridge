@@ -75,7 +75,11 @@ data class VerifyResult(val verdict: String, val summary: String, val feedback: 
 
 data class LessonProgress(val read: Boolean, val at: Long)
 
-data class ExerciseProgress(val passed: Boolean, val attempts: Int, val at: Long, val files: List<ExerciseFile>, val via: String?, val feedback: String?, val verdict: String? = null)
+data class ExerciseProgress(
+    val passed: Boolean, val attempts: Int, val at: Long, val files: List<ExerciseFile>, val via: String?, val feedback: String?, val verdict: String? = null,
+    /** Written hints revealed so far, and the AI hints received (REMOTE.md, Learn, Progress). */
+    val hintsShown: Int = 0, val aiHints: List<String> = emptyList(),
+)
 
 data class LearnProgress(
     val started: Long,
@@ -168,7 +172,12 @@ object LearnParse {
             o.optLong("started"),
             map("lessons") { LessonProgress(it.optBoolean("read"), it.optLong("at")) },
             map("quizzes") { it.optBoolean("correct") },
-            map("exercises") { ExerciseProgress(it.optBoolean("passed"), it.optInt("attempts"), it.optLong("at"), files(it.optJSONArray("files")), it.str("via"), it.str("feedback"), it.str("verdict")) },
+            map("exercises") {
+                val hints = it.optJSONObject("hints")
+                val ai = hints?.optJSONArray("ai")
+                ExerciseProgress(it.optBoolean("passed"), it.optInt("attempts"), it.optLong("at"), files(it.optJSONArray("files")), it.str("via"), it.str("feedback"), it.str("verdict"),
+                    hints?.optInt("shown") ?: 0, if (ai == null) emptyList() else (0 until ai.length()).mapNotNull { i -> ai.optString(i).takeIf { s -> s.isNotBlank() } })
+            },
             units,
             streak?.optInt("days") ?: 0,
             streak?.str("last"),
@@ -219,6 +228,13 @@ object LearnPlan {
     }
 
     /** "Unit 3, 12 of 58 lessons" for the Settings row, or null before anything is known. */
+    /** Exercises passed and lessons done out of the course's totals, for the plan's progress bar. */
+    fun totals(course: LearnCourse, progress: LearnProgress): IntArray {
+        val exercises = course.units.flatMap { u -> u.lessons.flatMap { it.exercises } }.distinct()
+        val lessons = course.units.flatMap { it.lessons }
+        return intArrayOf(exercises.count { progress.passed(it) }, exercises.size, lessons.count { lessonDone(progress, it) }, lessons.size)
+    }
+
     fun summary(course: LearnCourse?, progress: LearnProgress?): String? {
         if (course == null || progress == null) return null
         val done = course.units.sumOf { u -> u.lessons.count { lessonDone(progress, it) } }
@@ -270,6 +286,15 @@ object LearnPlan {
                 val old = p.exercises[id]
                 val files = d.optJSONArray("files").let { a -> if (a == null) emptyList() else (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { ExerciseFile(it.optString("name"), it.optString("code")) } }
                 p = p.copy(exercises = p.exercises + (id to (old?.copy(files = files, at = now) ?: ExerciseProgress(false, 0, now, files, null, null))))
+            }
+        }
+        update.optJSONObject("hints")?.let { h ->
+            val id = h.optString("exercise")
+            if (id.isNotEmpty()) {
+                val old = p.exercises[id] ?: ExerciseProgress(false, 0, 0, emptyList(), null, null)
+                val shown = if (h.has("shown")) maxOf(old.hintsShown, h.optInt("shown")) else old.hintsShown
+                val ai = h.optJSONArray("ai")?.let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotBlank() } }?.takeIf { it.size >= old.aiHints.size } ?: old.aiHints
+                p = p.copy(exercises = p.exercises + (id to old.copy(hintsShown = shown, aiHints = ai)))
             }
         }
         return p

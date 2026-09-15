@@ -23,6 +23,8 @@ public class EditingTests {
                 saves(rig, root);
                 creates(rig, root);
                 completes(rig, root);
+                learnCompletes(rig);
+                inlineCompletes(rig, root);
             } finally {
                 Attachments.deleteTree(root);
             }
@@ -166,5 +168,72 @@ public class EditingTests {
         check(Json.list(r, "data", "items").stream().filter(o -> !"template".equals(Json.str(o, "kind"))).allMatch(o -> Json.at(o, "replace") == null), "ordinary items carry no replace");
         check(rig.post("/v1/complete", "{\"path\":\"../x.java\",\"text\":\"\",\"line\":0,\"col\":0}").statusCode() == 403, "complete path rules");
         check(rig.post("/v1/complete", "{\"path\":\"A.java\",\"text\":\"\",\"line\":0,\"col\":0,\"lang\":\"cobol\"}").statusCode() == 400, "unknown lang");
+    }
+
+    /** A learn exercise completes against its own files and the JDK only: nothing from the open project leaks in. */
+    static void learnCompletes(RemoteTests.Rig rig) throws Exception {
+        Completion.JdkIndex.buildNow();
+        String helper = "public class Helper {\n    static int twice(int x) { return x * 2; }\n    static String shout(String s) { return s.toUpperCase(); }\n}\n";
+        String main = "public class Main {\n    public static void main(String[] args) {\n        Helper.\n    }\n}\n";
+        String files = "[{\"name\":\"Main.java\",\"code\":" + Conversations.quote(main) + "},{\"name\":\"Helper.java\",\"code\":" + Conversations.quote(helper) + "}]";
+        Map<String, Object> members = rig.json(rig.post("/v1/complete", "{\"context\":\"learn\",\"path\":\"Main.java\",\"files\":" + files + ",\"text\":" + Conversations.quote(main) + ",\"line\":2,\"col\":15}"));
+        List<String> labels = Json.list(members, "data", "items").stream().map(o -> Json.str(o, "label")).toList();
+        check(labels.stream().anyMatch(l -> l.startsWith("twice")) && labels.stream().anyMatch(l -> l.startsWith("shout")), "the exercise's other file: " + labels);
+        String typing = "public class Main {\n    public static void main(String[] args) {\n        Pla\n    }\n}\n";
+        Map<String, Object> learn = rig.json(rig.post("/v1/complete", "{\"context\":\"learn\",\"path\":\"Main.java\",\"text\":" + Conversations.quote(typing) + ",\"line\":2,\"col\":11}"));
+        check(Json.list(learn, "data", "items").stream().noneMatch(o -> "Player".equals(Json.str(o, "label"))), "no project types in an exercise: " + learn);
+        Map<String, Object> project = rig.json(rig.post("/v1/complete", "{\"path\":\"src/main/java/demo/Game.java\",\"text\":" + Conversations.quote(typing) + ",\"line\":2,\"col\":11}"));
+        check(Json.list(project, "data", "items").stream().anyMatch(o -> "Player".equals(Json.str(o, "label"))), "the same text in the project does see them");
+        String jdk = "public class Main {\n    public static void main(String[] args) {\n        StringBu\n    }\n}\n";
+        Map<String, Object> jdkItems = rig.json(rig.post("/v1/complete", "{\"context\":\"learn\",\"path\":\"Main.java\",\"text\":" + Conversations.quote(jdk) + ",\"line\":2,\"col\":16}"));
+        check(Json.list(jdkItems, "data", "items").stream().anyMatch(o -> "StringBuilder".equals(Json.str(o, "label"))), "JDK classes in an exercise: " + jdkItems);
+        String sout = "public class Main {\n    public static void main(String[] args) {\n        sout\n    }\n}\n";
+        Map<String, Object> templates = rig.json(rig.post("/v1/complete", "{\"context\":\"learn\",\"path\":\"Main.java\",\"text\":" + Conversations.quote(sout) + ",\"line\":2,\"col\":12}"));
+        check(Json.list(templates, "data", "items").stream().anyMatch(o -> "sout".equals(Json.str(o, "label")) && "template".equals(Json.str(o, "kind"))), "templates in an exercise");
+        check(rig.post("/v1/complete", "{\"context\":\"learn\",\"path\":\"../Main.java\",\"text\":\"\",\"line\":0,\"col\":0}").statusCode() == 400, "a learn path is a bare file name");
+    }
+
+    /** /v1/complete/inline: the model's answer shaped like the desktop's, the PC's switch respected, and a phone that gives up stops the model. */
+    static void inlineCompletes(RemoteTests.Rig rig, Path root) throws Exception {
+        java.util.concurrent.atomic.AtomicInteger cancels = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<InlineCompletion.Request> asked = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicLong delay = new java.util.concurrent.atomic.AtomicLong(300);
+        rig.server.inlineTransport = (request, partial, done, failed) -> {
+            asked.set(request);
+            InlineCompletion.Call call = new InlineCompletion.Call();
+            long until = System.currentTimeMillis() + delay.get();
+            Thread.ofVirtual().start(() -> {
+                while (System.currentTimeMillis() < until) {
+                    if (call.cancelled()) { cancels.incrementAndGet(); return; }
+                    try { Thread.sleep(20); } catch (InterruptedException ignored) { return; }
+                }
+                if (!call.cancelled()) done.accept("return a + b;\n    }\n}");
+            });
+            return call;
+        };
+        String text = "public class Main {\n    static int add(int a, int b) {\n        \n    }\n}\n";
+        String body = "{\"context\":\"learn\",\"path\":\"Main.java\",\"text\":" + Conversations.quote(text) + ",\"line\":2,\"col\":8}";
+        var answer = rig.post("/v1/complete/inline", body);
+        Map<String, Object> r = rig.json(answer);
+        check(answer.statusCode() == 200 && Boolean.TRUE.equals(r.get("ok")), "inline ok: " + answer.body());
+        check("return a + b;".equals(Json.str(r, "data", "text")), "shaped to the block, closers cut: " + r);
+        check(asked.get() != null && asked.get().prefix().contains("static int add(int a, int b)") && asked.get().prefix().contains("Path: Main.java"), "the request carries the code and the file name");
+        // A phone that gives up: the connection closes, the next keep-alive write fails and the model is stopped.
+        delay.set(5000);
+        int before = cancels.get();
+        java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient();
+        var pending = client.sendAsync(java.net.http.HttpRequest.newBuilder(java.net.URI.create(rig.base + "/v1/complete/inline"))
+                .header("Authorization", "Bearer " + RemoteTests.TOKEN).POST(java.net.http.HttpRequest.BodyPublishers.ofString(body)).build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+        Thread.sleep(400);
+        pending.cancel(true);
+        client.shutdownNow();
+        long until = System.currentTimeMillis() + 3000;
+        while (cancels.get() == before && System.currentTimeMillis() < until) Thread.sleep(50);
+        check(cancels.get() > before, "a closed connection cancels the model's stream");
+        rig.ui(() -> { rig.app.aiCompletion = false; return null; });
+        Map<String, Object> off = rig.json(rig.post("/v1/complete/inline", body));
+        check(Boolean.FALSE.equals(off.get("ok")) && Json.str(off, "error").contains("off"), "the PC's switch is respected: " + off);
+        rig.ui(() -> { rig.app.aiCompletion = true; return null; });
+        rig.server.inlineTransport = null;
     }
 }

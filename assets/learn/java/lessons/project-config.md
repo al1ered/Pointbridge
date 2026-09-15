@@ -1,7 +1,8 @@
 ---
 title: A tiny config format and its parser
-minutes: 10
-exercises: project-parse-config, project-write-config
+minutes: 14
+exercises: project-key-value, project-parse-config, project-write-config
+teaches: config-parsing
 ---
 JSON is great for machines, but a small `key = value` format is easy for players to edit by hand. Writing its parser is a good exercise in careful string handling and **good error messages**.
 

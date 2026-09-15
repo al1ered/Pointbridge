@@ -1,7 +1,8 @@
 ---
 title: synchronized, volatile and atomics
-minutes: 10
-exercises: threads-cooldown
+minutes: 14
+exercises: threads-chat-log, threads-cooldown
+teaches: synchronized-volatile
 ---
 ### synchronized
 A `synchronized` block lets only one thread at a time run code guarded by the same **lock object**. Every access to the shared state — reads too — must hold the lock.

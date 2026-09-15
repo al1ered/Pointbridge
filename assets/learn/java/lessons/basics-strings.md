@@ -1,7 +1,8 @@
 ---
 title: Strings and StringBuilder
-minutes: 10
+minutes: 14
 exercises: basics-coords, basics-progress-bar
+teaches: new-objects, string-equals, string-format, string-methods, stringbuilder
 ---
 A `String` is **immutable**: methods like `toUpperCase()` or `replace()` return a new string and leave the original alone. That makes strings safe to share, and it's why building text in a loop with `+=` creates a pile of garbage.
 
@@ -16,7 +17,9 @@ boolean equal = a.equals(b);   // true
 ```
 
 ### Everyday methods
-`length()`, `charAt(i)`, `substring(start, end)` (end exclusive), `indexOf`, `contains`, `startsWith`, `split(",")`, `strip()` (trims whitespace), `isBlank()`, `toLowerCase()`, `String.join(", ", parts)` and `"%d/%d".formatted(hp, max)`.
+`length()`, `charAt(i)`, `substring(start, end)` (end exclusive), `indexOf`, `contains`, `startsWith`, `split(",")`, `strip()` (trims whitespace), `isBlank()`, `toLowerCase()`, `isEmpty()`, `trim()`, `endsWith`, `lastIndexOf`, `replace`, `repeat(n)`, `toLowerCase()`, `String.join(", ", parts)` and `"%d/%d".formatted(hp, max)`.
+
+In a format string, `%d` stands for a whole number, `%s` for any value, `%.1f` for a decimal with one digit after the point and `%02X` for a two-digit hex number. `"X: %.1f".formatted(12.345)` gives `X: 12.3`, and `String.format("%d/%d", 5, 20)` does the same as `.formatted`.
 
 ### StringBuilder
 When you build text piece by piece, use one `StringBuilder` and call `toString()` at the end.

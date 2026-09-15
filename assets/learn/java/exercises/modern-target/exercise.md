@@ -1,7 +1,8 @@
 ---
 title: A validated target record
 lesson: modern-records
-minutes: 8
+minutes: 12
+needs: access-modifiers, boolean-logic, if-else, new-objects, primitive-types, records, string-concat, string-methods, throw-illegal-argument
 ---
 @@prompt
 Write the record `Target(String name, double health, double distance)` in `Target.java`:
@@ -9,6 +10,8 @@ Write the record `Target(String name, double health, double distance)` in `Targe
 - A compact constructor that throws `IllegalArgumentException` when `name` is `null` or blank, or `health` or `distance` is negative.
 - `boolean inRange(double range)` — `true` when `distance` is at most `range`.
 - `Target withHealth(double health)` — a copy with a different health (validated too).
+
+You'll need `isBlank` (see *Compact constructors validate*).
 @@checks
 components: accessors return the values
 validation: blank names and negative numbers throw

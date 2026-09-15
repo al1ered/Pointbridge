@@ -1,7 +1,8 @@
 ---
 title: Type erasure and its consequences
-minutes: 9
-exercises: generics-registry, generics-stack
+minutes: 13
+exercises: generics-first-of-type, generics-registry, generics-stack
+teaches: class-tokens
 ---
 Generics exist at **compile time**. The compiler checks your types, inserts casts, and then **erases** the type arguments: at runtime a `List<String>` and a `List<Integer>` are the same class, `ArrayList`.
 
@@ -26,7 +27,7 @@ public class TypedRegistry {
 }
 ```
 
-`type.cast` throws a clear `ClassCastException` if something wrong got in, instead of a confusing one later.
+`type.cast` throws a clear `ClassCastException` if something wrong got in, instead of a confusing one later. Its partner `type.isInstance(obj)` is the runtime version of `obj instanceof T`, which you can't write because `T` is erased.
 
 ### Arrays of a generic type
 Generic collections back onto `Object[]` internally and cast on the way out. Writing your own generic container, you do the same: store `Object[]`, cast to `T` in `get`, and keep that cast in one place.

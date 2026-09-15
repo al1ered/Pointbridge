@@ -1,7 +1,8 @@
 ---
 title: equals, hashCode and toString
-minutes: 10
-exercises: classes-blockpos, classes-equality-fix
+minutes: 14
+exercises: classes-level-equals, classes-blockpos, classes-equality-fix
+teaches: equals-hashcode, instanceof-pattern, objects-helpers, override
 ---
 Every class inherits `equals`, `hashCode` and `toString` from `Object`. The defaults compare **identity** (same object) and print a type name with a hash. For value-like classes you override them.
 

@@ -10,8 +10,8 @@
       "lessons": [
         "basics-types",
         "basics-flow",
-        "basics-methods",
         "basics-arrays",
+        "basics-methods",
         "basics-strings"
       ]
     },
@@ -83,8 +83,8 @@
       "level": "core",
       "lessons": [
         "fp-lambdas",
-        "fp-method-refs",
         "fp-streams",
+        "fp-method-refs",
         "fp-hot-loops"
       ]
     },

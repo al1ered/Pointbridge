@@ -1,7 +1,8 @@
 ---
 title: Remove dead entities
 lesson: collections-lists
-minutes: 7
+minutes: 12
+needs: boolean-logic, collections-basics, for-each, lambda-basics, list-api, new-objects, program-structure, static-methods
 ---
 @@prompt
 `Entity.java` (given) is `record Entity(String name, double health)`. In `Main.java` write:
@@ -16,5 +17,7 @@ names: names are listed in order
 `entities.removeIf(e -> e.health() <= 0);` removes in place without an iterator error.
 @@hint
 For `names`, create a new `ArrayList` and add each `e.name()`.
+@@hint
+`entities.removeIf(e -> e.health() <= 0);` and `List<String> names = new ArrayList<>(); for (Entity e : entities) names.add(e.name()); return names;`
 @@explanation
 `removeIf` uses the list's own safe removal and keeps the survivors in order. Building `names` into a fresh list leaves the input untouched.

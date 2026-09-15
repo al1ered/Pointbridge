@@ -95,7 +95,7 @@ class LearnState(app: PointbridgeApp, private val scope: CoroutineScope) {
     fun update(change: JSONObject) {
         if (change.optBoolean("reset")) {
             val e = sp.edit()
-            sp.all.keys.filter { it.startsWith("quiz-") || it.startsWith("draft-") }.forEach(e::remove)
+            sp.all.keys.filter { it.startsWith("quiz-") || it.startsWith("draft-") || it.startsWith("hints-") }.forEach(e::remove)
             e.apply()
             scroll.clear()
         }
@@ -134,6 +134,29 @@ class LearnState(app: PointbridgeApp, private val scope: CoroutineScope) {
     }
 
     fun clearDraft(exercise: String) { sp.edit().remove("draft-$exercise").apply() }
+
+    // ── Hints: how far the user got, so reopening shows them all at once ──
+
+    /** Written hints revealed and AI hints received for [exercise]: the PC's record merged with this phone's. */
+    fun hints(exercise: String): Pair<Int, List<String>> {
+        val saved = progress?.exercises?.get(exercise)
+        val local = sp.getString("hints-$exercise", null)?.let { raw ->
+            runCatching {
+                val o = JSONObject(raw)
+                val a = o.optJSONArray("ai")
+                o.optInt("shown") to (if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) })
+            }.getOrNull()
+        }
+        val shown = maxOf(saved?.hintsShown ?: 0, local?.first ?: 0)
+        val ai = listOfNotNull(saved?.aiHints, local?.second).maxByOrNull { it.size } ?: emptyList()
+        return shown to ai
+    }
+
+    fun saveHints(exercise: String, shown: Int, ai: List<String>) {
+        val json = JSONObject().put("shown", shown).put("ai", org.json.JSONArray(ai))
+        sp.edit().putString("hints-$exercise", json.toString()).apply()
+        update(JSONObject().put("hints", JSONObject().put("exercise", exercise).put("shown", shown).put("ai", org.json.JSONArray(ai))))
+    }
 
     /** The option last chosen in a quiz on this phone (the PC only keeps right or wrong), or null. */
     fun quizChoice(id: String): Int? = sp.getInt("quiz-$id", -1).takeIf { it >= 0 }

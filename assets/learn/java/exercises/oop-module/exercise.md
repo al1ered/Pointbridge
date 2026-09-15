@@ -1,7 +1,8 @@
 ---
 title: A module base class
 lesson: oop-abstract
-minutes: 9
+minutes: 15
+needs: access-modifiers, boolean-logic, classes-objects, compound-assignment, final-fields, if-else, inheritance, override, primitive-types, this-keyword
 ---
 @@prompt
 Write the abstract class `Module` in `Module.java`:

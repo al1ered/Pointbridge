@@ -1,7 +1,8 @@
 ---
 title: Files with java.nio.file
-minutes: 10
-exercises: project-atomic-save, project-log-tail
+minutes: 14
+exercises: project-count-lines, project-atomic-save, project-log-tail
+teaches: nio-files
 ---
 `java.nio.file` is the modern file API: `Path` names a location, `Files` does the work.
 
@@ -35,6 +36,12 @@ Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.A
 ```
 
 Readers then always see either the old file or the new one. Some file systems don't support atomic moves (`AtomicMoveNotSupportedException`); fall back to a normal replacing move there.
+
+### Helpers for the exercises
+- `path.toAbsolutePath().getParent()` is the folder a file lives in.
+- `Files.createTempFile(folder, "save-", ".tmp")` makes a new empty file with a unique name in that folder.
+- `Files.deleteIfExists(path)` removes a file and doesn't complain when it's already gone.
+- `list.subList(from, to)` is a view of part of a list: `lines.subList(lines.size() - 10, lines.size())` is the last ten lines.
 
 :::modding
 Config corruption after a crash is one of the most common "all my settings reset" bug reports. Atomic saves fix it for the price of three lines.

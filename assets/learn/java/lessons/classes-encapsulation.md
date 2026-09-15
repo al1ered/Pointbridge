@@ -1,7 +1,8 @@
 ---
 title: Encapsulation and invariants
-minutes: 9
-exercises: classes-health, classes-stack
+minutes: 13
+exercises: classes-mana, classes-health, classes-stack
+teaches: constants, throw-illegal-argument
 ---
 An **invariant** is a rule that must always hold for an object: health is never above its maximum, a stack never holds more than 64 items. Encapsulation is how you keep invariants true — by making fields `private` and changing them only through methods that check the rules.
 
@@ -25,7 +26,9 @@ public class Health {
 ```
 
 ### Fail fast on bad input
-When a caller passes something meaningless (negative damage, a null name), throw `IllegalArgumentException` straight away with a message that says what was wrong. A bug that fails at the call site takes minutes to fix; a bad value discovered three systems later takes hours.
+When a caller passes something meaningless (negative damage, a null name), throw `IllegalArgumentException` straight away with a message that says what was wrong. When the arguments are fine but the object is in the wrong state for the call — using an item that's already used up — throw `IllegalStateException` instead. A bug that fails at the call site takes minutes to fix; a bad value discovered three systems later takes hours.
+
+A limit every object shares, like the stack size, is a constant: `static final int MAX = 64;` (the next lesson explains `static`).
 
 ### Getters aren't automatic
 Don't generate a setter for every field. Expose what callers need (`current()`, `isDead()`), and give them *operations* (`damage`, `heal`) instead of raw setters — then the class decides what's valid.

@@ -1,7 +1,8 @@
 ---
 title: An item stack that respects its limit
 lesson: classes-encapsulation
-minutes: 9
+minutes: 15
+needs: access-modifiers, boolean-logic, classes-objects, compound-assignment, constants, final-fields, if-else, math-helpers, new-objects, primitive-types, string-concat, this-keyword, throw-illegal-argument
 ---
 @@prompt
 Write `ItemStack` in `ItemStack.java`. A stack holds up to **64** of one item.
@@ -10,6 +11,8 @@ Write `ItemStack` in `ItemStack.java`. A stack holds up to **64** of one item.
 - `String item()` and `int count()`.
 - `int add(int amount)` — adds as many as fit (up to 64) and **returns how many didn't fit**. `amount` below `0` throws `IllegalArgumentException`.
 - `boolean take(int amount)` — removes `amount` if the stack has at least that many and returns `true`; otherwise changes nothing and returns `false`.
+
+You'll need constants with static final (see *Fail fast on bad input*).
 @@checks
 valid stacks: item and count are stored
 rejects bad counts: counts outside 1..64 throw

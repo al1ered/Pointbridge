@@ -1,7 +1,8 @@
 ---
 title: Inheritance vs composition
-minutes: 9
-exercises: oop-counting
+minutes: 13
+exercises: oop-backpack, oop-counting
+teaches: composition
 ---
 Inheritance says "is a": a `Sprint` *is a* `Module`. It's powerful and it's also the tightest coupling in Java — a subclass depends on the parent's *implementation*, not just its contract.
 

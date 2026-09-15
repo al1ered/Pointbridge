@@ -1,7 +1,8 @@
 ---
 title: An event bus with priorities and cancellation
 lesson: project-events
-minutes: 12
+minutes: 20
+needs: access-modifiers, boolean-logic, break-continue, class-tokens, classes-objects, collections-basics, comparators, compound-assignment, final-fields, for-each, functional-interfaces, generic-methods, if-else, instanceof-pattern, lambda-basics, new-objects, primitive-types, records, threads, unknown-wildcard, wildcards
 ---
 @@prompt
 `Cancellable.java` (given) declares `boolean isCancelled()` and `void cancel()`.
@@ -11,6 +12,8 @@ Write `EventBus` in `EventBus.java`:
 - `<E> Runnable subscribe(Class<E> type, int priority, Consumer<? super E> handler)` — returns a `Runnable` that unsubscribes this handler (calling it again does nothing).
 - `<E> E post(E event)` — calls every handler whose `type` the event is an instance of (so superclasses and interfaces match), **highest priority first**, equal priorities in subscription order. If the event is `Cancellable` and gets cancelled, the remaining handlers are skipped. Returns the event.
 - Subscribing or unsubscribing during a `post` only affects later posts.
+
+You'll need `thenComparingLong` (see *Helpers for the bus*).
 @@checks
 delivers by type: handlers receive events of their type and subtypes only
 priority order: higher priority runs first and ties keep subscription order

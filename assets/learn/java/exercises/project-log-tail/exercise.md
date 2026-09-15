@@ -1,13 +1,16 @@
 ---
 title: Read the end of a log
 lesson: project-files
-minutes: 8
+minutes: 12
+needs: boolean-logic, collections-basics, exceptions, if-else, immutability, lambda-basics, math-helpers, nio-files, primitive-types, program-structure, static-methods, streams, string-case, string-methods, try-with-resources
 ---
 @@prompt
 In `Main.java` write:
 
 - `static List<String> tail(Path file, int n) throws IOException` — the last `n` lines of the file, in order. Fewer lines than `n` gives all of them; `n <= 0` or a missing file gives an empty list. A trailing newline at the end of the file doesn't count as an extra empty line.
 - `static long countMatching(Path file, String word) throws IOException` — how many lines contain `word`, ignoring case. Read the file with `Files.lines` and close it properly. A missing file gives `0`.
+
+You'll need `subList` and `Files.lines` (see *Helpers for the exercises* and *Streams of lines*).
 @@checks
 last lines: the last n lines come back in order
 short files and edge cases: fewer lines, n of 0 and missing files are handled

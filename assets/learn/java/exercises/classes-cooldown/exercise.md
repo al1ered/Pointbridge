@@ -1,7 +1,8 @@
 ---
 title: A cooldown timer
 lesson: classes-basics
-minutes: 8
+minutes: 12
+needs: access-modifiers, boolean-logic, classes-objects, compound-assignment, final-fields, if-else, primitive-types, this-keyword
 ---
 @@prompt
 Write the `Cooldown` class in `Cooldown.java` for abilities that can only be used every few ticks:
@@ -21,5 +22,7 @@ extra ticks are harmless: ticking while ready doesn't bank time
 Keep a field with the ticks left. `ready()` is true when it's `0`.
 @@hint
 `trigger()` sets the ticks left to the full length; `tick()` lowers it by one, but not below `0`.
+@@hint
+`ready()` is `return remaining == 0;`, `trigger()` is `remaining = ticks;`, and `tick()` is `if (remaining > 0) remaining--;`
 @@explanation
 One counter models the whole thing: `trigger` sets it to the duration, `tick` counts down and stops at zero, and `ready` checks for zero. Clamping at zero stops idle ticks from building up credit.

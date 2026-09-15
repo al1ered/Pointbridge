@@ -1,7 +1,7 @@
 ---
 title: Capstone 1: typed settings
-minutes: 10
-exercises: project-settings
+minutes: 14
+exercises: project-parse-bool, project-settings
 ---
 The rest of this unit builds a small module system like the one in a client mod, in plain Java. First: **settings** — the values a module exposes to the ClickGui and saves to disk.
 
@@ -29,6 +29,9 @@ Validation happens in `set`, and `deserialize` goes through `set`. Then a hand-e
 
 ### Snapping floating point
 `min + Math.round((value - min) / step) * step` snaps, but floating point can give `2.5000000000000004`. That's fine for storage; compare with a tolerance and format for display.
+
+### Values to and from text
+`Boolean.toString(true)` and `Double.toString(0.5)` turn values into text (like `String.valueOf`), and `Double.parseDouble` reads them back. `Double.isNaN(x)` checks for "not a number", the value you get from `0.0 / 0.0`, which compares unequal even to itself.
 
 :::modding
 This is the shape of nilmod's settings: the ClickGui draws a toggle, a slider or a mode button per setting type, and the config system only ever calls `serialize` and `deserialize`.

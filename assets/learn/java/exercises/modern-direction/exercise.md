@@ -1,7 +1,8 @@
 ---
 title: Directions that know how to turn
 lesson: modern-enums
-minutes: 7
+minutes: 12
+needs: access-modifiers, arithmetic, arrays, boolean-logic, enums, final-fields, for-each, if-else, primitive-types, static-methods, this-keyword
 ---
 @@prompt
 Finish `Direction.java`. The constants `NORTH`, `EAST`, `SOUTH`, `WEST` each have a step `dx` and `dz` (`NORTH` is `0, -1`, `EAST` is `1, 0`, `SOUTH` is `0, 1`, `WEST` is `-1, 0`). Add:

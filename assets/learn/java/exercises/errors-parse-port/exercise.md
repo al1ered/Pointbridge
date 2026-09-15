@@ -1,7 +1,8 @@
 ---
 title: Parse a port number
 lesson: errors-basics
-minutes: 8
+minutes: 12
+needs: boolean-logic, if-else, new-objects, parse-numbers, primitive-types, program-structure, static-methods, string-concat, string-methods, throw-illegal-argument, try-catch-basics
 ---
 @@prompt
 Write `static int parsePort(String text)` in `Main.java`:

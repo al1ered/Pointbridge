@@ -199,4 +199,21 @@ class LearnTest {
         assertTrue(LearnPlan.merge(passed, JSONObject("""{"draft":{"exercise":"e1","files":[]}}""")).passed("e1"))
         assertEquals(LearnProgress.EMPTY, LearnPlan.merge(p, JSONObject("""{"reset":true}""")))
     }
+
+    @Test
+    fun hintsAreParsedAndOnlyEverGrow() {
+        val parsed = progress("""{"exercises":{"e1":{"passed":false,"attempts":1,"at":5,"files":[],"hints":{"shown":2,"ai":["Look at the loop bound.",""]}}}}""")
+        assertEquals(2, parsed.exercises["e1"]?.hintsShown)
+        assertEquals(listOf("Look at the loop bound."), parsed.exercises["e1"]?.aiHints)
+        assertEquals(0, progress("""{"exercises":{"e2":{"passed":true}}}""").exercises["e2"]?.hintsShown)
+
+        var p = LearnPlan.merge(parsed, JSONObject("""{"hints":{"exercise":"e1","shown":1}}"""))
+        assertEquals("a smaller count never hides hints already read", 2, p.exercises["e1"]?.hintsShown)
+        p = LearnPlan.merge(p, JSONObject("""{"hints":{"exercise":"e1","shown":3,"ai":["Look at the loop bound.","Try <= instead of <."]}}"""))
+        assertEquals(3, p.exercises["e1"]?.hintsShown)
+        assertEquals(2, p.exercises["e1"]?.aiHints?.size)
+        p = LearnPlan.merge(p, JSONObject("""{"hints":{"exercise":"e3","shown":1}}"""))
+        assertEquals("an exercise not seen before gets an entry", 1, p.exercises["e3"]?.hintsShown)
+        assertFalse(p.passed("e3"))
+    }
 }

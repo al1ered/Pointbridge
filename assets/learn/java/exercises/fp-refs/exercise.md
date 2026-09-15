@@ -1,7 +1,8 @@
 ---
 title: Tidy up with method references
 lesson: fp-method-refs
-minutes: 6
+minutes: 10
+needs: boolean-logic, collections-basics, lambda-basics, program-structure, static-methods, streams
 ---
 @@prompt
 In `Main.java` write these three small methods (method references are a natural fit, but any correct code passes):

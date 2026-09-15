@@ -1,7 +1,8 @@
 ---
 title: Health with rules
 lesson: classes-encapsulation
-minutes: 8
+minutes: 12
+needs: access-modifiers, boolean-logic, classes-objects, final-fields, if-else, math-helpers, new-objects, primitive-types, string-concat, this-keyword, throw-illegal-argument
 ---
 @@prompt
 Write `Health` in `Health.java`:
@@ -11,6 +12,8 @@ Write `Health` in `Health.java`:
 - `void damage(int amount)` — lowers health, never below `0`. A negative `amount` throws `IllegalArgumentException`.
 - `void heal(int amount)` — raises health, never above `max`. A negative `amount` throws `IllegalArgumentException`.
 - `boolean isDead()` — `true` at `0`.
+
+You'll need throwing IllegalArgumentException and IllegalStateException (see *Fail fast on bad input*).
 @@checks
 starts full: current equals max after construction
 damage and heal: amounts are applied

@@ -1,7 +1,8 @@
 ---
 title: Damage by difficulty
 lesson: basics-flow
-minutes: 7
+minutes: 12
+needs: primitive-types, println, program-structure, static-methods, string-case, switch-expression
 ---
 @@prompt
 Write `static double damageMultiplier(String difficulty)` in `Main.java` using a `switch`:
@@ -13,6 +14,8 @@ Write `static double damageMultiplier(String difficulty)` in `Main.java` using a
 - anything else → `1.0`
 
 Letter case must not matter: `"HARD"` and `"Hard"` count as `"hard"`.
+
+You'll need toLowerCase and equalsIgnoreCase and switch expressions with arrows (see *Comparing text* and *Switch expressions*).
 @@checks
 known difficulties: each of the four names gives its multiplier
 any letter case: upper and mixed case work too

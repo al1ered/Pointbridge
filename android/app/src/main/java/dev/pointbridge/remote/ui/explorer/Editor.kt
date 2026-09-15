@@ -1,26 +1,14 @@
 package dev.pointbridge.remote.ui.explorer
 
 import android.content.Context
-import android.graphics.Typeface
-import android.os.Bundle
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.res.ResourcesCompat
 import dev.pointbridge.remote.R
-import dev.pointbridge.remote.net.Completion
 import dev.pointbridge.remote.net.Remote
 import dev.pointbridge.remote.ui.theme.Palette
 import io.github.rosemoe.sora.lang.EmptyLanguage
 import io.github.rosemoe.sora.lang.Language
-import io.github.rosemoe.sora.lang.completion.CompletionHelper
-import io.github.rosemoe.sora.lang.completion.CompletionItem
-import io.github.rosemoe.sora.lang.completion.CompletionPublisher
 import io.github.rosemoe.sora.langs.textmate.TextMateColorScheme
 import io.github.rosemoe.sora.langs.textmate.TextMateLanguage
 import io.github.rosemoe.sora.langs.textmate.registry.FileProviderRegistry
@@ -28,17 +16,9 @@ import io.github.rosemoe.sora.langs.textmate.registry.GrammarRegistry
 import io.github.rosemoe.sora.langs.textmate.registry.ThemeRegistry
 import io.github.rosemoe.sora.langs.textmate.registry.model.ThemeModel
 import io.github.rosemoe.sora.langs.textmate.registry.provider.AssetsFileResolver
-import io.github.rosemoe.sora.text.CharPosition
-import io.github.rosemoe.sora.text.Content
-import io.github.rosemoe.sora.text.ContentReference
-import io.github.rosemoe.sora.util.MyCharacter
-import io.github.rosemoe.sora.widget.CodeEditor
 import io.github.rosemoe.sora.widget.component.EditorAutoCompletion
-import io.github.rosemoe.sora.widget.component.EditorCompletionAdapter
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
-import org.eclipse.tm4e.core.grammar.IGrammar
 import org.eclipse.tm4e.core.registry.IThemeSource
-import org.eclipse.tm4e.languageconfiguration.internal.model.LanguageConfiguration
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -172,126 +152,28 @@ object EditorSupport {
         return scheme
     }
 
-    /** A TextMate language with the PC's project-aware completion, or plain text. */
-    fun language(path: String, remote: Remote): Language {
+    /** A TextMate language for the file, or plain text. Completion is the phone's own list (EditorAssist), not Sora's. */
+    fun language(path: String): Language {
         val scope = scope(path) ?: return EmptyLanguage()
         val registry = GrammarRegistry.getInstance()
         val grammar = registry.findGrammar(scope) ?: return EmptyLanguage()
-        return CodeLanguage(grammar, registry.findLanguageConfiguration(grammar.scopeName), registry, ThemeRegistry.getInstance(), path, remote)
+        return TextMateLanguage.create(scope, registry, ThemeRegistry.getInstance(), false)
     }
 }
 
-/**
- * Completion asks the PC first (project symbols, members, imports); when it doesn't answer in time, the
- * identifiers of this file and the keywords stand in.
- */
-class CodeLanguage(
-    grammar: IGrammar, configuration: LanguageConfiguration?, grammars: GrammarRegistry, themes: ThemeRegistry,
-    private val path: String, private val remote: Remote,
-) : TextMateLanguage(grammar, configuration, grammars, themes, true) {
-
-    override fun requireAutoComplete(content: ContentReference, position: CharPosition, publisher: CompletionPublisher, extraArguments: Bundle) {
-        // Typing fast restarts completion on every key; wait a moment so only the last request reaches the PC.
-        try { Thread.sleep(90) } catch (_: InterruptedException) { return }
-        CompletionHelper.checkCancelled()
-        val text = snapshot(content)
-        val answer = if (text != null) remote.completeBlocking(path, text, position.line, position.column) else null
-        CompletionHelper.checkCancelled()
-        if (answer == null || answer.second.isEmpty()) {
-            super.requireAutoComplete(content, position, publisher, extraArguments)
-            return
-        }
-        val (prefix, items) = answer
-        val typed = CompletionHelper.computePrefix(content, position, MyCharacter::isJavaIdentifierPart)
-        // The PC ranks; keep its order.
-        publisher.setComparator(null)
-        publisher.addItems(items.map { PcCompletion(it, it.replace ?: if (prefix.isNotEmpty()) prefix.length else typed.length, path) })
-    }
-
-    /** The buffer as text for the PC, or null when it's too big to send on every keystroke. */
-    private fun snapshot(content: ContentReference): String? {
-        val lines = content.lineCount
-        val out = StringBuilder()
-        for (i in 0 until lines) {
-            if (i > 0) out.append('\n')
-            out.append(content.getLine(i))
-            if (out.length > 1_000_000) return null
-        }
-        return out.toString()
-    }
-}
-
-/** One of the PC's suggestions: replaces the typed prefix and adds its import when the file lacks it. */
-class PcCompletion(val item: Completion, typed: Int, private val path: String) : CompletionItem(item.label, item.detail) {
-    init {
-        kind = null
-        prefixLength = typed
-    }
-
-    override fun performCompletion(editor: CodeEditor, text: Content, line: Int, column: Int) {
-        val start = (column - prefixLength).coerceAtLeast(0)
-        if (column > start) text.delete(line, start, line, column)
-        text.insert(line, start, item.insert)
-        // The PC says where the caret goes, e.g. inside the call's parentheses (a template's text may span lines).
-        item.caret?.let {
-            val at = it.coerceIn(0, item.insert.length)
-            val before = item.insert.substring(0, at)
-            val breaks = before.count { c -> c == '\n' }
-            editor.setSelection(line + breaks, if (breaks == 0) start + at else at - before.lastIndexOf('\n') - 1)
-        }
-        val import = item.import ?: return
-        val kotlin = path.endsWith(".kt") || path.endsWith(".kts")
-        val statement = "import $import" + if (kotlin) "" else ";"
-        var after = -1
-        for (i in 0 until text.lineCount) {
-            val l = text.getLineString(i).trim()
-            if (l == statement || l == "import $import") return
-            if (l.startsWith("package ") || l.startsWith("import ")) after = i
-            else if (l.isNotEmpty() && !l.startsWith("//") && !l.startsWith("/*") && !l.startsWith("*") && after >= 0 && i > after + 1) break
-        }
-        text.insert(after + 1, 0, (if (after >= 0 && text.getLineString(after).trim().startsWith("package ")) "\n" else "") + statement + "\n")
-    }
-}
-
-/** Completion rows in the app's style: the label, then its type or container, and the kind in small print. No icons. */
-class FlatCompletionAdapter(private val p: Palette, private val mono: Typeface?) : EditorCompletionAdapter() {
-    override fun getItemHeight(): Int = (context.resources.displayMetrics.density * 40).toInt()
-
-    override fun getView(position: Int, convertView: View?, parent: ViewGroup, isCurrentCursorPosition: Boolean): View {
-        val row = (convertView as? LinearLayout) ?: LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val pad = (resources.displayMetrics.density * 12).toInt()
-            setPadding(pad, 0, pad, 0)
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, itemHeight)
-            addView(TextView(context).apply { typeface = mono; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(TextView(context).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(pad / 2, 0, 0, 0) })
-        }
-        val item = getItem(position)
-        val label = row.getChildAt(0) as TextView
-        val detail = row.getChildAt(1) as TextView
-        label.text = item.label
-        label.setTextColor(p.text.toArgb())
-        val kind = (item as? PcCompletion)?.item?.kind ?: item.kind?.name?.lowercase()
-        val desc = item.desc?.toString()?.takeIf { it.isNotBlank() }
-        detail.text = listOfNotNull(desc, kind?.takeIf { !it.equals(desc, ignoreCase = true) }).joinToString("  ")
-        detail.setTextColor(p.text3.toArgb())
-        row.setBackgroundColor(if (isCurrentCursorPosition) p.c(0xff2a2a2a).toArgb() else android.graphics.Color.TRANSPARENT)
-        return row
-    }
-}
-
-/** Creates and styles a Sora editor for [path]. */
-fun createEditor(context: Context, path: String, remote: Remote, p: Palette, textSizeSp: Float, wrap: Boolean): CodeEditor {
+/** Creates and styles a Sora editor for [path]; pair it with an [EditorAssist] for completion and ghost text. */
+@Suppress("UNUSED_PARAMETER")
+fun createEditor(context: Context, path: String, remote: Remote, p: Palette, textSizeSp: Float, wrap: Boolean): GhostCodeEditor {
     EditorSupport.init(context)
     EditorSupport.applyTheme(p)
     val mono = ResourcesCompat.getFont(context, R.font.jetbrains_mono)
-    return CodeEditor(context).apply {
+    return GhostCodeEditor(context).apply {
         typefaceText = mono
         typefaceLineNumber = mono
         setTextSize(textSizeSp)
         colorScheme = EditorSupport.colors(p)
-        setEditorLanguage(EditorSupport.language(path, remote))
+        ghostColors(p)
+        setEditorLanguage(EditorSupport.language(path))
         isLineNumberEnabled = true
         setDividerWidth(0f)
         setDividerMargin(context.resources.displayMetrics.density * 10)
@@ -300,6 +182,9 @@ fun createEditor(context: Context, path: String, remote: Remote, p: Palette, tex
         isWordwrap = wrap
         props.symbolPairAutoCompletion = true
         props.autoIndent = true
-        getComponent(EditorAutoCompletion::class.java).setAdapter(FlatCompletionAdapter(p, mono))
+        // The phone draws its own list inside the screen's layout, so Sora's floating window stays off.
+        getComponent(EditorAutoCompletion::class.java).isEnabled = false
+        // Whether the on-screen keyboard shows alongside a physical one is Android's setting to make, not the editor's.
+        isDisableSoftKbdIfHardKbdAvailable = false
     }
 }

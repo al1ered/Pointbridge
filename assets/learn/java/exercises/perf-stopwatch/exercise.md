@@ -1,7 +1,8 @@
 ---
 title: A testable stopwatch
 lesson: perf-measuring
-minutes: 7
+minutes: 12
+needs: access-modifiers, boolean-logic, classes-objects, final-fields, functional-interfaces, if-else, new-objects, number-literals, primitive-types, this-keyword, throw-illegal-argument
 ---
 @@prompt
 Write `Stopwatch` in `Stopwatch.java`. It reads time from a clock you pass in, so it can be tested:
@@ -11,6 +12,8 @@ Write `Stopwatch` in `Stopwatch.java`. It reads time from a clock you pass in, s
 - `long stop()` — stops and returns the nanoseconds since `start()`. Calling `stop()` when not running throws `IllegalStateException`.
 - `double lastMillis()` — the last stopped duration in milliseconds (`0` before any).
 - `boolean running()`.
+
+You'll need `getAsLong` (see *Injecting the clock*).
 @@checks
 measures with the clock: stop returns the elapsed clock time
 milliseconds: lastMillis converts nanoseconds with the fraction kept

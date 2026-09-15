@@ -1,7 +1,8 @@
 ---
 title: Generic classes and methods
-minutes: 9
-exercises: generics-setting, generics-pair
+minutes: 13
+exercises: generics-box, generics-setting, generics-pair
+teaches: generic-classes, generic-methods
 ---
 Generics let one class work with many types **without casts** and with the compiler checking every use. `List<String>` only accepts strings, and `get` returns a `String`.
 

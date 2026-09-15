@@ -1,7 +1,8 @@
 ---
 title: Wildcards and PECS
-minutes: 10
-exercises: generics-pecs
+minutes: 14
+exercises: generics-count-positive, generics-pecs
+teaches: wildcards
 ---
 `List<Integer>` is **not** a `List<Number>`, even though `Integer` is a `Number`. If it were, you could add a `Double` to a list of integers through the `List<Number>` reference. Wildcards give you the flexibility safely.
 

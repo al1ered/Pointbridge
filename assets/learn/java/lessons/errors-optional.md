@@ -1,7 +1,8 @@
 ---
 title: Optional and null-safety habits
-minutes: 9
-exercises: errors-nearest, errors-optional-chain
+minutes: 13
+exercises: errors-or-else, errors-nearest, errors-optional-chain
+teaches: optional
 ---
 `null` means "no value", but nothing in a type like `Target findTarget()` tells the caller it might return `null`. `Optional<Target>` does: the absence is part of the signature.
 

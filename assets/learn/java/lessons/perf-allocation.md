@@ -1,7 +1,8 @@
 ---
 title: Allocation, garbage and per-frame code
-minutes: 10
-exercises: perf-particles, perf-hud-text
+minutes: 14
+exercises: perf-move-in-place, perf-particles, perf-hud-text
+teaches: allocation
 ---
 Allocating an object in Java is fast — a pointer bump. The cost comes later: the **garbage collector** has to find and reclaim it. Short-lived garbage is cheap per object, but code that runs every frame multiplies it by 144 frames a second and hundreds of entities. The result is frequent collections and, with some collectors or big heaps, visible **stutter**.
 

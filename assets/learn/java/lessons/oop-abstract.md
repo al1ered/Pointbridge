@@ -1,7 +1,8 @@
 ---
 title: Abstract classes and template methods
-minutes: 9
-exercises: oop-module
+minutes: 13
+exercises: oop-every-second, oop-module
+teaches: inheritance
 ---
 An **abstract class** is a partial class: it can hold fields and finished methods, and leave some methods `abstract` for subclasses to fill in. You can't `new` it directly.
 

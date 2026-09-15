@@ -1,7 +1,8 @@
 ---
 title: Measuring properly
-minutes: 9
-exercises: perf-stopwatch, perf-frame-timer
+minutes: 13
+exercises: perf-elapsed-ms, perf-stopwatch, perf-frame-timer
+teaches: nanotime
 ---
 Guessing about performance is usually wrong. Measure — but measure correctly.
 
@@ -26,6 +27,9 @@ Code that reads the clock directly is hard to test. Pass a `LongSupplier clock` 
 
 ### For serious comparisons
 Use JMH (the Java Microbenchmark Harness) — it handles warm-up, forking and statistics. Hand-written loops are fine for rough frame timing, not for proving one method is 3% faster.
+
+### Injecting the clock
+Take the time source as a `LongSupplier` instead of calling `System.nanoTime()` directly. Real code passes `System::nanoTime`; a test passes a fake clock. Read it with `clock.getAsLong()`.
 
 :::quiz nanotime
 Why is `System.nanoTime()` better than `currentTimeMillis()` for timing a frame?

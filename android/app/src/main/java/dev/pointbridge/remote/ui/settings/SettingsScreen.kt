@@ -73,6 +73,7 @@ fun SettingsScreen(nav: Nav) {
     val phoneTheme by nav.app.prefs.theme.collectAsState()
     val notifications by nav.app.prefs.notifications.collectAsState()
     val background by nav.app.prefs.background.collectAsState()
+    val inlineAi by nav.app.prefs.inlineAi.collectAsState()
 
     // Values sent to the PC but not yet echoed back in a snapshot, so controls don't flick back.
     val pending = remember { mutableStateMapOf<String, Any>() }
@@ -135,6 +136,10 @@ fun SettingsScreen(nav: Nav) {
                         nav.app.prefs.setBackground(it == 1)
                         nav.app.syncService()
                     }
+                }
+                Hairline(color = p.hairline)
+                Setting("AI code suggestions", "Grey text from your PC's local model while you type code. The PC's own AI completion setting still applies") {
+                    Segmented(listOf("Off", "On"), if (inlineAi) 1 else 0) { nav.app.prefs.setInlineAi(it == 1) }
                 }
             }
 

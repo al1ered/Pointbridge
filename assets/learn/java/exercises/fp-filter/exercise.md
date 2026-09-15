@@ -1,7 +1,8 @@
 ---
 title: Filters from predicates
 lesson: fp-lambdas
-minutes: 8
+minutes: 12
+needs: collections-basics, for-each, functional-interfaces, if-else, lambda-basics, new-objects, program-structure, static-methods, string-case, string-methods
 ---
 @@prompt
 In `Main.java` write:
@@ -9,6 +10,8 @@ In `Main.java` write:
 - `static List<String> filter(List<String> items, Predicate<String> keep)` — a new list with only the items `keep` accepts, in order.
 - `static Predicate<String> startsWithIgnoringCase(String prefix)` — a predicate for "starts with `prefix`, ignoring case".
 - `static Predicate<String> all(List<Predicate<String>> rules)` — a predicate that accepts an item only when **every** rule does (an empty list accepts everything).
+
+You'll need `and`, `startsWith` and `test` (see *Combining* and *Everyday methods* in *Strings and StringBuilder*).
 @@checks
 filter keeps matches: only accepted items remain, in order
 prefix predicate: prefix matching ignores case

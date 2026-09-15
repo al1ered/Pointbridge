@@ -1,5 +1,6 @@
 package dev.pointbridge.remote.ui.learn
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -50,11 +51,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.togetherWith
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.pointbridge.remote.R
+import dev.pointbridge.remote.net.CodePlace
 import dev.pointbridge.remote.net.Exercise
 import dev.pointbridge.remote.net.ExerciseFile
 import dev.pointbridge.remote.net.LearnAnswer
@@ -73,9 +77,13 @@ import dev.pointbridge.remote.ui.common.Segmented
 import dev.pointbridge.remote.ui.common.Spinner
 import dev.pointbridge.remote.ui.common.Txt
 import dev.pointbridge.remote.ui.common.rowPress
+import dev.pointbridge.remote.ui.explorer.EditorAssist
+import dev.pointbridge.remote.ui.explorer.EditorAssistLayer
 import dev.pointbridge.remote.ui.explorer.EditorSupport
+import dev.pointbridge.remote.ui.explorer.GhostCodeEditor
 import dev.pointbridge.remote.ui.explorer.SymbolBar
 import dev.pointbridge.remote.ui.explorer.createEditor
+import dev.pointbridge.remote.ui.explorer.ghostColors
 import dev.pointbridge.remote.ui.theme.Mono
 import dev.pointbridge.remote.ui.theme.Size
 import dev.pointbridge.remote.ui.theme.pal
@@ -156,9 +164,11 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
     var version by remember { mutableLongStateOf(0L) }
     var savedVersion by remember { mutableLongStateOf(0L) }
     var menu by remember { mutableStateOf(false) }
+    var streakBefore by remember { mutableIntStateOf(0) }
+    var unitDoneBefore by remember { mutableStateOf(true) }
 
     val start = remember(exercise) { startingFiles(nav, exercise) }
-    val editors: List<CodeEditor> = remember(exercise) {
+    val editors: List<GhostCodeEditor> = remember(exercise) {
         start.map { f ->
             createEditor(context, "learn/${exercise.id}/${f.name}", nav.remote, p, codeSize, false).apply {
                 setText(f.code)
@@ -173,15 +183,20 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
         }
     }
     fun files() = exercise.files.mapIndexed { i, f -> ExerciseFile(f.name, editors[i].text.toString(), f.editable) }
+    // Completion sees only this exercise's files and the JDK; ghost text comes from the PC's local model.
+    val assists = remember(editors) {
+        exercise.files.mapIndexed { i, f -> EditorAssist(editors[i], nav.remote, CodePlace.Learn(f.name) { files() }, scope) { nav.app.prefs.inlineAi.value } }
+    }
     DisposableEffect(editors) {
         onDispose {
             if (version != savedVersion) learn.saveDraft(exercise.id, files(), sendToPc = true)
+            assists.forEach { it.release() }
             editors.forEach { it.release() }
         }
     }
     LaunchedEffect(p) {
         EditorSupport.applyTheme(p)
-        editors.forEach { it.colorScheme = EditorSupport.colors(p) }
+        editors.forEach { it.colorScheme = EditorSupport.colors(p); it.ghostColors(p) }
     }
     LaunchedEffect(codeSize) { editors.forEach { it.setTextSize(codeSize) } }
     // Drafts: a moment after typing stops.
@@ -193,6 +208,12 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
     }
     val imeVisible = WindowInsets.isImeVisible
     LaunchedEffect(imeVisible) { if (imeVisible) promptOpen = false }
+
+    fun openSheet(to: Sheet) {
+        assists.forEach { it.dismissAll() }
+        if (to != Sheet.NONE) { promptOpen = false; editors.forEach { it.hideSoftInput() } }
+        sheet = to
+    }
 
     fun showDiagnostics(r: RunResult) {
         exercise.files.forEachIndexed { i, f ->
@@ -228,13 +249,13 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
 
     fun run() {
         if (running || verifying) return
+        streakBefore = learn.progress?.streakDays ?: 0
+        unitDoneBefore = unitDone(nav, exercise)
         running = true
         runError = null
         verify = null
         verifyError = null
-        sheet = Sheet.RESULT
-        promptOpen = false
-        editors.forEach { it.hideSoftInput() }
+        openSheet(Sheet.RESULT)
         val sent = files()
         learn.saveDraft(exercise.id, sent, sendToPc = false)
         scope.launch {
@@ -254,6 +275,8 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
 
     fun review() {
         if (running || verifying) return
+        streakBefore = learn.progress?.streakDays ?: 0
+        unitDoneBefore = unitDone(nav, exercise)
         verifying = true
         verifyError = null
         val sent = files()
@@ -268,6 +291,19 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
             }
             verifying = false
             learn.reloadProgress()
+        }
+    }
+
+    val assist = assists[tab.coerceIn(0, assists.lastIndex)]
+    LaunchedEffect(assists) { assists.forEach { it.onRun = { run() } } }
+    LaunchedEffect(sheet, menu) { assists.forEach { it.suspended = sheet != Sheet.NONE || menu } }
+    // Back closes what's on top first: the list or ghost text, the menu, a sheet, the task; only then the exercise.
+    BackHandler(enabled = assist.visible || assist.ghostShown || menu || sheet != Sheet.NONE || promptOpen) {
+        when {
+            assist.back() -> {}
+            menu -> menu = false
+            sheet != Sheet.NONE -> sheet = Sheet.NONE
+            else -> promptOpen = false
         }
     }
 
@@ -312,35 +348,34 @@ private fun ExerciseBody(nav: Nav, exercise: Exercise, label: String) {
                 }
             } else Spacer(Modifier.height(8.dp))
             Box(Modifier.weight(1f).fillMaxWidth().background(p.canvas)) {
-                androidx.compose.runtime.key(tab) { AndroidView({ editors[tab] }, Modifier.fillMaxSize()) }
+                androidx.compose.runtime.key(tab) {
+                    AndroidView({ editors[tab] }, Modifier.fillMaxSize())
+                    if (sheet == Sheet.NONE) EditorAssistLayer(assists[tab])
+                }
                 androidx.compose.animation.AnimatedVisibility(sheet != Sheet.NONE, Modifier.align(Alignment.BottomCenter),
                     enter = slideInVertically { it / 3 } + fadeIn(), exit = slideOutVertically { it / 3 } + fadeOut()) {
                     Column(Modifier.fillMaxWidth().fillMaxHeight(.72f).clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)).background(p.c(0xff121212))
                         .clickable(remember { MutableInteractionSource() }, null) {}) {
                         when (sheet) {
                             Sheet.HINT -> HintSheet(nav, exercise, { files() }, result) { sheet = Sheet.NONE }
-                            else -> ResultSheet(nav, exercise, running, result, runError, verify, verifying, verifyError, thorough,
-                                onThorough = { thorough = it }, onReview = ::review, onHint = { sheet = Sheet.HINT }, onClose = { sheet = Sheet.NONE }, onJump = ::jump)
+                            else -> ResultSheet(nav, exercise, running, result, runError, verify, verifying, verifyError, thorough, streakBefore, unitDoneBefore,
+                                onThorough = { thorough = it }, onReview = ::review, onHint = { openSheet(Sheet.HINT) }, onClose = { sheet = Sheet.NONE }, onJump = ::jump)
                         }
                     }
                 }
             }
             Row(Modifier.fillMaxWidth().background(p.panel).padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Button("Hint", kind = if (sheet == Sheet.HINT) ButtonKind.SECONDARY else ButtonKind.GHOST, icon = R.drawable.ic_lightbulb, height = 40.dp) {
-                    sheet = if (sheet == Sheet.HINT) Sheet.NONE else Sheet.HINT
-                    if (sheet != Sheet.NONE) promptOpen = false
+                    openSheet(if (sheet == Sheet.HINT) Sheet.NONE else Sheet.HINT)
                 }
                 if (result != null && sheet == Sheet.NONE) {
-                    Button("Results", kind = ButtonKind.GHOST, height = 40.dp) { sheet = Sheet.RESULT }
+                    Button("Results", kind = ButtonKind.GHOST, height = 40.dp) { openSheet(Sheet.RESULT) }
                 }
                 Spacer(Modifier.weight(1f))
                 if (offline != null) Txt(offline, Size.tiny, p.text3, modifier = Modifier.padding(end = 10.dp))
                 Button(if (running) "Running" else "Run", kind = ButtonKind.PRIMARY, icon = R.drawable.ic_play, height = 40.dp, enabled = !running && !verifying && offline == null) { run() }
             }
-            if (exercise.files.getOrNull(tab)?.editable != false) SymbolBar { symbol ->
-                val editor = editors[tab]
-                if (symbol == "\t") editor.insertText("    ", 4) else editor.insertText(symbol, symbol.length)
-            }
+            if (exercise.files.getOrNull(tab)?.editable != false) SymbolBar { symbol -> assists[tab].symbol(symbol) }
         }
         LearnMenu(menu, listOfNotNull(
             if (exercise.hasSolution) MenuEntry(R.drawable.ic_eye, "Reveal solution") {
@@ -377,10 +412,17 @@ private fun SheetHeader(icon: Int?, tint: androidx.compose.ui.graphics.Color, ti
     }
 }
 
+/** Whether the unit holding [exercise] counts as done in the current progress. */
+private fun unitDone(nav: Nav, exercise: Exercise): Boolean {
+    val course = nav.learn.course ?: return false
+    val unit = course.lessonOfExercise(exercise.id)?.let { course.unitOf(it.id) } ?: return false
+    return nav.learn.progress?.units?.get(unit.id) == "done"
+}
+
 @Composable
 private fun ResultSheet(
     nav: Nav, exercise: Exercise, running: Boolean, result: RunResult?, error: String?,
-    verify: VerifyResult?, verifying: Boolean, verifyError: String?, thorough: Boolean,
+    verify: VerifyResult?, verifying: Boolean, verifyError: String?, thorough: Boolean, streakBefore: Int, unitDoneBefore: Boolean,
     onThorough: (Boolean) -> Unit, onReview: () -> Unit, onHint: () -> Unit, onClose: () -> Unit, onJump: (LearnDiagnostic) -> Unit,
 ) {
     val p = pal
@@ -406,8 +448,14 @@ private fun ResultSheet(
                 result.crashed && !result.passed -> "$passedChecks of ${result.checks.size} checks passed   ${result.ms} ms"
                 else -> "Ran in ${result.ms} ms"
             }
-            SheetHeader(icon, tint, title, detail, onClose = onClose)
+            if (result.passed || accepted) PassHeader(nav, title, detail, result, onClose)
+            else SheetHeader(icon, tint, title, detail, onClose = onClose)
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
+                if (result.passed || accepted) {
+                    Celebrations(nav, exercise, streakBefore, unitDoneBefore)
+                    // The next step first: one tap, no scrolling past the details.
+                    NextStep(nav, exercise)
+                }
                 result.diagnostics.forEach { d ->
                     Row(Modifier.fillMaxWidth().rowPress { onJump(d) }.padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.Top) {
                         Icon(R.drawable.ic_circle_alert, if (d.error) p.red else p.amber, 15.dp, Modifier.padding(top = 2.dp))
@@ -432,7 +480,70 @@ private fun ResultSheet(
                 Output("Errors", result.stderr, true)
 
                 ReviewCard(result, verify, verifying, verifyError, thorough, onThorough, onReview, onHint)
-                if (result.passed || accepted) NextStep(nav, exercise)
+            }
+        }
+    }
+}
+
+/** The pass moment: a check that lands with a little spring and a haptic tick, once per result. */
+@Composable
+private fun PassHeader(nav: Nav, title: String, detail: String, result: RunResult, onClose: () -> Unit) {
+    val p = pal
+    val reduced = learnReducedMotion(nav)
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val scale = remember(result) { androidx.compose.animation.core.Animatable(if (reduced) 1f else .4f) }
+    val ring = remember(result) { androidx.compose.animation.core.Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(result) {
+        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+        if (!reduced) {
+            launch { ring.animateTo(1f, androidx.compose.animation.core.tween(420)) }
+            scale.animateTo(1f, androidx.compose.animation.core.spring(dampingRatio = .45f, stiffness = 500f))
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(40.dp).graphicsLayer { scaleX = .6f + .4f * ring.value; scaleY = scaleX; alpha = 1f - .55f * ring.value }.clip(RoundedCornerShape(20.dp)).background(p.green.copy(alpha = .22f)))
+            Box(Modifier.size(30.dp).graphicsLayer { scaleX = scale.value; scaleY = scale.value }.clip(RoundedCornerShape(15.dp)).background(p.green), contentAlignment = Alignment.Center) {
+                Icon(R.drawable.ic_check, p.c(0xff0b0b0b), 18.dp)
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Txt(title, Size.name, p.text, FontWeight.Medium)
+            Txt(detail, Size.small, p.text3, maxLines = 2)
+        }
+        IconButton(R.drawable.ic_x, tint = p.text3, iconSize = 18.dp, onClick = onClose)
+    }
+}
+
+/** The streak ticking up and a unit finishing, when this pass did that. */
+@Composable
+private fun Celebrations(nav: Nav, exercise: Exercise, streakBefore: Int, unitDoneBefore: Boolean) {
+    val p = pal
+    val learn = nav.learn
+    val streak = learn.progress?.streakDays ?: 0
+    val unitNow = unitDone(nav, exercise)
+    val course = learn.course
+    val unit = course?.lessonOfExercise(exercise.id)?.let { course.unitOf(it.id) }
+    val reduced = learnReducedMotion(nav)
+    if (streak > streakBefore && streak > 0) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(R.drawable.ic_flame, p.amber, 16.dp)
+            Spacer(Modifier.width(8.dp))
+            androidx.compose.animation.AnimatedContent(streak, label = "streak", transitionSpec = {
+                if (reduced) androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(0)) togetherWith androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(0))
+                else (slideInVertically { it } + fadeIn()) togetherWith (slideOutVertically { -it } + fadeOut())
+            }) { n -> Txt(if (n == 1) "1 day streak" else "$n day streak", Size.secondary, p.text2, FontWeight.Medium) }
+        }
+    }
+    if (unitNow && !unitDoneBefore && unit != null) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp).clip(RoundedCornerShape(12.dp)).background(p.green.copy(alpha = .1f)).padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Icon(R.drawable.ic_graduation_cap, p.green, 18.dp)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Txt("Unit complete", Size.secondary, p.text, FontWeight.Medium)
+                Txt(unit.title, Size.small, p.text3, maxLines = 2)
             }
         }
     }
@@ -562,13 +673,16 @@ private fun HintSheet(nav: Nav, exercise: Exercise, files: () -> List<ExerciseFi
     val p = pal
     val learn = nav.learn
     val scope = rememberCoroutineScope()
-    var shown by remember(exercise.id) { mutableIntStateOf(if (exercise.hints.isEmpty()) 0 else 1) }
+    // Everything revealed before comes back at once; opening the sheet shows at least the first hint.
+    val saved = remember(exercise.id) { learn.hints(exercise.id) }
+    var shown by remember(exercise.id) { mutableIntStateOf(maxOf(saved.first, if (exercise.hints.isEmpty()) 0 else 1).coerceAtMost(exercise.hints.size)) }
+    var aiHints by remember(exercise.id) { mutableStateOf(saved.second) }
     var asking by remember { mutableStateOf(false) }
-    var ai by remember { mutableStateOf<String?>(null) }
     var aiError by remember { mutableStateOf<String?>(null) }
     val scroll = rememberScrollState()
-    // A new hint lands at the bottom: bring it into view.
-    LaunchedEffect(shown, ai, asking) { scroll.animateScrollTo(scroll.maxValue) }
+    LaunchedEffect(exercise.id) { if (shown > saved.first) learn.saveHints(exercise.id, shown, aiHints) }
+    // A new hint lands at the bottom: bring it into view (reopening starts at the latest one too).
+    LaunchedEffect(shown, aiHints.size, asking) { scroll.animateScrollTo(scroll.maxValue) }
     SheetHeader(R.drawable.ic_lightbulb, p.amber, "Hints", if (exercise.hints.isEmpty()) null else "$shown of ${exercise.hints.size} written hints", onClose = onClose)
     Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(start = 14.dp, end = 14.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         exercise.hints.take(shown).forEachIndexed { i, h ->
@@ -578,29 +692,36 @@ private fun HintSheet(nav: Nav, exercise: Exercise, files: () -> List<ExerciseFi
                 Markdown(h, color = p.text, size = Size.secondary)
             }
         }
-        if (shown < exercise.hints.size) Button("Show the next hint", Modifier.fillMaxWidth()) { shown++ }
+        if (shown < exercise.hints.size) Button("Show the next hint", Modifier.fillMaxWidth()) {
+            shown++
+            learn.saveHints(exercise.id, shown, aiHints)
+        }
         else {
-            ai?.let {
+            aiHints.forEachIndexed { i, hint ->
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.panel).padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(R.drawable.ic_sparkle, p.text3, 14.dp)
                         Spacer(Modifier.width(8.dp))
-                        Txt("AI hint about your code", Size.small, p.text3, FontWeight.Medium)
+                        Txt(if (aiHints.size == 1) "AI hint about your code" else "AI hint ${i + 1}", Size.small, p.text3, FontWeight.Medium)
                     }
                     Spacer(Modifier.height(6.dp))
-                    Markdown(it, color = p.text, size = Size.secondary)
+                    Markdown(hint, color = p.text, size = Size.secondary)
                 }
             }
             if (asking) Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spinner(16.dp, p.text2)
                 Spacer(Modifier.width(10.dp))
                 Txt("Looking at your code", Size.secondary, p.text2)
-            } else Button(if (ai == null) "Ask AI for a hint" else "Ask for another hint", Modifier.fillMaxWidth(), icon = R.drawable.ic_sparkle, enabled = offlineHint(nav) == null) {
+            } else Button(if (aiHints.isEmpty()) "Ask AI for a hint" else "Ask for another hint", Modifier.fillMaxWidth(), icon = R.drawable.ic_sparkle, enabled = offlineHint(nav) == null) {
                 asking = true
                 aiError = null
                 scope.launch {
                     when (val a = learn.repo.hint(exercise.id, files(), result)) {
-                        is LearnAnswer.Ok -> ai = a.value.ifBlank { "No hint came back. Try running your code first." }
+                        is LearnAnswer.Ok -> {
+                            // The PC keeps the hint with the exercise too; this keeps it here right away.
+                            aiHints = (aiHints + a.value.ifBlank { "No hint came back. Try running your code first." }).takeLast(10)
+                            learn.saveHints(exercise.id, shown, aiHints)
+                        }
                         is LearnAnswer.Failed -> aiError = a.error
                     }
                     asking = false

@@ -1,7 +1,8 @@
 ---
 title: Obfuscation, ProGuard and fragile names
-minutes: 9
-exercises: reflect-hooks, reflect-create
+minutes: 13
+exercises: reflect-hook-name, reflect-hooks, reflect-create
+teaches: obfuscation
 ---
 **Obfuscators** like ProGuard shrink and rename classes, methods and fields in the final jar: `KillAura.findTarget()` becomes `a.b()`. The code still works, because every direct call was renamed consistently.
 
@@ -25,6 +26,9 @@ for (Method m : type.getDeclaredMethods()) {
 
 ### Minecraft's own names
 Minecraft itself is obfuscated; Yarn (or Mojang) mappings map names like `method_5773` back to `tick`. Loom remaps your mod against the mappings when you build, which is also why a string passed to reflection or to a mixin target must use the right namespace.
+
+### Creating instances
+`type.getDeclaredConstructor().newInstance()` calls the no-argument constructor; pass parameter types to `getDeclaredConstructor(String.class)` for others, and call `setAccessible(true)` first when it's private. Failures inside the constructor arrive wrapped in `InvocationTargetException`.
 
 :::modding
 If a feature works in `runClient` but not in the obfuscated release jar, look for string-based reflection first. A test that runs the obfuscated jar (the `obfuscate` task) catches this before users do.

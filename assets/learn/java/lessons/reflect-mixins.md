@@ -1,7 +1,8 @@
 ---
 title: How mixins work: injection points and callbacks
-minutes: 11
-exercises: reflect-inject
+minutes: 15
+exercises: reflect-cancel-tick, reflect-inject
+teaches: mixins-concept
 ---
 Minecraft ships as compiled classes you can't edit. **Mixin** changes them while they load: it reads your mixin class, and **rewrites the bytecode** of the target class to call your code at chosen points.
 

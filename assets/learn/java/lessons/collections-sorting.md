@@ -1,7 +1,8 @@
 ---
 title: Comparable and Comparator
-minutes: 9
-exercises: collections-sort-targets
+minutes: 13
+exercises: collections-by-length, collections-sort-targets
+teaches: comparators
 ---
 Sorting needs an order. A class can define its **natural order** by implementing `Comparable<T>`, or you can pass a **Comparator** that defines any order you like.
 
@@ -20,6 +21,8 @@ List<Target> sorted = new ArrayList<>(targets);
 sorted.sort(order);
 ```
 
+- `Comparator.comparing(Target::name)`, `Comparator.comparingInt` and `Comparator.comparingDouble` build an order from a key; `thenComparing`, `thenComparingInt`, `thenComparingLong` and `thenComparingDouble` break ties.
+- `Comparator.naturalOrder()` uses the elements' own `compareTo` (numbers ascending, text alphabetically).
 - `.reversed()` flips an order: `comparing(Target::health).reversed()` puts the healthiest first.
 - `Comparator.nullsLast(...)` handles null values.
 - `comparingInt`/`comparingDouble` avoid boxing.

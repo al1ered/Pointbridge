@@ -1,7 +1,8 @@
 ---
 title: An immutable waypoint
 lesson: classes-immutable
-minutes: 8
+minutes: 12
+needs: access-modifiers, classes-objects, collections-basics, final-fields, immutability, new-objects, this-keyword
 ---
 @@prompt
 Write `Waypoint` in `Waypoint.java` as an **immutable** class:

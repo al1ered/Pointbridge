@@ -1,7 +1,8 @@
 ---
 title: try-with-resources and custom exceptions
-minutes: 9
-exercises: errors-session, errors-config
+minutes: 13
+exercises: errors-require-name, errors-session, errors-config
+teaches: try-with-resources
 ---
 Anything that holds an OS resource (files, sockets, streams) must be **closed**, even when something throws halfway. `try`-with-resources does it for you:
 

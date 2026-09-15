@@ -1,10 +1,13 @@
 ---
 title: Sum in parallel
 lesson: threads-races
-minutes: 9
+minutes: 15
+needs: arrays, collections-basics, compound-assignment, for-each, for-loop, if-else, lambda-basics, math-helpers, new-objects, primitive-types, program-structure, static-methods, string-concat, threads, throw-illegal-argument, try-catch-basics
 ---
 @@prompt
 Write `static long parallelSum(int[] values, int threads)` in `Main.java`. Split `values` into `threads` roughly equal chunks, sum each chunk on **its own platform thread** (`new Thread(...)`), wait for them all, and return the total. The result must equal a normal sum for any number of threads, including more threads than values. `threads` below `1` throws `IllegalArgumentException`.
+
+You'll need `interrupt` and `Thread.currentThread` (see *Waiting and interrupts*).
 @@checks
 same as a plain sum: the parallel total matches the sequential total
 awkward splits: more threads than values and uneven chunks work

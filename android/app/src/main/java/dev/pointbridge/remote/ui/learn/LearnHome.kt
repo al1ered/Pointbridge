@@ -110,6 +110,18 @@ private fun Plan(nav: Nav, course: LearnCourse, progress: LearnProgress) {
     LazyColumn(Modifier.fillMaxSize(), state = state, contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { ContinueCard(nav, course, progress, target) }
+        item {
+            val (exDone, exTotal, lessonsDone, lessonsTotal) = LearnPlan.totals(course, progress).let { listOf(it[0], it[1], it[2], it[3]) }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Txt("$exDone of $exTotal exercises", Size.small, p.text2, FontWeight.Medium, Modifier.weight(1f))
+                    Txt("$lessonsDone of $lessonsTotal lessons", Size.small, p.text3)
+                }
+                Spacer(Modifier.height(6.dp))
+                val fraction by androidx.compose.animation.core.animateFloatAsState(if (exTotal == 0) 0f else exDone / exTotal.toFloat(), androidx.compose.animation.core.tween(500), label = "plan")
+                ProgressBar(fraction)
+            }
+        }
         if (progress.streakDays > 0 || learn.error != null) item {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (progress.streakDays > 0) {

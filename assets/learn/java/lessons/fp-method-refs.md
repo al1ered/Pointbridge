@@ -1,7 +1,8 @@
 ---
 title: Method references
-minutes: 7
-exercises: fp-refs
+minutes: 10
+exercises: fp-length-ref, fp-refs
+teaches: method-refs
 ---
 When a lambda just calls one existing method, a **method reference** says the same thing more directly:
 

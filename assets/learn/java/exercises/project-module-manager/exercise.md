@@ -1,7 +1,8 @@
 ---
 title: The module manager
 lesson: project-modules
-minutes: 12
+minutes: 20
+needs: access-modifiers, boolean-logic, classes-objects, collections-basics, comparators, compound-assignment, enums, final-fields, for-each, if-else, lambda-basics, maps, new-objects, optional, primitive-types, static-methods, string-case, string-concat, string-methods, throw-illegal-argument
 ---
 @@prompt
 `Module.java` (given) has `name()`, `category()`, `isEnabled()`, `setEnabled(boolean)`, `toggle()`, `key()` and `setKey(int)` (`-1` means unbound).
@@ -14,6 +15,8 @@ Write `ModuleManager` in `ModuleManager.java`:
 - `int onKey(int key)` — toggles every module bound to `key` and returns how many it toggled (`-1` never matches).
 - `List<Module> enabled()` — enabled modules sorted by name, ignoring case.
 - `Map<String, List<String>> byCategory()` — category → module names sorted (ignoring case), with categories in sorted order.
+
+You'll need `orElseThrow` and `String.CASE_INSENSITIVE_ORDER` (see *Case-insensitive order*).
 @@checks
 register and find: modules are found by name ignoring case and spaces
 duplicates rejected: registering the same name twice throws

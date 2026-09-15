@@ -1,7 +1,8 @@
 ---
 title: A type-safe registry
 lesson: generics-erasure
-minutes: 7
+minutes: 12
+needs: access-modifiers, boolean-logic, class-tokens, classes-objects, collections-basics, final-fields, generic-methods, new-objects, primitive-types, ternary, unknown-wildcard
 ---
 @@prompt
 Write `TypedRegistry` in `TypedRegistry.java` that stores one value per type:
@@ -12,6 +13,8 @@ Write `TypedRegistry` in `TypedRegistry.java` that stores one value per type:
 - `boolean has(Class<?> type)`.
 
 `get(Integer.class)` must return an `Integer` without the caller casting.
+
+You'll need `containsKey` (see *Lists, sets and maps in one minute* in *Immutability and defensive copies*).
 @@checks
 put and get: values come back typed
 separate types: each type has its own slot

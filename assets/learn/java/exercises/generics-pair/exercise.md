@@ -1,7 +1,8 @@
 ---
 title: A generic pair
 lesson: generics-classes
-minutes: 7
+minutes: 12
+needs: access-modifiers, generic-classes, new-objects, records, static-methods
 ---
 @@prompt
 Write `Pair<A, B>` in `Pair.java` — an immutable holder of two values of possibly different types:

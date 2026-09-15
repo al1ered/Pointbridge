@@ -1,7 +1,8 @@
 ---
 title: A checked config exception
 lesson: errors-resources
-minutes: 8
+minutes: 12
+needs: access-modifiers, boolean-logic, classes-objects, collections-basics, exceptions, final-fields, if-else, inheritance, new-objects, parse-numbers, primitive-types, program-structure, static-methods, string-concat, string-methods, this-keyword, throw-illegal-argument, try-catch-basics, try-with-resources
 ---
 @@prompt
 Write the checked exception `ConfigException` in `ConfigException.java`:
@@ -15,6 +16,8 @@ Then write `static int readInt(Map<String, String> config, String key) throws Co
 - a missing key throws `ConfigException` with reason `missing` and no cause,
 - a value that isn't a whole number throws `ConfigException` with reason `not a number` and the `NumberFormatException` as cause,
 - otherwise returns the number (surrounding spaces allowed).
+
+You'll need checked exceptions, throws and finally (see *catch narrowly* in *Checked, unchecked, throw and catch*).
 @@checks
 reads numbers: valid values are parsed
 missing key: a missing key throws ConfigException with the key and no cause

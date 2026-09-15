@@ -1,7 +1,8 @@
 ---
 title: A small vector class
 lesson: classes-basics
-minutes: 8
+minutes: 12
+needs: access-modifiers, classes-objects, final-fields, math-helpers, new-objects, primitive-types, this-keyword
 ---
 @@prompt
 Finish `Vec3.java`. A `Vec3` has three `final double` fields `x`, `y` and `z`, set by the constructor `Vec3(double x, double y, double z)`. Add:

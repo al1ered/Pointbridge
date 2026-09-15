@@ -1,7 +1,8 @@
 ---
 title: static members, constants and factories
-minutes: 8
-exercises: classes-color
+minutes: 11
+exercises: classes-entity-ids, classes-color
+teaches: hex-and-bits, static-fields, try-catch-basics
 ---
 `static` means "belongs to the class, not to any one object". There's exactly one copy of a static field, shared by everyone.
 
@@ -27,6 +28,26 @@ public final class Color {
 ```
 
 A `private` constructor forces everyone through the factories, so every `Color` in the program was validated.
+
+### Hex and bits
+A colour packs red, green and blue into one `int`. `0xFF` is 255 written in hex (`0x` means hexadecimal), `<<` shifts bits left, `|` combines the parts, and `>>` with `& 0xFF` takes a part back out:
+
+```java
+int packed = (r << 16) | (g << 8) | b;
+int red = (packed >> 16) & 0xFF;
+int parsed = Integer.parseInt("FF8800", 16);   // hex text to int
+String hex = "%02X".formatted(255);             // "FF": two hex digits
+```
+
+Parsing can fail: `Integer.parseInt` throws `NumberFormatException` when the text isn't a number. Catch it to turn it into your own error message (unit 8 covers exceptions properly):
+
+```java
+try {
+    int value = Integer.parseInt(text, 16);
+} catch (NumberFormatException e) {
+    throw new IllegalArgumentException("not hex: " + text, e);
+}
+```
 
 ### Static state is global state
 A mutable `static` field is shared by the whole program — every thread, every module. Use it sparingly: it's hard to test and hard to reset.

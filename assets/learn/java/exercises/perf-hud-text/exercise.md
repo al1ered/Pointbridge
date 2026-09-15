@@ -1,7 +1,8 @@
 ---
 title: Rebuild HUD text only when it changes
 lesson: perf-allocation
-minutes: 7
+minutes: 12
+needs: access-modifiers, boolean-logic, classes-objects, if-else, overflow, primitive-types, string-concat
 ---
 @@prompt
 Write `HudText` in `HudText.java` with `String fpsText(int fps)` returning `FPS: 144`.

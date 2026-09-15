@@ -1,7 +1,8 @@
 ---
 title: Annotations: declaring and reading them
-minutes: 10
-exercises: reflect-settings
+minutes: 14
+exercises: reflect-beta-reason, reflect-settings
+teaches: annotations
 ---
 An **annotation** is metadata attached to code: `@Override`, `@Deprecated`, `@Inject`. You can declare your own and read them with reflection.
 

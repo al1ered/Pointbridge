@@ -1,7 +1,8 @@
 ---
 title: Executors and CompletableFuture
-minutes: 10
-exercises: threads-batch, threads-fallback
+minutes: 14
+exercises: threads-square-in-pool, threads-batch, threads-fallback
+teaches: executors
 ---
 Creating raw threads for every task is wasteful and hard to manage. An **ExecutorService** keeps a pool of threads and runs tasks you submit.
 
@@ -34,6 +35,9 @@ CompletableFuture.supplyAsync(() -> fetchSkin(name))
 - `thenApply` transforms, `thenCompose` chains another future, `thenCombine` joins two.
 - `completeOnTimeout` supplies a value if it takes too long; `orTimeout` fails instead.
 - `exceptionally` recovers from a failure.
+
+### Shutting down
+`executor.shutdown()` lets queued tasks finish; `executor.shutdownNow()` interrupts running ones and drops the queue. Time limits take a `TimeUnit`: `future.get(50, TimeUnit.MILLISECONDS)` waits at most 50 ms, and `Thread.currentThread().interrupt()` restores the interrupt flag after catching `InterruptedException`.
 
 :::quiz future-get
 What does `future.get()` do when the task threw a `RuntimeException`?

@@ -1,7 +1,8 @@
 ---
 title: Distances in 2D and 3D
 lesson: basics-methods
-minutes: 7
+minutes: 12
+needs: math-helpers, overloading, primitive-types, println, program-structure, static-methods
 ---
 @@prompt
 Finish the two **overloads** of `distance` in `Main.java`:
@@ -10,6 +11,8 @@ Finish the two **overloads** of `distance` in `Main.java`:
 - `static double distance(double x1, double y1, double z1, double x2, double y2, double z2)` — the distance in 3D.
 
 Both return the Euclidean distance (`Math.sqrt` of the summed squared differences).
+
+You'll need `Math.sqrt` (see *The Math class* in *Types, numbers and conversions*).
 @@checks
 distance on the ground: the four-parameter version measures x and z
 distance in 3D: the six-parameter version includes height

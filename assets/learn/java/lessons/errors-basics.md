@@ -1,7 +1,8 @@
 ---
 title: Checked, unchecked, throw and catch
-minutes: 9
-exercises: errors-parse-port, errors-retry
+minutes: 13
+exercises: errors-parse-or-default, errors-parse-port, errors-retry
+teaches: exceptions
 ---
 Java has two kinds of exceptions:
 
@@ -32,6 +33,9 @@ Catch the specific exceptions you can handle. `catch (Exception e) {}` hides bug
 
 ### finally
 A `finally` block always runs, whether the `try` finished, returned or threw. It used to be the place to close resources; try-with-resources (next lesson) is better for that.
+
+### Keeping every failure
+When you retry and every attempt fails, throw the last exception and attach the earlier ones with `last.addSuppressed(earlier)`. They print under "Suppressed:" in the stack trace, so nothing is lost.
 
 :::modding
 Swallowing exceptions in mixin callbacks (`catch (Exception ignored) {}`) is how a module "silently does nothing". Log them at least once — `LOGGER.error("Velocity failed", e)` — so the stack trace tells you where.

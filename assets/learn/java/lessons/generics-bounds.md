@@ -1,7 +1,8 @@
 ---
 title: Bounded type parameters
-minutes: 8
-exercises: generics-max
+minutes: 11
+exercises: generics-bigger, generics-max
+teaches: bounded-generics, comparable, comparable-super
 ---
 Sometimes a generic method needs to *do* something with its values — compare them, add them. A **bound** restricts the type parameter to types that can:
 

@@ -1,7 +1,7 @@
 ---
 title: Capstone 2: modules and a module manager
-minutes: 10
-exercises: project-module-manager
+minutes: 14
+exercises: project-find-name, project-module-manager
 ---
 A **module** is a feature that can be switched on and off: KillAura, Zoom, FreeCam. The **module manager** owns all of them: it registers modules at startup, finds them by name for commands, handles keybinds, and lists what's enabled for the HUD.
 
@@ -29,6 +29,9 @@ public class ModuleManager {
 
 ### Keybinds
 A key can be bound to several modules; pressing it toggles all of them. `-1` means unbound, so it must never match a real key press.
+
+### Case-insensitive order
+`String.CASE_INSENSITIVE_ORDER` is a ready-made `Comparator<String>` that ignores case, so `sort(String.CASE_INSENSITIVE_ORDER)` puts "aura" before "Blink". It also works as the second step of a chain: `Comparator.comparing(Module::category).thenComparing(Module::name, String.CASE_INSENSITIVE_ORDER)`.
 
 :::modding
 nilmod's `ModuleManager` does exactly this job. Keeping it free of rendering code — just a registry plus lookups — makes it easy to test and to reuse from commands, keybinds and the GUI.

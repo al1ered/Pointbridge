@@ -1,7 +1,8 @@
 ---
 title: Arrays
-minutes: 10
-exercises: basics-inventory, basics-ore-grid
+minutes: 14
+exercises: basics-last-slot, basics-inventory, basics-ore-grid
+teaches: arrays, arrays-2d, arrays-util
 ---
 An array is a fixed-size row of values of one type. Its size is set when you create it and never changes.
 

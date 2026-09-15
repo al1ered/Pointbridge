@@ -1,7 +1,8 @@
 ---
 title: Maps: counting, grouping and defaults
-minutes: 10
-exercises: collections-kills
+minutes: 14
+exercises: collections-count-words, collections-kills
+teaches: maps
 ---
 A `Map<K, V>` stores one value per key. `HashMap` is the default; `LinkedHashMap` keeps insertion order; `TreeMap` keeps keys sorted.
 
