@@ -16,7 +16,11 @@ import java.util.regex.Pattern;
  */
 final class CliAgent implements AgentBackend {
     static final long TIMEOUT_SECONDS = 20 * 60;
-    static final long OUTPUT_CAP = 2_000_000;
+    /**
+     * A runaway guard, not a size limit on real work: stream-json repeats every file an agent reads and every command's
+     * output, so a long turn passes a few megabytes. Lines are handled one at a time and only trimmed copies are kept.
+     */
+    static final long OUTPUT_CAP = 256_000_000;
     static final int STDERR_TAIL = 4096;
 
     private static final Pattern LIMIT = Pattern.compile(
@@ -423,7 +427,7 @@ final class CliAgent implements AgentBackend {
                 errors.join(2000);
                 if (cancel.cancelled()) throw new Stopped();
                 if (expired.get()) throw new IOException("Timed out after " + TIMEOUT_SECONDS / 60 + " minutes.");
-                if (overflow) throw new IOException("Output exceeded 2 MB; the turn was stopped.");
+                if (overflow) throw new IOException("Output exceeded " + OUTPUT_CAP / 1_000_000 + " MB; the turn was stopped.");
                 String reply = stream.finish(code, stderr.text(), lastMessage);
                 if (stream.sessionId != null && resumable(provider)) listener.session(stream.sessionId);
                 return reply;

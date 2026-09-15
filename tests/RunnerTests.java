@@ -1068,6 +1068,19 @@ public class RunnerTests {
         check(raw.toString().lines().count() == 13 && r.count("edit") == 1, "raw lines forwarded and parsed, after the command line: " + raw.toString().lines().count());
         check(raw.toString().startsWith("$ claude -p --output-format stream-json --verbose --thinking-display summarized --append-system-prompt '…' --permission-mode acceptEdits\n"), "the command goes to the output first: " + raw.toString().lines().findFirst().orElse(""));
 
+        // A long turn repeats every file it reads in stream-json: several megabytes is normal work, not a runaway.
+        Path bulk = dir.resolve("bulk.jsonl");
+        String result = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"" + "x".repeat(100_000) + "\"}]}}\n";
+        Files.writeString(bulk, result.repeat(60));
+        Path verbose = dir.resolve("verbose-claude.sh");
+        Files.writeString(verbose, "#!/bin/sh\ncat > /dev/null\ncat '" + bulk + "'\ncat '" + fixture + "'\n");
+        verbose.toFile().setExecutable(true);
+        check("DONE".equals(new CliAgent(verbose.toString(), limited.toString()).run(claudeTurn, new AgentBackend.Listener() {
+            @Override public void activity(String kind, String detail, String path) { }
+            @Override public void doing(String text) { }
+            @Override public void output(String chunk) { }
+        }, new AgentBackend.Cancel())), "a turn with 6 MB of stream-json finishes");
+
         var codexTurn = new AgentBackend.Turn(new Team.Agent("b", "B", "codex", "", "R", ""), AgentBackend.Purpose.WORK, "SYS", "p", dir, true);
         expectLimit(() -> agent.run(codexTurn, listener, new AgentBackend.Cancel()), "limit from a failing codex process");
 
