@@ -371,7 +371,7 @@ abstract class LiveSession {
                 Map<String, Object> started = request("turn/start", start);
                 String turnId = Json.str(started, "turn", "id");
                 synchronized (lock) { if (c.turnId == null) c.turnId = turnId; }
-                long deadline = System.currentTimeMillis() + CliAgent.TIMEOUT_SECONDS * 1000;
+                long deadline = CliAgent.TIMEOUT_SECONDS > 0 ? System.currentTimeMillis() + CliAgent.TIMEOUT_SECONDS * 1000 : Long.MAX_VALUE;
                 synchronized (lock) {
                     while (!c.finished) {
                         lock.wait(100);
@@ -626,7 +626,7 @@ abstract class LiveSession {
                 }
             }
             Runnable unregister = cancel.onCancel(() -> CliAgent.terminate(process));
-            long deadline = System.currentTimeMillis() + CliAgent.TIMEOUT_SECONDS * 1000;
+            long deadline = CliAgent.TIMEOUT_SECONDS > 0 ? System.currentTimeMillis() + CliAgent.TIMEOUT_SECONDS * 1000 : Long.MAX_VALUE;
             boolean timedOut = false;
             try {
                 synchronized (lock) {

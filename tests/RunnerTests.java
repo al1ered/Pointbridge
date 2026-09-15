@@ -1220,6 +1220,7 @@ public class RunnerTests {
             @Override public void doing(String text) { }
             @Override public void output(String chunk) { }
         }, new AgentBackend.Cancel())), "a turn with 6 MB of stream-json finishes");
+        check(CliAgent.TIMEOUT_SECONDS == 0, "agent turns have no wall-clock limit; Stop and Force Stop end them");
 
         var codexTurn = new AgentBackend.Turn(new Team.Agent("b", "B", "codex", "", "R", ""), AgentBackend.Purpose.WORK, "SYS", "p", dir, true);
         expectLimit(() -> agent.run(codexTurn, listener, new AgentBackend.Cancel()), "limit from a failing codex process");

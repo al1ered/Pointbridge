@@ -11,12 +11,13 @@ import java.util.regex.Pattern;
 /**
  * Headless agent turns: Claude Code ({@code claude -p --output-format stream-json}), Codex ({@code codex exec --json}),
  * opencode ({@code opencode run --format json}) and Qwen Code ({@code qwen -o stream-json}). Parses their event streams
- * into activity rows, enforces a timeout and an output cap, and tells usage limits apart from other failures so the
+ * into activity rows, enforces an output cap, and tells usage limits apart from other failures so the
  * runner can hand the turn to a teammate on another provider. Each agent's model, effort and extra arguments are
  * passed on its command line.
  */
 final class CliAgent implements AgentBackend {
-    static final long TIMEOUT_SECONDS = 20 * 60;
+    /** Wall-clock limit for an agent turn in seconds; 0 means none. Agents run as long as they need: Stop and Force Stop end a turn. */
+    static final long TIMEOUT_SECONDS = 0;
     /**
      * A runaway guard, not a size limit on real work: stream-json repeats every file an agent reads and every command's
      * output, so a long turn passes a few megabytes. Lines are handled one at a time and only trimmed copies are kept.
@@ -467,6 +468,7 @@ final class CliAgent implements AgentBackend {
             once.put(turn.agent().id(), running);
             AtomicBoolean expired = new AtomicBoolean();
             Thread watchdog = Thread.ofVirtual().name("pointbridge-timeout").start(() -> {
+                if (TIMEOUT_SECONDS <= 0) return;
                 try {
                     if (!process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) { expired.set(true); terminate(process); }
                 } catch (InterruptedException ignored) {
