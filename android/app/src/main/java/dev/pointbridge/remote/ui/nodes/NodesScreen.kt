@@ -289,9 +289,12 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     val items = ArrayList<MenuItem>()
     items += MenuItem(R.drawable.ic_message_square, "Chat with ${a.name}") { nav.openChat("agent:$id") }
     items += MenuItem(R.drawable.ic_pencil, "Edit agent") { nav.dialog = Dialog.EditAgent(id) }
-    // Stops only the turn it's running; its job carries on, and turns waiting for it go ahead.
-    if (snap.run.concurrent && dev.pointbridge.remote.net.Jobs.working(snap.run.jobs, id))
-        items += MenuItem(R.drawable.ic_square, "Stop ${a.name}'s turn") { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
+    // Interrupts only the turn it's running (it keeps its session); its job carries on, and turns waiting for it go ahead.
+    // Force stop ends the process outright, for a turn that's stuck.
+    if (snap.run.concurrent && dev.pointbridge.remote.net.Jobs.working(snap.run.jobs, id)) {
+        items += MenuItem(R.drawable.ic_square, "Interrupt ${a.name}") { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
+        items += MenuItem(R.drawable.ic_x, "Force stop ${a.name}'s turn") { nav.run("/v1/run/stop", JSONObject().put("agent", id).put("mode", "kill"), quiet = true) }
+    }
     if (home != null) {
         val lead = (home.lead ?: home.members.firstOrNull()) == id
         items += MenuItem(

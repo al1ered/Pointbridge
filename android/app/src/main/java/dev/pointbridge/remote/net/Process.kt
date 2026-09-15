@@ -94,6 +94,7 @@ object Processes {
             "failed" -> "failed after "
             "stopped" -> "stopped after "
             "handedOff" -> "handed off after "
+            "interrupted" -> "interrupted after "
             else -> "worked for "
         }
         val time = duration(s.seconds(now))

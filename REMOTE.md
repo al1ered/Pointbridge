@@ -184,12 +184,12 @@ and reloads `/v1/state` on reconnect.
 
 | path | body | does |
 |---|---|---|
-| `/v1/chat/send` | `{"key","text","attachments"?:["id",…]}` | as the desktop composer: a bubble key requests that team; an agent key is a direct chat, or a request to its team when the row has `team` (a one-member bubble's key does the same as its agent's key). `text` may be empty when there are attachments (at most 10, ids from `/v1/attachments`). Never refused because something is running (see [Jobs](#jobs)); answers `data: {"queued"}`, true when the agent that takes it is busy and the message waits for it |
+| `/v1/chat/send` | `{"key","text","attachments"?:["id",…]}` | as the desktop composer: a bubble key requests that team; an agent key is a direct chat, or a request to its team when the row has `team` (a one-member bubble's key does the same as its agent's key). `text` may be empty when there are attachments (at most 10, ids from `/v1/attachments`). Never refused because something is running (see [Jobs](#jobs)); answers `data: {"queued","delivered"}`: `delivered` is `"running"` when the message went into a turn working in that chat right now (`queued` is then false), `"queued"` when it waits for a busy agent's next turn, `null` when it started a turn of its own; `queued` is true in the second case, for older phones |
 | `/v1/attachments` | the file's raw bytes | uploads a file for a later send (not JSON: see [Attachments](#attachments)). Answers `data:` the attachment |
 | `/v1/feedback` | `{"key","attachment","marks":[{"x","y","w","h","note"}],"text"?}` | *Send feedback*: draws the numbered marks onto a copy of the image, stores it as a new attachment and sends it to `key` like `/v1/chat/send`, with the notes written out under `text`. Marks are in the image's pixels; at least one, at most 50. Answers `data:` the new attachment |
 | `/v1/capture` | `{"url","width"?,"height"?,"full"?}` | screenshots a web page on the PC with headless Chrome (`width`×`height` CSS pixels, default 1440×900; `full` captures the whole page height) into a new attachment. Only http and https pages (an address without a scheme gets `https://`, or `http://` for localhost and IP addresses). Answers `data:` the attachment, or `ok:false` when the address isn't one, no Chrome is installed or the page fails to load |
 | `/v1/capture/screen` | `{}` | screenshots the PC's screen (`grim` on Wayland) into a new attachment. Answers `data:` the attachment |
-| `/v1/run/stop` | `{"job"?,"agent"?,"key"?}` | with nothing: stops everything. `job`: that job (`ok:false` when it isn't running). `agent`: the turn that agent is running (its job carries on without it; turns waiting for the agent go ahead). `key`: the jobs working in that chat |
+| `/v1/run/stop` | `{"job"?,"agent"?,"key"?,"mode"?}` | `job`: that job (`ok:false` when it isn't running). `agent`: the turn that agent is running (its job carries on without it; turns waiting for the agent go ahead). `key`: the jobs working in that chat. These **interrupt** unless `mode` is `"kill"`: running turns end at once but the agents keep their sessions, and the job starts nothing further (see [Jobs](#jobs)). With none of the three: everything, killed unless `mode` is `"interrupt"`. Any other `mode` is `400` |
 | `/v1/team/save` | `{}` | saves the team and bubbles |
 | `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?, "routes"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
 | `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?,"routes"?}` | like the agent editor's Save. Leaving out `effort`, `args` or `routes` keeps the agent's current value; an effort the new provider doesn't offer is then cleared. Refused while the agent is working or has work waiting |
@@ -236,6 +236,23 @@ that agent's next turn.
   there too, holding the copies. The chosen agent's or team's own chat keeps the originals. That chat counts as working
   in the job, so `/v1/run/stop {"key"}` for it stops the forwarded work. The routing prompt names who took the last
   request routed in that chat, so a follow-up about the same work goes back to them.
+- **Like a CLI in a terminal.** A message sent to a chat where an agent is running a chat or work turn right now (its
+  direct chat, or the chat a routed request came in) goes into that turn: Claude Code reads it at its next step
+  (`claude -p --input-format stream-json`), Codex through its app server's `turn/steer`. The chat gets the user's message
+  and a system note “Delivered to <agent> while it works.”; the reply covers it. Other CLIs (opencode, Qwen Code), and
+  agents busy in another chat, take it as their next turn instead. Those CLI processes stay open between turns (closed
+  after 10 idle minutes, at most 3 idle at once, and when Pointbridge quits); a later turn resumes the session.
+- **Interrupting.** Stopping a job, an agent or a chat interrupts by default, like Esc in a CLI: its running turns end at
+  once with their processes marked `interrupted`, the agents keep their sessions (what they read and did), turns waiting
+  for their agent don't start, and the job doesn't go on to later steps or a report. The chat says “Interrupted by you.
+  Send a message to continue.” holding the interrupted turns (for one agent's interrupt in a team job, “Interrupted
+  <agent>'s turn.”, and the rest of the job goes on). The next message in a direct chat continues the same session and
+  tells the agent it was interrupted. A message that was waiting for an interrupted turn still gets its turn. A CLI that
+  can't be interrupted in place has its process ended, reported the same way (opencode still continues its session).
+  `mode: "kill"`, the agent menu's *Force stop* and *Stop everything* end the processes and say “Stopped by you.” as before.
+- **Direct chats continue their session.** An agent's next turn in its direct chat, after a reply or an interrupt,
+  continues the CLI session of its last one there (Claude Code, opencode, Codex through its app server), with only the
+  new messages as its prompt; a CLI that can't continue it gets the recent conversation as before.
 - **Team edits** go on while jobs run: each job works from the team as it was when it started. Editing or removing an
   agent that is working or has work waiting is refused, and so is replacing the whole team from a template.
 - `run.busy` is true while any job runs; `run.status` is “Running”, “Running 2 jobs”, or how the last job ended.
@@ -437,9 +454,16 @@ The phone edits project files; saves go through the desktop, which reloads any c
 | `/v1/file/create` | `{"path","text"?}` | creates a new file (and missing folders) under the same path rules. Refused when it exists. Answers `data: {"hash"}` |
 | `/v1/complete` | `{"path","text","line","col","lang"?}` | completion at a 0-based `line`/`col` of the unsaved `text` (at most 1 MB). The file doesn't have to exist yet. `lang` overrides the language told from the file name (a `lang` name from `/v1/file`, e.g. `KOTLIN`). Answers `data: {"prefix":"get","items":[{"label":"getName()","insert":"getName()","kind":"method","detail":"String  Player","import":null,"caret":null}]}` |
 
-`/v1/complete` items, best first, at most 50:
+`/v1/complete` items, best first, at most 50 (templates that rank lower still follow at the end):
 - `kind` is `keyword`, `class`, `interface`, `enum`, `method`, `field`, `variable`, `constant`, `property`,
-  `function`, `module`, `snippet` or `word`.
+  `function`, `module`, `snippet`, `template` or `word`.
+- **Templates** (Java and Kotlin, as in the desktop editor; see NATIVE.md, Templates): a live template's
+  `label` is its abbreviation (`sout`, `fori`, `psvm`…) and a postfix template's its key after an
+  expression and a dot (`var`, `if`, `for`…); `detail` describes it. `insert` is the whole text filled in
+  with its defaults (it may span lines, indented like the caret's line), `caret` is where the template's end
+  marker is, and `replace` says how many characters before the cursor accepting replaces: the abbreviation,
+  or for a postfix template the expression, the dot and what follows it. Other items have no `replace`.
+  `import` is set when the template needs one (`opt` adds `java.util.Optional`).
 - `prefix` is the identifier part before the cursor that `insert` replaces. `detail` is a short type or
   container hint (or `null`).
 - `import` is set when accepting the item should also add that import (Java and Kotlin), or `null`.
@@ -593,7 +617,7 @@ A summary, carried by messages and events:
 - `agent` is the agent id; `key` the chat the turn worked for, as the runner named it (read messages by the key they
   arrive under). `purpose` is `chat`, `discuss`, `decide`, `work` or `report`; `label` what the agent was told it was
   doing when the turn started ("Deciding who does what").
-- `status` is `running`, `done`, `failed`, `stopped` or `handedOff`. `endedAt` is `0` while running.
+- `status` is `running`, `done`, `failed`, `stopped`, `handedOff` or `interrupted` (older phones may show that as done). `endedAt` is `0` while running.
 - `steps` counts the steps kept, `dropped` those that weren't; `counts` counts steps by kind (dropped ones included).
   `kept` is false when the steps are no longer stored.
 

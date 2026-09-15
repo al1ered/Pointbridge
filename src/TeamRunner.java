@@ -24,7 +24,7 @@ import java.util.function.Function;
  * rows go into it, and the message the turn ends in holds it.
  */
 final class TeamRunner implements Execution {
-    private static final Set<String> FINISHED = Set.of("Done", "Failed", "Stopped");
+    private static final Set<String> FINISHED = Set.of("Done", "Failed", "Stopped", "Interrupted");
     /** CLI processes at once, overall and per provider. */
     static final int MAX_PROCESSES = 4, MAX_PER_PROVIDER = 3;
 
@@ -39,6 +39,15 @@ final class TeamRunner implements Execution {
     private final Map<String, Mailbox> mailboxes = new ConcurrentHashMap<>();
     /** Who took the last routed request, by the chat it came in (shown to the router so follow-ups go back to them). */
     private final Map<String, String> lastRoute = new ConcurrentHashMap<>();
+    /**
+     * The CLI session an agent's direct chat continues, by {@link #sessionKey}: the next message there, after a reply or an
+     * interrupt, carries on the same conversation (the CLI already knows what was said and done).
+     */
+    private final Map<String, String> chatSessions = new ConcurrentHashMap<>();
+    /** Direct chats (by {@link #sessionKey}) whose agent was interrupted in its last turn there: the next turn is told. */
+    private final Set<String> interruptedChats = ConcurrentHashMap.newKeySet();
+    /** How the last message to each chat went ({@link #lastDelivery}). */
+    private final Map<String, String> deliveries = new ConcurrentHashMap<>();
     private String lastStatus = "Ready";
 
     TeamRunner(GpuWorkspace app) { this(new AppHost(app), new CliAgent()); }
@@ -87,7 +96,11 @@ final class TeamRunner implements Execution {
         /** Each turn's copy in {@link #mirror}, by the turn's id. */
         final Map<String, String> mirrors = new ConcurrentHashMap<>();
         final AtomicInteger failures = new AtomicInteger();
+        /** Running turns a user can talk into (direct chats and work), by process id, with their agent. */
+        final Map<String, String> conversational = new ConcurrentHashMap<>();
         volatile boolean stopped;
+        /** Interrupted by the user: running turns ended keeping their sessions, and nothing further starts. */
+        volatile boolean interrupted;
         /** The status it ended with; null while it runs. */
         volatile String ended;
         volatile Path dir;
@@ -107,6 +120,12 @@ final class TeamRunner implements Execution {
         }
 
         boolean live() { return !stopped && ended == null; }
+
+        /** Throws when the job was stopped or interrupted, so nothing further starts. */
+        void check() throws AgentBackend.Stopped {
+            if (interrupted) throw new AgentBackend.Stopped();
+            cancel.check();
+        }
 
         /** Text with the absolute paths of its files appended, as agents read it. */
         String withFiles(String text, List<Attachments.Attachment> files) { return RunnerPrompts.withFiles(text, files, store); }
@@ -286,6 +305,113 @@ final class TeamRunner implements Execution {
         for (Job job : jobs) stop(job);
     }
 
+    @Override public void interruptChat(String key) {
+        for (Job job : jobs) if (job.live() && worksIn(job, key)) interrupt(job);
+    }
+
+    /** Interrupts the turn an agent is running; the job carries on without it, and its session continues in the agent's next turn. */
+    @Override public void interruptAgent(String agentId) {
+        Object holder = gate.holder(agentId);
+        for (Job job : jobs) {
+            if (!job.live() || holder != job) continue;
+            job.turns.forEach((cancel, agent) -> { if (agent.equals(agentId) && !backend.interrupt(agentId)) cancel.cancel(); });
+        }
+    }
+
+    @Override public boolean interruptJob(String id) {
+        for (Job job : jobs) if (job.id.equals(id) && job.live()) { interrupt(job); return true; }
+        return false;
+    }
+
+    @Override public String lastDelivery(String key) { return deliveries.get(host.chatKey(key)); }
+
+    @Override public void close() { backend.close(); }
+
+    /**
+     * Interrupts a job: its running turns end at once keeping their sessions (a CLI that can't be interrupted in place is
+     * ended), turns waiting for their agent don't start, and no further steps of the plan run. Its chat says so once they've
+     * wound down; the next message there continues where the agent was.
+     */
+    private void interrupt(Job job) {
+        synchronized (job) {
+            if (!job.live() || job.interrupted) return;
+            job.interrupted = true;
+        }
+        job.turns.forEach((cancel, agentId) -> {
+            if (gate.holder(agentId) == job && backend.interrupt(agentId)) return;
+            cancel.cancel();
+        });
+    }
+
+    /** The job wound down after {@link #interrupt}: ends what still runs as interrupted and says so where it worked. */
+    private void interrupted(Job job) {
+        synchronized (job) {
+            if (job.stopped || job.ended != null) return;
+            for (List<String> t : job.typing) host.typing(t.get(0), t.get(1), false);
+            job.typing.clear();
+            for (String id : job.active.keySet()) if (shows(job, id)) host.state(id, "Interrupted", null);
+            job.active.clear();
+            for (String id : job.runningProcesses.keySet()) {
+                host.processEnd(id, AgentProcess.Status.INTERRUPTED);
+                String copy = job.mirrors.get(id);
+                if (copy != null) host.processEnd(copy, AgentProcess.Status.INTERRUPTED);
+            }
+            Map<String, List<String>> held = new LinkedHashMap<>();
+            held.put(job.threadKey, new ArrayList<>());
+            job.unattached.forEach((id, key) -> held.computeIfAbsent(key, k -> new ArrayList<>()).add(id));
+            List<String> copies = new ArrayList<>();
+            for (List<String> ids : held.values()) for (String id : ids) if (job.mirrors.containsKey(id)) copies.add(job.mirrors.get(id));
+            job.runningProcesses.clear();
+            job.unattached.clear();
+            String note = "Interrupted by you. Send a message to continue.";
+            host.message(job.threadKey, "system", note, Conversations.Kind.SYSTEM, List.of(), held.remove(job.threadKey));
+            held.forEach((key, ids) -> host.message(key, "system", note, Conversations.Kind.SYSTEM, List.of(), ids));
+            if (job.mirror != null) host.message(job.mirror, "system", note, Conversations.Kind.SYSTEM, List.of(), copies);
+        }
+        finish(job, "Interrupted");
+        // Messages that waited for this job's turn still get answered, continuing where the agent was.
+        List<Note> waiting = null;
+        Team.Agent agent = null;
+        if (job.mailbox != null) synchronized (job.mailbox) {
+            if (job.mailbox.taker == job && job.mailbox.pending != null) {
+                waiting = job.mailbox.pending;
+                job.mailbox.pending = null;
+                job.mailbox.taker = null;
+                agent = job.team.agent(Conversations.targetId(job.threadKey));
+            }
+        }
+        if (waiting != null && agent != null) for (Note n : waiting) submitChat(job.team, agent, n.text(), n.files(), job.mirror, false, false);
+    }
+
+    /** A direct chat's session slot: the chat (as it shows) and the agent answering there. */
+    private static String sessionKey(String chatKey, String agentId) { return chatKey + "|" + agentId; }
+
+    /**
+     * Hands a message sent to {@code key} to a turn working there right now (a direct chat's, or a routed request's shown in
+     * the chat it came from), like typing into a CLI while it works; returns the agent that got it, or null. UI thread.
+     */
+    private Team.Agent deliverRunning(RunnerHost.Snapshot team, String key, String text, List<Attachments.Attachment> files) {
+        String chat = host.chatKey(key);
+        for (Job job : jobs) {
+            if (!job.live() || job.interrupted) continue;
+            boolean mirrored = job.mirror != null && host.chatKey(job.mirror).equals(chat);
+            for (Map.Entry<String, String> e : job.conversational.entrySet()) {
+                String thread = job.runningProcesses.get(e.getKey()), agentId = e.getValue();
+                if (thread == null || gate.holder(agentId) != job) continue;
+                if (!mirrored && !host.chatKey(thread).equals(chat)) continue;
+                if (!backend.deliver(agentId, job.withFiles(text, files))) continue;
+                Team.Agent agent = team.agent(agentId);
+                String name = agent == null ? "the agent" : agent.name();
+                userMessage(key, text, files);
+                if (!host.chatKey(thread).equals(chat)) userMessage(thread, text, files);
+                host.message(key, "system", "Delivered to " + name + " while it works.", Conversations.Kind.SYSTEM);
+                deliveries.put(chat, "running");
+                return agent;
+            }
+        }
+        return null;
+    }
+
     @Override public void sendToBubble(String bubbleId, String text) { sendToBubble(bubbleId, text, List.of()); }
 
     @Override public void sendToAgent(String agentId, String text) { sendToAgent(agentId, text, List.of()); }
@@ -297,6 +423,8 @@ final class TeamRunner implements Execution {
         RunnerHost.Snapshot team = host.snapshot();
         RunnerHost.Bubble bubble = team.bubble(bubbleId);
         if (bubble == null) { host.message(key, "system", "That bubble no longer exists.", Conversations.Kind.SYSTEM); return; }
+        deliveries.remove(host.chatKey(key));
+        if (deliverRunning(team, key, text == null ? "" : text.strip(), files) != null) return;
         submitTeam(team, bubble, text == null ? "" : text.strip(), files, host.recent(key, 6), true, null);
     }
 
@@ -307,7 +435,9 @@ final class TeamRunner implements Execution {
         RunnerHost.Snapshot team = host.snapshot();
         Team.Agent agent = team.agent(agentId);
         if (agent == null) { host.message(key, "system", "That agent no longer exists.", Conversations.Kind.SYSTEM); return; }
-        submitChat(team, agent, text == null ? "" : text.strip(), files, null);
+        deliveries.remove(host.chatKey(key));
+        if (deliverRunning(team, key, text == null ? "" : text.strip(), files) != null) return;
+        submitChat(team, agent, text == null ? "" : text.strip(), files, null, true, true);
     }
 
     /** A request to a bubble: its own job, next to whatever else runs. {@code mayRoute}: a request to the main bubble may go through its router. */
@@ -335,12 +465,13 @@ final class TeamRunner implements Execution {
      * A message to an agent's direct chat. It's posted at once; the agent answers it in its next turn, which starts now when
      * the agent is free or waits for its current one. Messages that arrive while that turn waits join it.
      */
-    private void submitChat(RunnerHost.Snapshot team, Team.Agent agent, String request, List<Attachments.Attachment> files, String origin) {
+    private void submitChat(RunnerHost.Snapshot team, Team.Agent agent, String request, List<Attachments.Attachment> files, String origin, boolean fromUser, boolean post) {
         String key = Conversations.agentKey(agent.id());
         Mailbox box = mailboxes.computeIfAbsent(key, k -> new Mailbox());
         Job job;
         synchronized (box) {
-            userMessage(key, request, files);
+            if (post) userMessage(key, request, files);
+            if (fromUser && (box.pending != null || gate.busy(agent.id()))) deliveries.put(host.chatKey(key), "queued");
             if (box.pending != null) {
                 box.pending.add(new Note(request, files));
                 // It joins a turn that hasn't started yet, which then shows in the chat it was routed from too.
@@ -476,25 +607,35 @@ final class TeamRunner implements Execution {
             RunnerHost.Bubble bubble = job.team.groupOf(agent.id());
             List<Note> taken = new ArrayList<>();
             List<Attachments.Attachment> files = new ArrayList<>();
+            // The chat's session continues: after a reply or an interrupt, the CLI already has the conversation.
+            String slot = sessionKey(chat(job.team, key), agent.id());
+            String session = chatSessions.get(slot);
+            if (session != null) job.sessions.put(agent.id(), session);
+            boolean afterInterrupt = interruptedChats.remove(slot);
             // Built when the turn starts: it answers every message that waited for it, after the replies to earlier ones.
-            Outcome reply = turn(job, bubble, agent, AgentBackend.Purpose.CHAT, key, "Working", "Reading your message", true, files, a -> {
+            Function<Team.Agent, List<String>> texts = a -> {
                 if (taken.isEmpty()) {
                     taken.addAll(takeMail(job));
                     for (Note n : taken) files.addAll(n.files());
                 }
+                List<String> out = new ArrayList<>();
+                for (Note n : taken) out.add(job.withFiles(n.text(), n.files()));
+                return out;
+            };
+            Outcome reply = turn(job, bubble, agent, AgentBackend.Purpose.CHAT, key, "Working", "Reading your message", true, files, a -> {
+                List<String> said = texts.apply(a);
                 List<Conversations.Message> recent = host.recent(key, RunnerPrompts.TRANSCRIPT + taken.size());
                 List<RunnerPrompts.Line> history = lines(job, withoutLastUser(recent, taken.size()));
-                List<String> texts = new ArrayList<>();
-                for (Note n : taken) texts.add(job.withFiles(n.text(), n.files()));
-                return RunnerPrompts.chat(job.context(), a, history, RunnerPrompts.messages(texts));
-            });
+                return RunnerPrompts.chat(job.context(), a, history, RunnerPrompts.messages(said), afterInterrupt);
+            }, a -> RunnerPrompts.chatContinued(RunnerPrompts.messages(texts.apply(a)), afterInterrupt));
             if (reply != null) {
                 say(job, key, reply.by().id(), reply.text().strip(), Conversations.Kind.TEXT, reply.files(), reply.processes());
                 state(job, reply.by().id(), null, null);
             }
             finish(job, reply == null ? "Run ended" : "Complete");
         } catch (AgentBackend.Stopped stopped) {
-            // stop() already reported it.
+            // stop() already reported it; an interrupt is reported once the job has wound down.
+            if (job.interrupted) interrupted(job);
         }
     }
 
@@ -585,7 +726,7 @@ final class TeamRunner implements Execution {
                         : "Sent to the whole team (" + route.difficulty() + (route.why().isBlank() ? "" : ": " + route.why()) + ").";
                 say(job, key, "system", note, Conversations.Kind.SYSTEM, List.of(), held);
                 prepareFolder(job);
-                job.cancel.check();
+                job.check();
                 deliver(job, main, job.request, job.requestFiles, null, history, 0);
                 wrapUp(job);
                 return;
@@ -602,11 +743,12 @@ final class TeamRunner implements Execution {
                 Team.Agent target = job.team.agent(t.id());
                 say(job, key, "system", "Sent to " + target.name() + " (" + why + ").", Conversations.Kind.SYSTEM, List.of(), held);
                 lastRoute.put(chat(job.team, key), target.name());
-                submitChat(job.team, target, job.request, job.requestFiles, key);
+                submitChat(job.team, target, job.request, job.requestFiles, key, false, true);
             }
             finish(job, "Routed");
         } catch (AgentBackend.Stopped stopped) {
-            // stop() already reported it.
+            // stop() already reported it; an interrupt is reported once the job has wound down.
+            if (job.interrupted) interrupted(job);
         }
     }
 
@@ -648,11 +790,12 @@ final class TeamRunner implements Execution {
         clearStates(job);
         try {
             prepareFolder(job);
-            job.cancel.check();
+            job.check();
             deliver(job, bubble, job.request, job.requestFiles, null, history, 0);
             wrapUp(job);
         } catch (AgentBackend.Stopped stopped) {
-            // stop() already reported it.
+            // stop() already reported it; an interrupt is reported once the job has wound down.
+            if (job.interrupted) interrupted(job);
         }
     }
 
@@ -673,7 +816,7 @@ final class TeamRunner implements Execution {
      */
     private Reported deliver(Job job, RunnerHost.Bubble bubble, String task, List<Attachments.Attachment> taskFiles, RunnerHost.Bubble from,
                              List<RunnerPrompts.Line> history, int depth) throws AgentBackend.Stopped {
-        job.cancel.check();
+        job.check();
         RunnerHost.Snapshot team = job.team;
         String key = Conversations.bubbleKey(bubble.id());
         if (depth > 16) return new Reported("“" + bubble.name() + "” is nested too deeply; the job was not delivered.", List.of());
@@ -754,7 +897,7 @@ final class TeamRunner implements Execution {
         List<Result> results = runPlanned(job, bubble, members, decider, jobs, depth, key);
 
         // 4. Report back: one job's report goes up as it is; several get the lead's summary.
-        job.cancel.check();
+        job.check();
         Reported sent;
         if (results.size() == 1) {
             sent = results.getFirst().reported();
@@ -814,7 +957,7 @@ final class TeamRunner implements Execution {
                 try {
                     List<RunnerPrompts.Line> earlier = new ArrayList<>();
                     for (CompletableFuture<Result> d : waitsFor) earlier.add(d.join().line());
-                    job.cancel.check();
+                    job.check();
                     future.complete(runOne(job, bubble, decider, planned, earlier, depth, key));
                 } catch (Throwable e) {
                     future.completeExceptionally(e instanceof CompletionException && e.getCause() != null ? e.getCause() : e);
@@ -840,7 +983,7 @@ final class TeamRunner implements Execution {
     }
 
     private Result runOne(Job job, RunnerHost.Bubble bubble, Team.Agent decider, Planned a, List<RunnerPrompts.Line> earlier, int depth, String key) throws AgentBackend.Stopped {
-        job.cancel.check();
+        job.check();
         RunnerHost.Snapshot team = job.team;
         String text = RunnerPrompts.withEarlier(a.job(), earlier);
         if (a.target().bubble()) {
@@ -895,10 +1038,20 @@ final class TeamRunner implements Execution {
      */
     private Outcome turn(Job job, RunnerHost.Bubble bubble, Team.Agent agent, AgentBackend.Purpose purpose, String threadKey,
                          String status, String doing, boolean canEdit, List<Attachments.Attachment> files, Function<Team.Agent, String> prompt) throws AgentBackend.Stopped {
+        return turn(job, bubble, agent, purpose, threadKey, status, doing, canEdit, files, prompt, null);
+    }
+
+    /**
+     * {@code continued}, when given, is the prompt for a turn that continues the agent's session (the CLI already has the
+     * conversation, so it only needs what's new); {@code prompt} is then the one for a fresh session.
+     */
+    private Outcome turn(Job job, RunnerHost.Bubble bubble, Team.Agent agent, AgentBackend.Purpose purpose, String threadKey,
+                         String status, String doing, boolean canEdit, List<Attachments.Attachment> files, Function<Team.Agent, String> prompt,
+                         Function<Team.Agent, String> continued) throws AgentBackend.Stopped {
         Team.Agent who = agent;
         boolean handedOff = false;
         while (true) {
-            job.cancel.check();
+            job.check();
             if (job.limited.contains(who.id())) {
                 // No turn runs, so the notes and the hand-off row don't belong to an earlier turn of this agent.
                 job.lastProcess.remove(who.id());
@@ -919,21 +1072,31 @@ final class TeamRunner implements Execution {
             } catch (AgentBackend.Stopped e) {
                 job.turns.remove(cancel);
                 unlink.run();
-                if (job.cancel.cancelled()) throw e;
+                if (job.cancel.cancelled() || job.interrupted) throw e;
                 say(job, threadKey, "system", "Stopped " + actor.name() + " before its turn started.", Conversations.Kind.SYSTEM);
                 return null;
             }
             try {
                 job.participants.add(actor.id());
                 Path dir = job.dir == null ? job.team.project() : job.dir;
+                String resume = job.sessions.get(actor.id());
                 String text = prompt.apply(actor);
-                AgentBackend.Turn t = new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), text, dir, canEdit, readDir(job), images(job, files), job.sessions.get(actor.id()));
+                AgentBackend.Turn t = resume != null && continued != null
+                        ? new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), continued.apply(actor), dir, canEdit, readDir(job), images(job, files), resume, text)
+                        : new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), text, dir, canEdit, readDir(job), images(job, files), resume);
                 state(job, actor.id(), status, doing);
                 typing(job, threadKey, actor.id(), true);
                 output(job, actor.id(), "── " + actor.name() + " · " + actor.provider() + " ──\n");
                 String process = startProcess(job, threadKey, actor, purpose, doing);
+                if (t.conversational()) job.conversational.put(process, actor.id());
                 try {
-                    String reply = backend.run(t, listener(job, actor, status, process), cancel);
+                    String reply;
+                    try {
+                        reply = backend.run(t, listener(job, actor, status, process), cancel);
+                    } finally {
+                        if (purpose == AgentBackend.Purpose.CHAT && job.sessions.get(actor.id()) != null)
+                            chatSessions.put(sessionKey(chat(job.team, threadKey), actor.id()), job.sessions.get(actor.id()));
+                    }
                     if (reply == null || reply.isBlank()) throw new IOException("returned an empty reply");
                     job.failed.remove(actor.id());
                     endProcess(job, process, AgentProcess.Status.DONE);
@@ -942,8 +1105,21 @@ final class TeamRunner implements Execution {
                     Attachments.Shared shared = job.store.extract(reply, dir);
                     if (shared.text().isBlank() && shared.files().isEmpty()) return new Outcome(actor, reply, List.of(), process);
                     return new Outcome(actor, shared.text(), shared.files(), process);
+                } catch (AgentBackend.Interrupted e) {
+                    if (job.stopped) throw new AgentBackend.Stopped();
+                    if (purpose == AgentBackend.Purpose.CHAT) interruptedChats.add(sessionKey(chat(job.team, threadKey), actor.id()));
+                    if (job.interrupted) {
+                        // The whole job was interrupted: interrupted(job) ends this turn's process with the others and says so once.
+                        state(job, actor.id(), "Interrupted", null);
+                        throw new AgentBackend.Stopped();
+                    }
+                    // Only this agent's turn: it ends keeping its session, the job goes on.
+                    endProcess(job, process, AgentProcess.Status.INTERRUPTED);
+                    state(job, actor.id(), "Interrupted", null);
+                    say(job, threadKey, "system", "Interrupted " + actor.name() + "'s turn.", Conversations.Kind.SYSTEM, List.of(), List.of(process));
+                    return null;
                 } catch (AgentBackend.Stopped e) {
-                    if (job.stopped || job.cancel.cancelled()) throw e;
+                    if (job.stopped || job.cancel.cancelled() || job.interrupted) throw e;
                     // Stopped on its own: this turn ends, the job goes on.
                     endProcess(job, process, AgentProcess.Status.STOPPED);
                     state(job, actor.id(), "Stopped", null);
@@ -965,7 +1141,7 @@ final class TeamRunner implements Execution {
                     who = next;
                     handedOff = true;
                 } catch (Exception e) {
-                    if (job.stopped || job.cancel.cancelled()) throw new AgentBackend.Stopped();
+                    if (job.stopped || job.cancel.cancelled() || job.interrupted) throw new AgentBackend.Stopped();
                     String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     job.failures.incrementAndGet();
                     job.failed.add(actor.id());
@@ -975,6 +1151,7 @@ final class TeamRunner implements Execution {
                     say(job, threadKey, "system", actor.name() + " failed: " + CliAgent.clip(message, 300), Conversations.Kind.SYSTEM, List.of(), List.of(process));
                     return null;
                 } finally {
+                    job.conversational.remove(process);
                     typing(job, threadKey, actor.id(), false);
                 }
             } finally {

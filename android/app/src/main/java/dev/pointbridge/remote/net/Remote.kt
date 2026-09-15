@@ -589,7 +589,8 @@ class Remote(private val context: Context) {
                 val o = items.getJSONObject(i)
                 Completion(o.optString("label"), o.optString("insert", o.optString("label")), o.optString("kind", "word"),
                     o.optString("detail").takeIf { it.isNotBlank() && !o.isNull("detail") }, o.optString("import").takeIf { it.isNotBlank() && !o.isNull("import") },
-                    if (o.has("caret") && !o.isNull("caret")) o.optInt("caret") else null)
+                    if (o.has("caret") && !o.isNull("caret")) o.optInt("caret") else null,
+                    if (o.has("replace") && !o.isNull("replace")) o.optInt("replace") else null)
             }
         } catch (_: Exception) {
             null

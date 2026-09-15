@@ -334,6 +334,7 @@ final class CodeView {
             tab.editedAt = now();
             if (tab.doc.dirty()) tab.preview = false;
         }
+        tickSuggestion(tab);
         float top = y + HEADER + 6;
         String banner = bannerText(tab);
         if (banner != null) {
@@ -606,11 +607,23 @@ final class CodeView {
             }
         }
         drawBracketMatch(tab, first, last, originX, originY, lineHpx, advPx);
+        drawTemplateStops(tab, first, last, originX, originY, lineHpx, advPx, focused);
 
         // Text.
         gpu.clip(textLeft - 2, y, w - gutterW + 2, eh);
         int firstVisual = Math.max(0, (int) Math.floor(tab.scrollX / adv) - 1), lastVisual = firstVisual + (int) Math.ceil(textW / adv) + 12;
+        InlineCompletion.Suggestion ghost = suggestionFor(tab);
+        ghostLine = -1;
+        if (ghost != null) {
+            String lineText = doc.line(ghost.at().line());
+            String firstGhost = ghost.text().split("\n", -1)[0];
+            String combined = lineText.substring(0, ghost.at().col()) + firstGhost;
+            ghostLine = ghost.at().line();
+            ghostCol = ghost.at().col();
+            ghostShift = ghost.text().indexOf('\n') >= 0 ? 0 : CodeDocument.visualWidth(combined) - CodeDocument.visualColumn(lineText, ghost.at().col());
+        }
         for (int i = first; i <= last; i++) drawLine(tab, i, originX, originY + i * lineHpx + baseline, firstVisual, lastVisual);
+        if (ghost != null) drawSuggestion(tab, ghost, first, last, originX, originY, lineHpx, baseline, x, w);
 
         // Caret.
         if (focused && !(findOpen && findFocused) && doc.line >= first && doc.line <= last) {
@@ -678,15 +691,18 @@ final class CodeView {
         int[] spans = index < tab.valid ? tab.spans[index] : null;
         int spanCount = spans == null ? 0 : spans.length / 3, span = 0;
         int visual = 0, advPx = atlas.advance;
+        // An inline suggestion on this line pushes the rest of it right.
+        int shiftFrom = index == ghostLine ? ghostCol : Integer.MAX_VALUE;
         for (int c = 0; c < text.length() && visual <= lastVisual; c++) {
             char ch = text.charAt(c);
             if (ch == '\t') { visual = (visual / CodeDocument.TAB + 1) * CodeDocument.TAB; continue; }
             boolean pair = Character.isHighSurrogate(ch) && c + 1 < text.length() && Character.isLowSurrogate(text.charAt(c + 1));
-            if (visual >= firstVisual && ch != ' ') {
+            int shown = c >= shiftFrom ? visual + ghostShift : visual;
+            if (shown >= firstVisual && ch != ' ') {
                 while (span < spanCount && spans[span * 3 + 1] <= c) span++;
                 int kind = span < spanCount && spans[span * 3] <= c ? spans[span * 3 + 2] : Syntax.TEXT;
                 int colour = Syntax.colour(kind);
-                float x = originX + visual * advPx;
+                float x = originX + shown * advPx;
                 if (pair || !atlas.glyph(ch, x, baseline, colour)) {
                     String glyph = pair ? text.substring(c, c + 2) : String.valueOf(ch);
                     app.gpu.textBaseline(glyph, px(x), px(baseline), FONT, colour, GpuContext.MONO);
@@ -953,6 +969,7 @@ final class CodeView {
     void press(int button, int mods) {
         Ui ui = app.ui;
         closeCompletion();
+        if (ai != null) ai.dismiss();
         if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
             Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
             if (hit != null && (hit.id().startsWith("code.tab.") || hit.id().startsWith("code.close."))) {
@@ -1223,7 +1240,10 @@ final class CodeView {
         completionSwallowSpace = false;
         if (findOpen && findFocused && findKey(tab, key, ctrl, shift)) return true;
         if (completionKey(tab, key, ctrl, shift, alt)) return true;
+        if (templateKey(tab, key, ctrl, shift, alt)) return true;
+        if (suggestionKey(tab, key, ctrl, shift, alt)) return true;
         int version = doc.version;
+        int[] templateBefore = templateBefore(tab);
         int page = Math.max(1, (int) (eh / Math.max(1, lineH)) - 1);
         boolean edits = editable(tab);
         switch (key) {
@@ -1305,6 +1325,8 @@ final class CodeView {
             if (key == GLFW_KEY_BACKSPACE && !ctrl) requestCompletion(tab, completionExplicit);
             else closeCompletion();
         }
+        templateAfter(tab, templateBefore);
+        if (doc.version != version) suggestionEdited(tab);
         touched = now();
         boolean quiet = key == GLFW_KEY_ESCAPE || (ctrl && (key == GLFW_KEY_S || key == GLFW_KEY_C || key == GLFW_KEY_INSERT || key == GLFW_KEY_W || key == GLFW_KEY_G));
         if (!quiet && active == tab) revealPending = true;
@@ -1323,7 +1345,9 @@ final class CodeView {
         }
         if (codepoint == ' ' && completionSwallowSpace) { completionSwallowSpace = false; return true; }
         if (!editable(tab)) { readOnlyToast(tab); return true; }
+        int[] templateBefore = templateBefore(tab);
         tab.doc.type(new String(Character.toChars(codepoint)));
+        templateAfter(tab, templateBefore);
         tab.preview = false;
         touched = now();
         revealPending = true;
@@ -1331,6 +1355,7 @@ final class CodeView {
         boolean word = Character.isBmpCodePoint(codepoint) && Completion.isIdent((char) codepoint);
         if ((word || codepoint == '.') && (completionOpen() || autoCompletes(tab.lang))) requestCompletion(tab, completionOpen() && completionExplicit);
         else closeCompletion();
+        suggestionEdited(tab);
         return true;
     }
 
@@ -1436,8 +1461,18 @@ final class CodeView {
         if (tab == null || r == null || index < 0 || index >= r.items().size()) return;
         Completion.Item item = r.items().get(index);
         CodeDocument doc = tab.doc;
+        if (item.expansion() != null) {
+            expandTemplate(tab, item, r.prefix());
+            tab.preview = false;
+            touched = now();
+            revealPending = true;
+            if (app.ui != null) app.ui.focus("code");
+            return;
+        }
         Completion.ImportEdit imp = item.importName() == null ? null : Completion.importEdit(tab.lang, doc.snapshot(), item.importName());
+        int[] templateBefore = templateBefore(tab);
         doc.complete(r.prefix().length(), item.insert(), item.caret(), imp == null ? null : imp.text(), imp == null ? -1 : imp.line());
+        templateAfter(tab, templateBefore);
         tab.preview = false;
         touched = now();
         revealPending = true;
@@ -1496,6 +1531,7 @@ final class CodeView {
                 case "interface" -> "I";
                 case "enum" -> "E";
                 case "keyword" -> "k";
+                case "template" -> "t";
                 default -> "w";
             };
             int tint = switch (item.kind()) {
@@ -1505,6 +1541,7 @@ final class CodeView {
                 case "constant" -> Syntax.colour(Syntax.CONSTANT);
                 case "class", "interface", "enum" -> Syntax.colour(Syntax.TYPE);
                 case "keyword" -> Syntax.colour(Syntax.KEYWORD);
+                case "template" -> Syntax.colour(Syntax.STRING);
                 default -> Ui.TEXT_3;
             };
             float bw = 18;
@@ -1522,6 +1559,332 @@ final class CodeView {
         }
         gpu.unclip();
         gpu.popOpacity();
+    }
+
+    // ── Templates ─────────────────────────────────────────────────────────
+
+    /** A template being filled in: each stop's ranges as {line, col, length} (the first is typed in, the rest mirror it), the current stop, and where it ends. */
+    private final class TemplateSession {
+        final Tab tab;
+        final List<List<int[]>> stops = new ArrayList<>();
+        int index;
+        int[] end;
+
+        TemplateSession(Tab tab) { this.tab = tab; }
+
+        int[] primary() { return stops.get(index).getFirst(); }
+    }
+
+    private TemplateSession template;
+
+    /** Replaces the typed abbreviation (or the postfix expression) with the template and selects its first stop. */
+    private void expandTemplate(Tab tab, Completion.Item item, String prefix) {
+        CodeDocument doc = tab.doc;
+        CodeTemplates.Expansion e = item.expansion();
+        Completion.ImportEdit imp = item.importName() == null ? null : Completion.importEdit(tab.lang, doc.snapshot(), item.importName());
+        int[] start = doc.expand(item.replaced(prefix), e.text(), imp == null ? null : imp.text(), imp == null ? -1 : imp.line());
+        if (start == null) return;
+        template = null;
+        int[] end = e.end() >= 0 ? positionIn(start, e.text(), e.end()) : null;
+        if (e.stops().isEmpty()) {
+            if (end != null) doc.setCaret(end[0], end[1], false);
+            return;
+        }
+        TemplateSession t = new TemplateSession(tab);
+        for (CodeTemplates.Stop stop : e.stops()) {
+            List<int[]> ranges = new ArrayList<>();
+            for (int[] r : stop.ranges()) {
+                int[] at = positionIn(start, e.text(), r[0]);
+                ranges.add(new int[]{at[0], at[1], r[1] - r[0]});
+            }
+            t.stops.add(ranges);
+        }
+        t.end = end;
+        template = t;
+        selectStop(t);
+    }
+
+    /** Line and column of {@code offset} into {@code text} inserted at {@code start}. */
+    private static int[] positionIn(int[] start, String text, int offset) {
+        int line = start[0], lastBreak = -1;
+        for (int i = 0; i < offset && i < text.length(); i++) if (text.charAt(i) == '\n') { line++; lastBreak = i; }
+        return new int[]{line, lastBreak < 0 ? start[1] + offset : offset - lastBreak - 1};
+    }
+
+    private void selectStop(TemplateSession t) {
+        int[] r = t.primary();
+        t.tab.doc.select(r[0], r[1], r[0], r[1] + r[2]);
+        touched = now();
+        revealPending = true;
+    }
+
+    /** Whether the session still applies: its tab is showing and the caret (or selection) is inside the current stop. */
+    private boolean templateValid(Tab tab) {
+        TemplateSession t = template;
+        if (t == null || t.tab != tab || active != tab) return false;
+        CodeDocument doc = tab.doc;
+        int[] r = t.primary();
+        if (r[0] >= doc.lineCount() || r[1] + r[2] > doc.line(r[0]).length()) return false;
+        return doc.line == r[0] && doc.anchorLine == r[0] && Math.min(doc.col, doc.anchorCol) >= r[1] && Math.max(doc.col, doc.anchorCol) <= r[1] + r[2];
+    }
+
+    /** Tab and Shift+Tab walk the stops; Enter jumps to the end; Esc leaves the caret where it is. */
+    private boolean templateKey(Tab tab, int key, boolean ctrl, boolean shift, boolean alt) {
+        if (template == null) return false;
+        if (!templateValid(tab)) { template = null; return false; }
+        TemplateSession t = template;
+        switch (key) {
+            case GLFW_KEY_TAB -> {
+                if (ctrl || alt) return false;
+                if (shift) { if (t.index > 0) t.index--; selectStop(t); return true; }
+                if (t.index + 1 < t.stops.size()) { t.index++; selectStop(t); return true; }
+                finishTemplate(t, true);
+                return true;
+            }
+            case GLFW_KEY_ENTER, GLFW_KEY_KP_ENTER -> {
+                if (ctrl || alt || shift) return false;
+                finishTemplate(t, true);
+                return true;
+            }
+            case GLFW_KEY_ESCAPE -> {
+                template = null;
+                t.tab.doc.collapse();
+                return true;
+            }
+            default -> { return false; }
+        }
+    }
+
+    private void finishTemplate(TemplateSession t, boolean toEnd) {
+        template = null;
+        CodeDocument doc = t.tab.doc;
+        if (toEnd && t.end != null && t.end[0] < doc.lineCount() && t.end[1] <= doc.line(t.end[0]).length()) doc.setCaret(t.end[0], t.end[1], false);
+        else doc.collapse();
+        touched = now();
+        revealPending = true;
+    }
+
+    /** Before an edit during a session: {line count, length of the current stop's line}; null without a session. */
+    private int[] templateBefore(Tab tab) {
+        if (template == null) return null;
+        if (!templateValid(tab)) { template = null; return null; }
+        return new int[]{tab.doc.lineCount(), tab.doc.line(template.primary()[0]).length()};
+    }
+
+    /** After an edit: the current stop takes what was typed, its mirrors follow, and everything after them on those lines moves along. */
+    private void templateAfter(Tab tab, int[] before) {
+        TemplateSession t = template;
+        if (before == null || t == null || t.tab != tab) return;
+        CodeDocument doc = tab.doc;
+        if (doc.lineCount() != before[0]) { template = null; return; }
+        int[] r = t.primary();
+        int delta = doc.line(r[0]).length() - before[1];
+        boolean inside = doc.line == r[0] && doc.anchorLine == r[0] && Math.min(doc.col, doc.anchorCol) >= r[1] && Math.max(doc.col, doc.anchorCol) <= r[1] + r[2] + delta;
+        if (!inside) { template = null; return; }
+        if (delta == 0) return;
+        int oldEnd = r[1] + r[2];
+        r[2] += delta;
+        shiftStops(t, r, r[0], oldEnd, delta);
+        String value = doc.line(r[0]).substring(r[1], r[1] + r[2]);
+        List<int[]> ranges = t.stops.get(t.index);
+        for (int k = 1; k < ranges.size(); k++) {
+            int[] m = ranges.get(k);
+            if (m[0] >= doc.lineCount() || m[1] + m[2] > doc.line(m[0]).length()) continue;
+            int oldLength = m[2], mEnd = m[1] + oldLength;
+            doc.mirror(m[0], m[1], oldLength, value);
+            int d = value.length() - oldLength;
+            m[2] = value.length();
+            shiftStops(t, m, m[0], mEnd, d);
+        }
+    }
+
+    /** Moves every stop range (but {@code except}) and the end on {@code line} at or after {@code fromCol} by {@code delta}. */
+    private static void shiftStops(TemplateSession t, int[] except, int line, int fromCol, int delta) {
+        if (delta == 0) return;
+        for (List<int[]> ranges : t.stops) for (int[] q : ranges) if (q != except && q[0] == line && q[1] >= fromCol) q[1] += delta;
+        if (t.end != null && t.end[0] == line && t.end[1] >= fromCol) t.end[1] += delta;
+    }
+
+    /** The stops as soft fills behind the text, the current one brighter; no outlines. */
+    private void drawTemplateStops(Tab tab, int first, int last, float originX, float originY, int lineHpx, int advPx, boolean focused) {
+        TemplateSession t = template;
+        if (t == null || t.tab != tab) return;
+        if (!templateValid(tab)) { template = null; return; }
+        for (int s = 0; s < t.stops.size(); s++) {
+            for (int[] r : t.stops.get(s)) {
+                if (r[0] < first || r[0] > last || r[0] >= tab.doc.lineCount()) continue;
+                String text = tab.doc.line(r[0]);
+                if (r[1] + r[2] > text.length()) continue;
+                float x0 = px(originX + CodeDocument.visualColumn(text, r[1]) * advPx), x1 = px(originX + CodeDocument.visualColumn(text, r[1] + r[2]) * advPx);
+                if (x1 - x0 < 3) { x0 -= 1.5f; x1 = x0 + 3; }
+                float ly = px(originY + r[0] * lineHpx);
+                int colour = s == t.index ? Ui.alpha(Ui.BLUE, focused ? .22f : .14f) : Ui.alpha(Ui.TEXT_2, .12f);
+                Render2D.fillRound(app.gpu, x0 - 1, ly + 1, x1 - x0 + 2, lineH - 2, 3, colour);
+            }
+        }
+    }
+
+    // ── Inline AI suggestions ─────────────────────────────────────────────
+
+    private static final int GHOST = Ui.TEXT_3;
+    private InlineCompletion.Controller ai;
+    /** The line, column and width (visual columns) of an inline suggestion being drawn; -1 when none. */
+    private int ghostLine = -1, ghostCol, ghostShift;
+
+    private InlineCompletion.Controller ai() {
+        if (ai == null) ai = new InlineCompletion.Controller(InlineCompletion.ollama(InlineCompletion.base()), app::post, null);
+        return ai;
+    }
+
+    void dismissSuggestion() { if (ai != null) ai.dismiss(); }
+
+    /** For the status bar: "off", "offline" (Ollama isn't answering), "working" or "on". */
+    String suggestionState() {
+        if (!app.aiCompletion) return "off";
+        if (!InlineCompletion.reachable()) return "offline";
+        return ai != null && ai.working() ? "working" : "on";
+    }
+
+    private InlineCompletion.Anchor anchor(Tab tab) { return new InlineCompletion.Anchor(tab.uid, tab.doc.version, tab.doc.line, tab.doc.col); }
+
+    private static boolean suggestsIn(Syntax.Lang lang) {
+        return switch (lang) {
+            case PLAIN, MARKDOWN, JSON, PROPERTIES -> false;
+            default -> true;
+        };
+    }
+
+    /** A suggestion may be asked for: AI on, a focused editable code tab in a focused window, no popup, template, find bar or selection, and the rest of the line only closers. */
+    private boolean suggestionAllowed(Tab tab) {
+        if (!app.aiCompletion || app.smoke() || tab == null || tab != active || !editable(tab) || !suggestsIn(tab.lang)) return false;
+        if (app.ui == null || !"code".equals(app.ui.focus) || !app.pacer.focused || findOpen || completionOpen() || template != null) return false;
+        CodeDocument doc = tab.doc;
+        if (doc.hasSelection() || !InlineCompletion.reachable()) return false;
+        String rest = doc.line(doc.line).substring(Math.min(doc.col, doc.line(doc.line).length()));
+        return rest.isBlank() || rest.strip().chars().allMatch(c -> ")]}>;,\"'`".indexOf(c) >= 0);
+    }
+
+    private void suggestionEdited(Tab tab) {
+        if (!app.aiCompletion || app.smoke()) return;
+        InlineCompletion.refresh(now(), 60, InlineCompletion.base(), null);
+        ai().edited(anchor(tab), now(), suggestionAllowed(tab));
+    }
+
+    private void tickSuggestion(Tab tab) {
+        if (ai == null) return;
+        double wake = ai.tick(anchor(tab), now(), suggestionAllowed(tab), () -> suggestionRequest(tab));
+        if (wake > 0) app.ui.wake(wake);
+    }
+
+    private InlineCompletion.Request suggestionRequest(Tab tab) {
+        CodeDocument doc = tab.doc;
+        String text = doc.text();
+        int cursor = doc.col;
+        for (int i = 0; i < doc.line; i++) cursor += doc.line(i).length() + 1;
+        SymbolIndex.Family family = switch (tab.lang) {
+            case JAVA -> SymbolIndex.Family.JAVA;
+            case KOTLIN -> SymbolIndex.Family.KOTLIN;
+            case GROOVY -> SymbolIndex.Family.GROOVY;
+            case JAVASCRIPT, TYPESCRIPT -> SymbolIndex.Family.JS;
+            case PYTHON -> SymbolIndex.Family.PYTHON;
+            default -> null;
+        };
+        SymbolIndex.GroupView group = family == null ? null : SymbolIndex.forProject(app.projectPath()).view().group(SymbolIndex.group(family));
+        List<String> models = InlineCompletion.models();
+        String model = models.isEmpty() || models.contains(app.aiModel) ? app.aiModel : models.getFirst();
+        Path root = app.projectPath().toAbsolutePath().normalize();
+        return InlineCompletion.request(model, app.aiLines, tab.lang, InlineCompletion.relative(root, tab.path), text, cursor, group);
+    }
+
+    private InlineCompletion.Suggestion suggestionFor(Tab tab) {
+        if (ai == null || tab == null) return null;
+        InlineCompletion.Suggestion s = ai.suggestion();
+        return s != null && s.at().equals(anchor(tab)) && s.at().line() < tab.doc.lineCount() && s.at().col() <= tab.doc.line(s.at().line()).length() ? s : null;
+    }
+
+    /** Tab takes the whole suggestion, Ctrl+Right its next word, Esc hides it. */
+    private boolean suggestionKey(Tab tab, int key, boolean ctrl, boolean shift, boolean alt) {
+        InlineCompletion.Suggestion s = suggestionFor(tab);
+        if (s == null) return false;
+        CodeDocument doc = tab.doc;
+        if (key == GLFW_KEY_TAB && !ctrl && !shift && !alt && template == null && editable(tab)) {
+            doc.insert(ai.acceptAll());
+            acceptedSuggestion(tab);
+            ai.edited(anchor(tab), now(), suggestionAllowed(tab));
+            return true;
+        }
+        if (key == GLFW_KEY_RIGHT && ctrl && !shift && !alt && editable(tab)) {
+            ai.acceptWord(word -> { doc.insert(word); return anchor(tab); });
+            acceptedSuggestion(tab);
+            return true;
+        }
+        if (key == GLFW_KEY_ESCAPE && !ctrl && !shift && !alt) {
+            ai.dismiss();
+            return true;
+        }
+        return false;
+    }
+
+    private void acceptedSuggestion(Tab tab) {
+        tab.preview = false;
+        touched = now();
+        revealPending = true;
+    }
+
+    /** The suggestion in dim text: its first line after the caret, further lines on a plate over the lines below so nothing moves until it's taken. */
+    private void drawSuggestion(Tab tab, InlineCompletion.Suggestion s, int first, int last, float originX, float originY, int lineHpx, int baseline, float x, float w) {
+        CodeDocument doc = tab.doc;
+        int line = s.at().line();
+        if (line > last) return;
+        String[] parts = s.text().split("\n", -1);
+        String lineText = doc.line(line);
+        if (line >= first) drawGhostText(parts[0], originX, originY + line * lineHpx + baseline, CodeDocument.visualColumn(lineText, s.at().col()));
+        if (parts.length == 1) return;
+        float top = px(originY + (line + 1) * lineHpx), bottom = px(originY + (line + parts.length) * lineHpx);
+        app.gpu.fill(textLeft - 2, top, x + w, bottom, BG);
+        for (int i = 1; i < parts.length; i++) {
+            if (line + i < first || line + i > last + 1) continue;
+            drawGhostText(parts[i], originX, originY + (line + i) * lineHpx + baseline, 0);
+        }
+    }
+
+    private void drawGhostText(String text, float originX, float baseline, int visual) {
+        int advPx = atlas.advance;
+        for (int c = 0; c < text.length(); c++) {
+            char ch = text.charAt(c);
+            if (ch == '\t') { visual = (visual / CodeDocument.TAB + 1) * CodeDocument.TAB; continue; }
+            if (ch != ' ') {
+                float gx = originX + visual * advPx;
+                if (!atlas.glyph(ch, gx, baseline, GHOST)) app.gpu.textBaseline(String.valueOf(ch), px(gx), px(baseline), FONT, GHOST, GpuContext.MONO);
+            }
+            visual++;
+        }
+    }
+
+    /** Smoke render: shows {@code text} as the suggestion at the caret, as if the model had answered. */
+    void smokeSuggestion(String text) {
+        Tab tab = active;
+        if (tab == null) return;
+        ai().show(new InlineCompletion.Suggestion(anchor(tab), text));
+    }
+
+    /** Smoke render: types {@code abbreviation}, accepts the template it offers and types {@code firstStop} into its first stop. */
+    boolean smokeTemplate(String abbreviation, String firstStop) {
+        Tab tab = active;
+        if (tab == null || tab.doc.readOnly) return false;
+        closeCompletion();
+        tab.doc.insert(abbreviation);
+        Completion.Result r = Completion.complete(SymbolIndex.forProject(app.projectPath()), tab.lang, tab.path, tab.doc.text(), tab.doc.line, tab.doc.col);
+        for (int i = 0; i < r.items().size(); i++) {
+            Completion.Item item = r.items().get(i);
+            if (item.expansion() == null) continue;
+            completion = r;
+            completionTab = tab;
+            acceptCompletion(i);
+            if (firstStop != null) for (int k = 0; k < firstStop.length(); k++) character(firstStop.charAt(k));
+            return true;
+        }
+        return false;
     }
 
     /** Smoke render: types a member access into the active tab and shows the suggestions synchronously. */
@@ -1900,6 +2263,27 @@ final class CodeView {
     }
 
     /** The smoke render: a two-line selection inside a method of the open file, for the status bar. */
+    /** Smoke render: the caret at the end of the first line containing {@code inside}. */
+    void smokeCaretAtEnd(String inside) {
+        Tab tab = active;
+        if (tab == null) return;
+        for (int i = 0; i < tab.doc.lineCount(); i++) {
+            if (!tab.doc.line(i).contains(inside)) continue;
+            tab.doc.setCaret(i, tab.doc.line(i).length(), false);
+            tab.centerCaret = true;
+            return;
+        }
+    }
+
+    void smokeInsert(String text) { if (active != null) active.doc.insert(text); }
+
+    void smokeDeleteBack(int count) {
+        if (active == null) return;
+        for (int i = 0; i < count; i++) active.doc.backspace(false);
+    }
+
+    String smokeCaretLine() { return active == null ? "" : active.doc.line(active.doc.line); }
+
     void smokeSelection(String inside) {
         Tab tab = active;
         if (tab == null) return;

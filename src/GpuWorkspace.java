@@ -99,6 +99,10 @@ final class GpuWorkspace {
     /** How chats show what agents did: {@link #PROCESS_COLLAPSED}, {@link #PROCESS_EXPANDED} or {@link #PROCESS_HIDDEN}. */
     int processView;
     static final int PROCESS_COLLAPSED = 0, PROCESS_EXPANDED = 1, PROCESS_HIDDEN = 2;
+    /** Inline AI completion in the code editor (a local Ollama model), the model, and how many lines a suggestion may have. */
+    boolean aiCompletion = true;
+    String aiModel = InlineCompletion.DEFAULT_MODEL;
+    int aiLines = 4;
     /** Team runs work in a fresh git worktree (true) or directly in the project folder. */
     boolean isolateRuns = true;
     /** Discussion rounds per bubble meeting before the lead decides. */
@@ -144,6 +148,9 @@ final class GpuWorkspace {
     private String lastSizeKey = "";
 
     GpuWorkspace(boolean smoke) { this(smoke, null, null); }
+
+    /** The hidden smoke render: nothing that reaches outside (AI completion requests) runs. */
+    boolean smoke() { return smoke; }
 
     /**
      * A workspace on {@code dataFolder} opened at {@code project}. Tests pass both to get saving and switching with the
@@ -359,6 +366,8 @@ final class GpuWorkspace {
         if (!glfwInit()) throw new IllegalStateException("GLFW could not initialize the desktop display.");
         try {
             loadSettings();
+            if (persist) CodeTemplates.useUserFile(store.settingsFile().resolveSibling("templates-code.json"));
+            if (!smoke && aiCompletion) InlineCompletion.refresh(0, 0, InlineCompletion.base(), () -> post(() -> dirty = true));
             glfwDefaultWindowHints();
             glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
             glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
@@ -481,6 +490,7 @@ final class GpuWorkspace {
         } finally {
             if (visibility != null) visibility.close();
             if (execution != null && execution.busy()) execution.stop();
+            if (execution != null) execution.close();
             if (chatsDirty) saveChats();
             if (remote != null) remote.close();
             terminals.closeAll();
@@ -1626,6 +1636,32 @@ final class GpuWorkspace {
         saveSettings();
     }
 
+    void setAiCompletion(boolean on) {
+        aiCompletion = on;
+        if (!on) code.dismissSuggestion();
+        InlineCompletion.refresh(ui.time, 0, InlineCompletion.base(), () -> post(() -> dirty = true));
+        saveSettings();
+    }
+
+    void setAiModel(String model) {
+        if (model == null || model.isBlank()) return;
+        aiModel = model;
+        code.dismissSuggestion();
+        saveSettings();
+    }
+
+    void setAiLines(int lines) {
+        aiLines = aiLinesChoice(lines);
+        saveSettings();
+    }
+
+    /** The nearest offered suggestion length. */
+    static int aiLinesChoice(int lines) {
+        int best = InlineCompletion.LINE_CHOICES[0];
+        for (int c : InlineCompletion.LINE_CHOICES) if (Math.abs(c - lines) < Math.abs(best - lines)) best = c;
+        return best;
+    }
+
     void setProcessView(int value) {
         processView = Math.max(PROCESS_COLLAPSED, Math.min(PROCESS_HIDDEN, value));
         saveSettings();
@@ -1699,6 +1735,9 @@ final class GpuWorkspace {
             zoom = Ui.clamp(Float.parseFloat(p.getProperty("zoom", "1")), .7f, 1.6f);
             reducedMotion = Boolean.parseBoolean(p.getProperty("reducedMotion", "false"));
             processView = Math.max(0, processViewValue(p.getProperty("processView", "collapsed")));
+            aiCompletion = Boolean.parseBoolean(p.getProperty("aiCompletion", "true"));
+            aiModel = p.getProperty("aiModel", InlineCompletion.DEFAULT_MODEL).strip();
+            try { aiLines = aiLinesChoice(Integer.parseInt(p.getProperty("aiLines", "4"))); } catch (NumberFormatException e) { aiLines = 4; }
             pacer.cap = frameCap(p.getProperty("frameRate", String.valueOf(FramePacer.DEFAULT_CAP)));
             gpuChoice = GpuChoice.NVIDIA.equals(p.getProperty("gpu")) ? GpuChoice.NVIDIA : GpuChoice.INTEGRATED;
             isolateRuns = Boolean.parseBoolean(p.getProperty("isolateRuns", "true"));
@@ -1736,6 +1775,9 @@ final class GpuWorkspace {
             p.setProperty("zoom", Float.toString(zoom));
             p.setProperty("reducedMotion", Boolean.toString(reducedMotion));
             p.setProperty("processView", processViewName(processView));
+            p.setProperty("aiCompletion", Boolean.toString(aiCompletion));
+            p.setProperty("aiModel", aiModel);
+            p.setProperty("aiLines", Integer.toString(aiLines));
             p.setProperty("frameRate", pacer.cap <= 0 ? "display" : Integer.toString(pacer.cap));
             p.setProperty("gpu", gpuChoice);
             p.setProperty("isolateRuns", Boolean.toString(isolateRuns));
@@ -1902,6 +1944,8 @@ final class GpuWorkspace {
             written.add(capture("out/gpu-smoke-theme-" + id + ".png"));
         }
         Palette.apply(Palette.THEMES.getFirst());
+        // The smoke render never reaches Ollama: pretend the two models are pulled so Settings shows them.
+        InlineCompletion.assumeModels(List.of(InlineCompletion.DEFAULT_MODEL, InlineCompletion.QUALITY_MODEL));
         overlays.settings();
         smokeFrame(2.7);
         smokeFrame(2.8);
@@ -2010,6 +2054,7 @@ final class GpuWorkspace {
         code.smokeCompletion("\n        float fit = Ui.c"); smokeFrame(10.6); smokeFrame(10.9); written.add(capture("out/gpu-smoke-completion.png"));
         ui.focus(null);
         smokeChrome(written);
+        smokeCodeAssist(written);
 
         // Live panel: each tab against a throwaway repository with an agent worktree (deleted afterwards).
         center = Center.TEAM;
@@ -2600,6 +2645,52 @@ final class GpuWorkspace {
         written.add(capture("out/gpu-smoke-statusbar-team.png"));
         center = Center.CODE;
         ui.focus(null);
+    }
+
+    /**
+     * Templates and AI completion in the editor: the popup offering live templates, a fori expanded with its first stop
+     * typed and mirrored, postfix templates after an expression, a suggestion on one line and on several, and Light+.
+     */
+    private void smokeCodeAssist(List<String> written) throws Exception {
+        closeCompletionForSmoke();
+        center = Center.CODE;
+        openFile(Path.of(repo, "src", "Ui.java"), 1);
+        code.smokeCaretAtEnd("void segmented(");
+        ui.focus("code");
+        code.smokeCompletion("\n        int[] values = new int[4];\n        sou");
+        smokeFrame(11.10);
+        smokeFrame(11.30);
+        written.add(capture("out/gpu-smoke-template-popup.png"));
+        closeCompletionForSmoke();
+        code.smokeDeleteBack(3);
+        if (!code.smokeTemplate("fori", "idx")) throw new IllegalStateException("smoke: fori wasn't offered");
+        String loop = code.smokeCaretLine();
+        if (!loop.contains("for (int idx = 0; idx < values.length; idx++) {")) throw new IllegalStateException("smoke: the index should mirror into the loop: " + loop);
+        smokeFrame(11.40);
+        smokeFrame(11.50);
+        written.add(capture("out/gpu-smoke-template-stops.png"));
+        code.key(GLFW_KEY_TAB, 0);
+        code.key(GLFW_KEY_TAB, 0); // past the last stop: the caret goes to the loop's body
+        code.smokeCompletion("values.fo");
+        smokeFrame(11.60);
+        smokeFrame(11.80);
+        written.add(capture("out/gpu-smoke-postfix-popup.png"));
+        closeCompletionForSmoke();
+        code.smokeDeleteBack("values.fo".length());
+        code.smokeInsert("int total = 0;\n            ");
+        code.smokeSuggestion("total += values[idx];");
+        smokeFrame(11.90);
+        written.add(capture("out/gpu-smoke-ai-ghost.png"));
+        code.smokeSuggestion("total += values[idx];\n            if (total > 10) {\n                break;\n            }");
+        smokeFrame(11.95);
+        written.add(capture("out/gpu-smoke-ai-ghost-lines.png"));
+        Palette.apply(Palette.byId("light-plus"));
+        smokeFrame(11.97);
+        written.add(capture("out/gpu-smoke-ai-light.png"));
+        Palette.apply(Palette.THEMES.getFirst());
+        code.dismissSuggestion();
+        ui.focus(null);
+        System.out.println("smoke: templates and AI suggestions OK");
     }
 
     private void closeCompletionForSmoke() {

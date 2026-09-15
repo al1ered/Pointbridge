@@ -783,7 +783,7 @@ final class SymbolIndex {
             if (!(after.is("=") || after.is(";") || after.is(":") || after.is(")") || after.is(","))) return i;
             String type = source(i, j - 1);
             if (type.equals("var") || type.equals("def") || type.equals("val")) type = after.is("=") ? constructed(j + 2) : null;
-            else if (!Character.isUpperCase(type.charAt(0)) && !PRIMITIVES.contains(type) && !type.contains(".")) return i;
+            else if (!Character.isUpperCase(type.charAt(0)) && !PRIMITIVES.contains(type.replace("[]", "").strip()) && !type.contains(".")) return i;
             locals.add(new Local(name.text(), type, name.start()));
             return j;
         }

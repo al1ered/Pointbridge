@@ -983,6 +983,7 @@ final class ChatPanel {
             case FAILED -> "failed after ";
             case STOPPED -> "stopped after ";
             case HANDED_OFF -> "handed off after ";
+            case INTERRUPTED -> "interrupted after ";
             default -> "worked for ";
         };
         if (author != null && author.equals(run.agent)) return Character.toUpperCase(verb.charAt(0)) + verb.substring(1) + time;
@@ -1634,10 +1635,11 @@ final class ChatPanel {
 
         float bs = 28, bx = x + w - bs - 8, by = y + h - bs - 8;
         ui.iconButton("chat.attach", "paperclip", x + 6, by, bs, 16, "Attach a file, a screenshot or a web page", () -> attachMenu(key, x + 6, by));
-        // Stop sits beside Send while something works in this chat; sending stays possible (follow-ups wait their turn).
+        // Stop sits beside Send while something works in this chat and interrupts it, like Esc in a CLI: the conversation is
+        // kept, and sending stays possible (a message goes into the turn that's running, or waits for the agent's next one).
         if (app.execution != null && app.execution.chatBusy(key)) {
             float sx = bx - bs - 6;
-            ui.region("chat.stop", sx, by, bs, bs, Ui.CURSOR_HAND, () -> app.execution.stopChat(key));
+            ui.region("chat.stop", sx, by, bs, bs, Ui.CURSOR_HAND, () -> app.execution.interruptChat(key));
             float hoverT = ui.ease("hover.chat.stop", ui.hover("chat.stop"));
             float pressT = ui.ease("press.chat.stop", ui.held("chat.stop") ? 1 : 0, 30);
             gpu.pushTransform();
@@ -1645,7 +1647,7 @@ final class ChatPanel {
             Render2D.fillRound(gpu, sx, by, bs, bs, 8, Ui.mix(0xff2e2e2e, 0xff383838, hoverT));
             Render2D.fillRound(gpu, sx + bs / 2 - 4.5f, by + bs / 2 - 4.5f, 9, 9, 2, Ui.TEXT);
             gpu.popTransform();
-            ui.tooltip("chat.stop", "Stop what's running in this chat");
+            ui.tooltip("chat.stop", "Interrupt: the agent stops and keeps the conversation, so your next message continues it");
         }
         {
             boolean enabled = !thread.draft.isBlank() || !thread.pending.isEmpty();

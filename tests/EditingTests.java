@@ -154,6 +154,16 @@ public class EditingTests {
         check(!labels.contains("secret"), "private field hidden outside its class: " + labels);
         Object heal = items.stream().filter(o -> "heal(int amount)".equals(Json.str(o, "label"))).findFirst().orElseThrow();
         check("heal()".equals(Json.str(heal, "insert")) && Json.num(heal, "caret") == 5, "call inserts with the caret inside: " + heal);
+        // Templates come flattened with their defaults; a postfix one says how much before the caret it replaces.
+        String loop = "package demo;\nclass Game {\n  void tick(Player p) {\n    fori\n  }\n}\n";
+        Map<String, Object> live = rig.json(rig.post("/v1/complete", "{\"path\":\"src/main/java/demo/Game.java\",\"text\":" + Conversations.quote(loop) + ",\"line\":3,\"col\":8}"));
+        Object fori = Json.list(live, "data", "items").stream().filter(o -> "fori".equals(Json.str(o, "label")) && "template".equals(Json.str(o, "kind"))).findFirst().orElse(null);
+        check(fori != null && Json.str(fori, "insert").startsWith("for (int i = 0; i < ; i++) {\n") && Json.num(fori, "replace") == 4 && Json.num(fori, "caret") != null, "live template item: " + fori);
+        String chain = "package demo;\nclass Game {\n  void tick(Player p) {\n    p.getName().var\n  }\n}\n";
+        Map<String, Object> postfix = rig.json(rig.post("/v1/complete", "{\"path\":\"src/main/java/demo/Game.java\",\"text\":" + Conversations.quote(chain) + ",\"line\":3,\"col\":19}"));
+        Object var = Json.list(postfix, "data", "items").stream().filter(o -> "var".equals(Json.str(o, "label")) && "template".equals(Json.str(o, "kind"))).findFirst().orElse(null);
+        check(var != null && Json.str(var, "insert").equals("String name = p.getName();") && Json.num(var, "replace") == "p.getName().var".length(), "postfix item replaces the expression: " + var);
+        check(Json.list(r, "data", "items").stream().filter(o -> !"template".equals(Json.str(o, "kind"))).allMatch(o -> Json.at(o, "replace") == null), "ordinary items carry no replace");
         check(rig.post("/v1/complete", "{\"path\":\"../x.java\",\"text\":\"\",\"line\":0,\"col\":0}").statusCode() == 403, "complete path rules");
         check(rig.post("/v1/complete", "{\"path\":\"A.java\",\"text\":\"\",\"line\":0,\"col\":0,\"lang\":\"cobol\"}").statusCode() == 400, "unknown lang");
     }

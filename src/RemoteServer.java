@@ -1961,6 +1961,8 @@ final class RemoteServer {
             out.begin().key("label").value(it.label()).key("insert").value(it.insert()).key("kind").value(it.kind()).key("detail").value(it.detail())
                     .key("import").value(it.importName());
             if (it.caret() >= 0) out.key("caret").value(it.caret()); else out.key("caret").raw("null");
+            // A template's text is filled in with its defaults; a postfix one also replaces the expression before the dot.
+            if (it.expansion() != null) out.key("replace").value(it.replaced(result.prefix()));
             out.end();
         }
         return out.endArray().end().end().toString();
@@ -2231,20 +2233,37 @@ final class RemoteServer {
             if ((message == null || message.isBlank()) && files.isEmpty()) throw new HttpError(400, "text is empty");
             String text = message == null ? "" : message.strip();
             boolean[] queued = {false};
-            // Never refused because something runs: when the agent that answers is busy, the message waits for it (queued).
-            return actThen(() -> { queued[0] = sendChat(key, text, files); return null; }, () -> new JsonOut().begin().key("queued").value(queued[0]).end().toString());
+            String[] delivered = {null};
+            // Never refused because something runs: a message goes into the turn working in that chat (delivered "running"),
+            // or waits for the busy agent's next turn ("queued").
+            return actThen(() -> {
+                queued[0] = sendChat(key, text, files);
+                delivered[0] = app.execution == null ? null : app.execution.lastDelivery(key);
+                if ("running".equals(delivered[0])) queued[0] = false;
+                return null;
+            }, () -> new JsonOut().begin().key("queued").value(queued[0]).key("delivered").value(delivered[0]).end().toString());
         }
         if (path.equals("/v1/capture") || path.equals("/v1/capture/screen")) return capture(path, body);
         Action action = switch (path) {
             case "/v1/run/stop" -> {
-                // Everything, or just one job, one agent's running turn, or what works in one chat.
+                // Everything, or just one job, one agent's running turn, or what works in one chat. A job, agent or chat is
+                // interrupted by default (the agents keep their conversations); mode "kill" ends it outright, as everything is.
                 String job = optionalText(body, "job", 40), agent = optionalText(body, "agent", 200), key = optionalText(body, "key", 200);
+                String mode = optionalText(body, "mode", 20);
+                if (mode != null && !mode.equals("interrupt") && !mode.equals("kill")) throw new HttpError(400, "mode is interrupt or kill");
+                boolean kill = job == null && agent == null && key == null ? !"interrupt".equals(mode) : "kill".equals(mode);
                 yield () -> {
                     if (app.execution == null) return null;
-                    if (job != null) { if (!app.execution.stopJob(job)) throw new Refused("That job isn't running."); }
-                    else if (agent != null) { agentOrRefuse(agent); app.execution.stopAgent(agent); }
-                    else if (key != null) app.execution.stopChat(key);
-                    else if (app.execution.busy()) app.execution.stop();
+                    if (job != null) {
+                        if (!(kill ? app.execution.stopJob(job) : app.execution.interruptJob(job))) throw new Refused("That job isn't running.");
+                    } else if (agent != null) {
+                        agentOrRefuse(agent);
+                        if (kill) app.execution.stopAgent(agent); else app.execution.interruptAgent(agent);
+                    } else if (key != null) {
+                        if (kill) app.execution.stopChat(key); else app.execution.interruptChat(key);
+                    } else if (app.execution.busy()) {
+                        if (kill) app.execution.stop(); else for (Execution.JobInfo j : app.execution.jobs()) app.execution.interruptJob(j.id());
+                    }
                     return null;
                 };
             }

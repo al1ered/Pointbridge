@@ -689,11 +689,11 @@ final class LivePanel {
             if (!leaving) {
                 // A filled stop square, like the chat composer's.
                 String sid = "live.job.stop." + job.id();
-                ui.region(sid, stopX, cy - 12, 24, 24, Ui.CURSOR_HAND, () -> app.execution.stopJob(job.id()));
+                ui.region(sid, stopX, cy - 12, 24, 24, Ui.CURSOR_HAND, () -> app.execution.interruptJob(job.id()));
                 float stopHover = ui.ease("hover." + sid, ui.hover(sid));
                 Render2D.fillRound(gpu, stopX, cy - 12, 24, 24, 7, Ui.mix(0xff1e1e1e, 0xff2e2e2e, stopHover));
                 Render2D.fillRound(gpu, stopX + 8, cy - 4, 8, 8, 2, Ui.mix(Ui.TEXT_3, Ui.TEXT, stopHover));
-                ui.tooltip(sid, "Stop this job");
+                ui.tooltip(sid, "Interrupt this job (agents keep their conversations)");
             }
 
             // Who: the first working agent's icon and the names, or who it waits for.

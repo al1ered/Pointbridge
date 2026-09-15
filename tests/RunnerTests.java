@@ -29,10 +29,11 @@ public class RunnerTests {
         concurrency();
         dependencies();
         sessions();
+        interruptAndDeliver();
         routing();
         worktrees();
         processPlumbing();
-        System.out.println("PASS: JSON, Claude/Codex/opencode/Qwen streams, limit detection, command lines with model/effort/extra args, effort caps and sessions, shell-style splitting, plan parsing with AFTER, meetings on request, recursion, shared bubbles, reports, hand-off, direct chat, follow-ups, stops per job and agent, concurrency and caps, dependencies, routing, worktrees and process handling");
+        System.out.println("PASS: JSON, Claude/Codex/opencode/Qwen streams, limit detection, command lines with model/effort/extra args, effort caps and sessions, shell-style splitting, plan parsing with AFTER, meetings on request, recursion, shared bubbles, reports, hand-off, direct chat, follow-ups, stops per job and agent, concurrency and caps, dependencies, interrupts and messages into running turns, routing, worktrees and process handling");
     }
 
     // ── JSON ──────────────────────────────────────────────────────────────
@@ -435,6 +436,9 @@ public class RunnerTests {
         @Override public synchronized void output(String agentId, String chunk) { output.append(chunk); }
         @Override public void running(boolean on, String status) { running.add(on + ":" + status); }
         @Override public void runFolder(Path dir, boolean isolated) { runDir = dir; runIsolated = isolated; }
+        /** How each turn ended, in order. */
+        final List<String> ends = Collections.synchronizedList(new ArrayList<>());
+        @Override public void processEnd(String id, AgentProcess.Status status) { ends.add(status.json); }
 
         synchronized List<Conversations.Message> thread(String key) { return List.copyOf(conversations.thread(key).messages); }
 
@@ -921,6 +925,142 @@ public class RunnerTests {
         check(backend.turns.get(0).resume() == null && "s-lead-1".equals(backend.turns.get(1).resume()), "the work turn continues the plan's session: " + backend.turns.get(1).resume());
         runner.sendToAgent("lead", "next");
         check(runner.awaitIdle(10_000) && backend.turns.get(2).resume() == null, "a new job starts fresh");
+    }
+
+    /** A backend like a live CLI: a turn it holds takes messages while it runs and can be interrupted, keeping its session. */
+    static final class LiveFake implements AgentBackend {
+        final List<Turn> turns = Collections.synchronizedList(new ArrayList<>());
+        final Map<String, List<String>> inbox = new ConcurrentHashMap<>();
+        final Map<String, java.util.concurrent.atomic.AtomicBoolean> interrupts = new ConcurrentHashMap<>(), releases = new ConcurrentHashMap<>();
+        final Set<String> running = ConcurrentHashMap.newKeySet();
+        final Function<Turn, String> script;
+
+        LiveFake(Function<Turn, String> script) { this.script = script; }
+
+        @Override public String run(Turn turn, Listener listener, Cancel cancel) throws Exception {
+            String id = turn.agent().id();
+            turns.add(turn);
+            listener.session("live-" + id);
+            String reply = script.apply(turn);
+            if (!"HOLD".equals(reply)) return reply;
+            var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+            var released = new java.util.concurrent.atomic.AtomicBoolean();
+            interrupts.put(id, interrupted);
+            releases.put(id, released);
+            inbox.put(id, Collections.synchronizedList(new ArrayList<>()));
+            running.add(id);
+            try {
+                while (!released.get()) {
+                    if (cancel.cancelled()) throw new Stopped();
+                    if (interrupted.get()) throw new Interrupted();
+                    Thread.sleep(5);
+                }
+                return "Done, also: " + String.join(" + ", inbox.get(id));
+            } finally {
+                running.remove(id);
+            }
+        }
+
+        @Override public boolean deliver(String agentId, String text) {
+            if (!running.contains(agentId)) return false;
+            inbox.get(agentId).add(text);
+            return true;
+        }
+
+        @Override public boolean interrupt(String agentId) {
+            var flag = interrupts.get(agentId);
+            if (flag == null || !running.contains(agentId)) return false;
+            flag.set(true);
+            return true;
+        }
+
+        void release(String agentId) { releases.get(agentId).set(true); }
+    }
+
+    /**
+     * Like a CLI in a terminal: a message sent while an agent works goes into its running turn; Stop interrupts, keeping the
+     * session, and the next message continues it; interrupting a team job stops further steps; an agent's own interrupt
+     * lets the job go on; a backend that can't interrupt in place is ended but still reported as an interruption.
+     */
+    static void interruptAndDeliver() throws Exception {
+        Path project = Files.createTempDirectory("pointbridge-interrupt-");
+        FakeHost host = new FakeHost();
+        host.snapshot = team(project, 0, false, "claude");
+        LiveFake backend = new LiveFake(t -> {
+            String p = t.prompt();
+            if (t.purpose() == AgentBackend.Purpose.DECIDE && p.contains("Build and review"))
+                return "TASK agent:ui-dev\nBuild the panel.\nEND TASK\nTASK agent:ui AFTER agent:ui-dev\nReview the panel.\nEND TASK";
+            if (t.purpose() == AgentBackend.Purpose.DECIDE && p.contains("Build and document"))
+                return "TASK agent:ui-dev\nBuild the panel.\nEND TASK\nTASK agent:ui\nWrite the docs.\nEND TASK";
+            if (t.purpose() == AgentBackend.Purpose.WORK && t.agent().id().equals("ui-dev")) return "HOLD";
+            if (t.purpose() == AgentBackend.Purpose.CHAT && (p.contains("Long task") || p.contains("Refactor the panel"))) return "HOLD";
+            return t.purpose() == AgentBackend.Purpose.REPORT ? "summary" : "ok";
+        });
+        TeamRunner runner = new TeamRunner(host, backend);
+
+        // A message while the agent works goes into that turn.
+        runner.sendToAgent("ui", "Long task");
+        check(waitUntil(() -> backend.running.contains("ui"), 5000), "the chat turn is running");
+        runner.sendToAgent("ui", "Also check the footer");
+        check("running".equals(runner.lastDelivery("agent:ui")), "delivered into the running turn: " + runner.lastDelivery("agent:ui"));
+        check(host.thread("agent:ui").stream().anyMatch(m -> m.author().equals("user") && m.text().equals("Also check the footer"))
+                && host.thread("agent:ui").stream().anyMatch(m -> m.text().equals("Delivered to UI lead while it works.")), "posted and marked delivered: " + authorsKinds(host.thread("agent:ui")));
+        check(runner.jobs().size() == 1 && backend.turns.size() == 1, "no second turn or job for it: " + runner.jobs());
+        backend.release("ui");
+        check(runner.awaitIdle(5000), "turn finished");
+        check(host.thread("agent:ui").getLast().author().equals("ui") && host.thread("agent:ui").getLast().text().equals("Done, also: Also check the footer"), "the reply covers the delivered message: " + host.thread("agent:ui").getLast().text());
+
+        // Interrupt keeps the session; the next message continues it and knows it was interrupted.
+        runner.sendToAgent("ui", "Refactor the panel");
+        check(waitUntil(() -> backend.running.contains("ui"), 5000), "second chat turn running");
+        runner.interruptChat("agent:ui");
+        check(runner.awaitIdle(5000), "an interrupted job winds down");
+        check(host.thread("agent:ui").getLast().text().equals("Interrupted by you. Send a message to continue."), "the interrupt note: " + host.thread("agent:ui").getLast().text());
+        check(host.thread("agent:ui").stream().noneMatch(m -> m.text().startsWith("Stopped")), "not reported as stopped");
+        check(host.ends.contains("interrupted") && host.running.getLast().equals("false:Interrupted") && "Interrupted".equals(host.statuses.get("ui")), "turn and job end interrupted: " + host.ends + " " + host.running);
+        runner.sendToAgent("ui", "Carry on but skip the tests");
+        check(runner.awaitIdle(5000), "continued");
+        AgentBackend.Turn continued = backend.turns.getLast();
+        check("live-ui".equals(continued.resume()), "the next turn continues the chat's session: " + continued.resume());
+        check(continued.prompt().startsWith(RunnerPrompts.INTERRUPTED) && continued.prompt().contains("Carry on but skip the tests") && !continued.prompt().contains("Recent conversation"),
+                "a continuing prompt has only what's new: " + continued.prompt());
+        check(continued.freshPrompt() != null && continued.freshPrompt().contains("Recent conversation") && continued.freshPrompt().contains(RunnerPrompts.INTERRUPTED),
+                "and the full prompt for a fresh session: " + continued.freshPrompt());
+        runner.sendToAgent("ui", "Thanks");
+        check(runner.awaitIdle(5000) && "live-ui".equals(backend.turns.getLast().resume()) && !backend.turns.getLast().prompt().contains(RunnerPrompts.INTERRUPTED), "later turns carry on normally");
+
+        // Interrupting a team job: the running work ends, the job doesn't go on to later steps or a report.
+        int before = backend.turns.size();
+        runner.sendToBubble("b2", "Build and review");
+        check(waitUntil(() -> backend.running.contains("ui-dev"), 5000), "the first job runs");
+        runner.sendToAgent("ui-dev", "hey");
+        check("queued".equals(runner.lastDelivery("agent:ui-dev")), "a message to its own chat waits: its turn works for the team: " + runner.lastDelivery("agent:ui-dev"));
+        String teamJob = runner.jobs().stream().filter(Execution.JobInfo::team).findFirst().orElseThrow().id();
+        check(runner.interruptJob(teamJob) && !runner.interruptJob("nope"), "interrupt by id");
+        check(waitUntil(() -> host.thread("bubble:b2").getLast().text().equals("Interrupted by you. Send a message to continue."), 5000), "team chat says interrupted: " + authorsKinds(host.thread("bubble:b2")));
+        check(runner.awaitIdle(5000), "idle after the waiting chat turn");
+        List<String> after = backend.turns.subList(before, backend.turns.size()).stream().map(t -> t.agent().id() + ":" + t.purpose()).toList();
+        check(!after.contains("ui:WORK") && !after.contains("ui:REPORT"), "no later step or report after the interrupt: " + after);
+        check(after.contains("ui-dev:CHAT"), "the waiting chat message still got its turn: " + after);
+
+        // Interrupting one agent: its turn ends, the job carries on.
+        runner.sendToBubble("b2", "Build and document");
+        check(waitUntil(() -> backend.running.contains("ui-dev"), 5000), "parallel jobs running");
+        runner.interruptAgent("ui-dev");
+        check(runner.awaitIdle(5000), "the job finishes without that turn");
+        check(host.thread("bubble:b2").stream().anyMatch(m -> m.text().equals("Interrupted UI engineer's turn.")), "the agent's interrupt note: " + authorsKinds(host.thread("bubble:b2")));
+        check(backend.turns.stream().anyMatch(t -> t.agent().id().equals("ui") && t.purpose() == AgentBackend.Purpose.REPORT), "the rest of the job went on to its report");
+
+        // A backend that can't interrupt in place is ended, and still reported as an interruption.
+        FakeBackend blocking = new FakeBackend(t -> "BLOCK");
+        FakeHost other = new FakeHost();
+        other.snapshot = team(project, 0, false, "claude");
+        TeamRunner plain = new TeamRunner(other, blocking);
+        plain.sendToAgent("core", "hello");
+        check(waitUntil(() -> !blocking.calls.isEmpty(), 5000), "blocking turn started");
+        plain.interruptChat("agent:core");
+        check(plain.awaitIdle(5000) && blocking.sawCancel, "the process was ended");
+        check(other.thread("agent:core").getLast().text().equals("Interrupted by you. Send a message to continue."), "reported as interrupted: " + other.thread("agent:core").getLast().text());
     }
 
     /** A router as the main bubble's lead: one routing turn, then the user's message goes to the chosen agent or team as it is. */

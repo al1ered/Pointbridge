@@ -330,12 +330,32 @@ final class StatusBar {
                 : s.locked() ? "Locked: edits are refused\tclick to unlock" : "Lock the file against edits\tfor this session");
         right = lx - GAP + 6;
 
+        right = aiInfo(right, cy);
         right = info("status.indent", indentLabel(s.indentUnit()), right, cy, null, "Indentation, detected from the file");
         right = info("status.encoding", encodingLabel(s.bom(), s.notice()), right, cy, null, s.bom() ? "UTF-8 with a byte order mark" : "File encoding");
         right = info("status.eol", eolLabel(s.lineEnding()), right, cy, null, "\r\n".equals(s.lineEnding()) ? "Line endings: Windows (CRLF)" : "Line endings: Unix (LF)");
         String position = positionLabel(s.line() + 1, s.visualCol() + 1, s.selectedChars(), s.selectedLines());
         right = info("status.position", position, right, cy, app.code::goToLine, "Go to line\tCtrl+G");
         return buildInfo(right, cy);
+    }
+
+    /** "AI": inline completion on, off, working or unreachable; a click turns it on or off. */
+    private float aiInfo(float right, float cy) {
+        String state = app.code.suggestionState();
+        int colour = switch (state) {
+            case "working" -> Ui.TEXT_2;
+            case "on" -> Ui.TEXT_3;
+            case "offline" -> Ui.mix(Ui.AMBER, Ui.TEXT_3, .45f);
+            default -> Ui.TEXT_4;
+        };
+        String model = InlineCompletion.label(app.aiModel);
+        String tip = switch (state) {
+            case "off" -> "AI completion is off\tclick to turn on";
+            case "offline" -> "AI completion: Ollama isn't answering at " + InlineCompletion.base() + "\tclick to turn off";
+            case "working" -> "AI completion: " + model + " is thinking\tclick to turn off";
+            default -> "AI completion: " + model + ", Tab accepts\tclick to turn off";
+        };
+        return info("status.ai", "AI", right, cy, () -> app.setAiCompletion(!app.aiCompletion), tip, colour);
     }
 
     /** What the team run and the build are doing, right-aligned. */

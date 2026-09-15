@@ -19,22 +19,31 @@ interface AgentBackend {
      * @param canEdit false for read-only turns (discussion, planning, reports)
      * @param readDir a folder outside {@code dir} the CLI must be allowed to read (the attachment store), or null
      * @param images  image files attached to what this turn is about, for CLIs that take images on the command line
-     * @param resume  the CLI session this agent's previous turn in the same job left, to continue it warm (null: a fresh one)
+     * @param resume  the CLI session to continue warm: this agent's previous turn in the same job, or in the same chat (null: a fresh one)
+     * @param freshPrompt the prompt to use instead when {@code resume} can't be continued and a fresh session starts (null: {@code prompt});
+     *                    a prompt that continues a session leaves out what the session already knows
      */
-    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume) {
+    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume, String freshPrompt) {
         public Turn {
             images = images == null ? List.of() : List.copyOf(images);
         }
 
+        public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume) {
+            this(agent, purpose, system, prompt, dir, canEdit, readDir, images, resume, null);
+        }
+
         public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images) {
-            this(agent, purpose, system, prompt, dir, canEdit, readDir, images, null);
+            this(agent, purpose, system, prompt, dir, canEdit, readDir, images, null, null);
         }
 
         public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit) {
-            this(agent, purpose, system, prompt, dir, canEdit, null, List.of(), null);
+            this(agent, purpose, system, prompt, dir, canEdit, null, List.of(), null, null);
         }
 
-        Turn fresh() { return new Turn(agent, purpose, system, prompt, dir, canEdit, readDir, images, null); }
+        Turn fresh() { return new Turn(agent, purpose, system, freshPrompt != null ? freshPrompt : prompt, dir, canEdit, readDir, images, null, null); }
+
+        /** Turns a user can talk into and interrupt like a CLI session: direct chats and work. */
+        boolean conversational() { return purpose == Purpose.CHAT || purpose == Purpose.WORK; }
     }
 
     /** Receives what the agent does while it works. Called on the backend's worker thread. */
@@ -62,8 +71,24 @@ interface AgentBackend {
         default void session(String id) { }
     }
 
-    /** Returns the agent's final reply. */
-    String run(Turn turn, Listener listener, Cancel cancel) throws LimitReached, Stopped, Exception;
+    /** Returns the agent's final reply. Throws {@link Interrupted} when {@link #interrupt} cut the turn short. */
+    String run(Turn turn, Listener listener, Cancel cancel) throws LimitReached, Stopped, Interrupted, Exception;
+
+    /**
+     * Hands a message from the user to the turn the agent is running, as typing into a CLI while it works does: the
+     * agent reads it at its next chance within the same turn. False when the agent isn't running a turn that can take
+     * input (the message then waits for its next turn).
+     */
+    default boolean deliver(String agentId, String text) { return false; }
+
+    /**
+     * Interrupts the turn the agent is running, as Esc does in the CLI: the turn ends at once with {@link Interrupted},
+     * and the agent's session (what it read and did so far) is kept for its next turn. False when nothing runs for it.
+     */
+    default boolean interrupt(String agentId) { return false; }
+
+    /** Ends the CLI processes kept alive between turns (Pointbridge is quitting). */
+    default void close() { }
 
     /** The provider refused the turn because a usage, rate or session limit was reached. */
     final class LimitReached extends Exception {
@@ -73,6 +98,11 @@ interface AgentBackend {
     /** The turn was cancelled by the user. */
     final class Stopped extends Exception {
         Stopped() { super("Run stopped."); }
+    }
+
+    /** The user interrupted the turn ({@link #interrupt}); its session is kept, so the next turn can continue it. */
+    final class Interrupted extends Exception {
+        Interrupted() { super("Interrupted by the user."); }
     }
 
     /** Cancellation shared by every turn of one job; cancelling runs the registered kill hooks. */

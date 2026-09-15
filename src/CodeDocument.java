@@ -307,6 +307,48 @@ final class CodeDocument {
         });
     }
 
+    /**
+     * Expands a template as one undo step: replaces the {@code replace} characters before the caret on its line with
+     * {@code text} (which may span lines) and puts the caret after it. Returns where the text starts, {line, col}.
+     */
+    int[] expand(int replace, String text, String importText, int importAt) {
+        if (readOnly || text == null) return null;
+        int[] start = new int[2];
+        edit("complete", false, () -> {
+            if (hasSelection()) collapse();
+            int l = line, from = Math.max(0, col - replace);
+            int[] end = replace(l, from, l, col, text);
+            start[0] = l;
+            start[1] = from;
+            if (importText != null && importAt >= 0 && importAt <= l) {
+                replace(importAt, 0, importAt, 0, importText + "\n");
+                int added = (int) importText.chars().filter(ch -> ch == '\n').count() + 1;
+                start[0] += added;
+                end[0] += added;
+            }
+            caret(end[0], end[1]);
+        });
+        return start;
+    }
+
+    /**
+     * Replaces {@code length} characters at line:col with {@code text} as part of the last undo step (a template's
+     * mirrored variable following what was just typed), keeping the caret and anchor where they are in the text.
+     */
+    void mirror(int atLine, int atCol, int length, String text) {
+        if (readOnly || atLine < 0 || atLine >= lines.size() || atCol + length > lines.get(atLine).length()) return;
+        Group top = undo.peek();
+        int keepLine = line, keepCol = col, keepAnchorLine = anchorLine, keepAnchorCol = anchorCol;
+        edit(top == null ? "type" : top.kind, true, () -> {
+            replace(atLine, atCol, atLine, atCol + length, text);
+            int delta = text.length() - length;
+            line = keepLine;
+            col = keepLine == atLine && keepCol >= atCol + length ? keepCol + delta : keepCol;
+            anchorLine = keepAnchorLine;
+            anchorCol = keepAnchorLine == atLine && keepAnchorCol >= atCol + length ? keepAnchorCol + delta : keepAnchorCol;
+        });
+    }
+
     /** Inserts whole lines above the caret line (pasting a line copied without a selection). */
     void insertLinesAbove(String text) {
         if (readOnly || text == null) return;

@@ -43,4 +43,25 @@ interface Execution {
 
     /** Stops one job; false when there is no such job. */
     default boolean stopJob(String id) { stop(); return true; }
+
+    /**
+     * Interrupts what works in a chat, as Esc does in a CLI: running turns end at once but keep their sessions, so the next
+     * message there continues the same conversation; the job doesn't go on to further steps.
+     */
+    default void interruptChat(String key) { stopChat(key); }
+
+    /** Interrupts the turn an agent is running (its session is kept); the job it belongs to carries on without that turn. */
+    default void interruptAgent(String agentId) { stopAgent(agentId); }
+
+    /** Interrupts one job; false when there is no such job. */
+    default boolean interruptJob(String id) { return stopJob(id); }
+
+    /**
+     * How the last message sent to a chat went: {@code "running"} when it went into a turn working there, {@code "queued"}
+     * when it waits for a busy agent's next turn, null when it started a turn of its own.
+     */
+    default String lastDelivery(String key) { return null; }
+
+    /** Ends agent processes kept alive between turns (Pointbridge is quitting). */
+    default void close() { }
 }

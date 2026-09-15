@@ -77,6 +77,7 @@ class ProcessTest {
         assertEquals("UI worked for 1m 12s", Processes.label(s, "system", "UI", 0))
         assertEquals("Planner failed after 1m 12s", Processes.label(s.copy(status = "failed"), "user", "Planner", 0))
         assertEquals("Handed off after 1m 12s", Processes.label(s.copy(status = "handedOff"), "agent:ui", "UI", 0))
+        assertEquals("Interrupted after 1m 12s", Processes.label(s.copy(status = "interrupted"), "ui", "UI", 0))
         assertEquals("16 steps", Processes.stepsLabel(s))
         assertEquals("1 step", Processes.stepsLabel(s.copy(steps = 1, dropped = 0)))
         assertEquals("no steps", Processes.stepsLabel(s.copy(steps = 0, dropped = 0)))

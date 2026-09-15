@@ -184,7 +184,7 @@ class CodeLanguage(
         val typed = CompletionHelper.computePrefix(content, position, MyCharacter::isJavaIdentifierPart)
         // The PC ranks; keep its order.
         publisher.setComparator(null)
-        publisher.addItems(items.map { PcCompletion(it, if (prefix.isNotEmpty()) prefix.length else typed.length, path) })
+        publisher.addItems(items.map { PcCompletion(it, it.replace ?: if (prefix.isNotEmpty()) prefix.length else typed.length, path) })
     }
 
     /** The buffer as text for the PC, or null when it's too big to send on every keystroke. */
@@ -211,8 +211,13 @@ class PcCompletion(val item: Completion, typed: Int, private val path: String) :
         val start = (column - prefixLength).coerceAtLeast(0)
         if (column > start) text.delete(line, start, line, column)
         text.insert(line, start, item.insert)
-        // The PC says where the caret goes, e.g. inside the call's parentheses.
-        item.caret?.let { editor.setSelection(line, start + it.coerceIn(0, item.insert.length)) }
+        // The PC says where the caret goes, e.g. inside the call's parentheses (a template's text may span lines).
+        item.caret?.let {
+            val at = it.coerceIn(0, item.insert.length)
+            val before = item.insert.substring(0, at)
+            val breaks = before.count { c -> c == '\n' }
+            editor.setSelection(line + breaks, if (breaks == 0) start + at else at - before.lastIndexOf('\n') - 1)
+        }
         val import = item.import ?: return
         val kotlin = path.endsWith(".kt") || path.endsWith(".kts")
         val statement = "import $import" + if (kotlin) "" else ";"

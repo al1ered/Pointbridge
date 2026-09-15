@@ -1088,7 +1088,7 @@ final class Overlays {
         float[] scales = {.9f, 1f, 1.1f, 1.25f, 1.5f};
         open(new Modal("Settings", "Scale follows your display automatically; adjust it to taste.", "Done") {
             final boolean nvidia = GpuChoice.nvidiaVendor().isPresent();
-            float bodyHeight() { int rows = nvidia ? 11 : 10; return rows * (20 + 36) + (rows - 1) * 18; }
+            float bodyHeight() { int rows = nvidia ? 13 : 12; return rows * (20 + 36) + (rows - 1) * 18; }
             boolean hasCancel() { return false; }
 
             void body(float x, float y, float w) {
@@ -1127,6 +1127,39 @@ final class Overlays {
                 // What agents did (thinking, searches, reads, edits, commands) under their messages; running turns show live unless hidden.
                 fy = label("Agent work in chats", x, fy + 54);
                 ui.segmented("settings.process", new String[][]{{"Collapsed", "ui/chevron-right"}, {"Expanded", "ui/chevron-down"}, {"Hidden", "ui/x"}}, app.processView, x, fy, w, 36, app::setProcessView);
+                // Grey suggestions in the code editor from a model running in Ollama on this PC; Tab accepts.
+                if (!app.smoke()) InlineCompletion.refresh(ui.time, 10, InlineCompletion.base(), () -> app.post(() -> { }));
+                fy = label("AI code completion", x, fy + 54);
+                List<String> aiModels = InlineCompletion.models();
+                if (!InlineCompletion.reachable()) hint("Ollama isn't running on this PC", x, w, fy, TEXT_HINT);
+                else if (aiModels.isEmpty()) hint("Pull a code model with ollama pull", x, w, fy, TEXT_HINT);
+                else hint("On this PC; Tab accepts", x, w, fy, TEXT_HINT);
+                if (aiModels.isEmpty()) {
+                    ui.segmented("settings.ai", new String[][]{{"Off"}, {"On"}}, app.aiCompletion ? 1 : 0, x, fy, w, 36, i -> app.setAiCompletion(i == 1));
+                } else {
+                    String[][] aiOptions = new String[aiModels.size() + 1][];
+                    aiOptions[0] = new String[]{"Off"};
+                    int aiSelected = 0;
+                    for (int i = 0; i < aiModels.size(); i++) {
+                        aiOptions[i + 1] = new String[]{InlineCompletion.shortLabel(aiModels.get(i))};
+                        if (app.aiCompletion && aiModels.get(i).equals(app.aiModel)) aiSelected = i + 1;
+                    }
+                    if (app.aiCompletion && aiSelected == 0) aiSelected = 1;
+                    ui.segmented("settings.ai", aiOptions, aiSelected, x, fy, w, 36, i -> {
+                        if (i == 0) { app.setAiCompletion(false); return; }
+                        app.setAiModel(aiModels.get(i - 1));
+                        if (!app.aiCompletion) app.setAiCompletion(true);
+                    });
+                }
+                fy = label("AI suggestion length", x, fy + 54);
+                String[][] lengths = new String[InlineCompletion.LINE_CHOICES.length][];
+                int lengthSelected = 0;
+                for (int i = 0; i < lengths.length; i++) {
+                    int n = InlineCompletion.LINE_CHOICES[i];
+                    lengths[i] = new String[]{n == 1 ? "1 line" : "Up to " + n + " lines"};
+                    if (n == app.aiLines) lengthSelected = i;
+                }
+                ui.segmented("settings.ai.lines", lengths, lengthSelected, x, fy, w, 36, i -> app.setAiLines(InlineCompletion.LINE_CHOICES[i]));
                 fy = label("Canvas backdrop", x, fy + 54);
                 ui.segmented("settings.backdrop", new String[][]{{"Gravity"}, {"Smoke"}, {"Grain"}, {"Contours"}, {"Plain"}}, app.backdrop, x, fy, w, 36, app::setBackdrop);
                 fy = label("Sounds", x, fy + 54);

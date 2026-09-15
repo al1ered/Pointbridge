@@ -174,8 +174,8 @@ data class FileView(
     fun text(): String = lines.joinToString(eol)
 }
 
-/** A completion suggestion from the PC (REMOTE.md, Editing). */
-data class Completion(val label: String, val insert: String, val kind: String, val detail: String?, val import: String?, val caret: Int? = null)
+/** A completion suggestion from the PC (REMOTE.md, Editing); [replace] is set for templates (a postfix one also replaces the expression before the dot). */
+data class Completion(val label: String, val insert: String, val kind: String, val detail: String?, val import: String?, val caret: Int? = null, val replace: Int? = null)
 
 /** Where a project lives and how it builds (REMOTE.md, Projects). */
 data class ProjectEntry(val id: String?, val path: String, val name: String, val current: Boolean, val opened: Long, val tool: String?)

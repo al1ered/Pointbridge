@@ -15,7 +15,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class Completion {
     /** One suggestion. {@code insert} replaces the prefix; {@code caret} is where the caret goes inside it (-1: at its end). */
-    record Item(String label, String insert, String kind, String detail, String importName, int caret, double score) {}
+    record Item(String label, String insert, String kind, String detail, String importName, int caret, double score,
+                CodeTemplates.Expansion expansion, int replace) {
+        Item(String label, String insert, String kind, String detail, String importName, int caret, double score) {
+            this(label, insert, kind, detail, importName, caret, score, null, -1);
+        }
+
+        /** How many characters before the caret accepting replaces: the prefix, or for a postfix template the expression too. */
+        int replaced(String prefix) { return replace >= 0 ? replace : prefix.length(); }
+    }
 
     record Result(String prefix, List<Item> items) {}
 
@@ -83,6 +91,7 @@ final class Completion {
                 if (!c.prefix.isEmpty()) for (SymbolIndex.Symbol s : c.group.members()) offerSymbol(c, s, 300, null);
             }
             if (type != null && type.statics() && family != SymbolIndex.Family.PYTHON) offer(c, "class", "class", "keyword", null, null, -1, 200);
+            for (Item t : CodeTemplates.postfix(lang, text, dot, c.cursor, c.prefix, type == null ? null : type.name(), c.buffer)) c.items.put("template:" + t.label(), t);
             return finish(c);
         }
 
@@ -106,6 +115,7 @@ final class Completion {
         if (family == SymbolIndex.Family.JAVA || family == SymbolIndex.Family.KOTLIN || family == SymbolIndex.Family.GROOVY) jdkTypes(c);
         for (String k : keywords(lang)) if (matchScore(c.prefix, k) >= 0 && !k.equals(c.prefix)) offer(c, k, k, "keyword", null, null, -1, 300);
         words(c, start);
+        for (Item t : CodeTemplates.live(lang, text, c.cursor, c.prefix, c.buffer)) c.items.put("template:" + t.label(), t);
         return finish(c);
     }
 
@@ -114,7 +124,10 @@ final class Completion {
     private static Result finish(Ctx c) {
         List<Item> list = new ArrayList<>(c.items.values());
         list.sort(Comparator.comparingDouble(Item::score).reversed().thenComparing(Item::label));
-        return new Result(c.prefix, List.copyOf(list.subList(0, Math.min(MAX_ITEMS, list.size()))));
+        // Templates ranked below the cut still come at the end (postfix templates after a bare dot).
+        List<Item> kept = new ArrayList<>(list.subList(0, Math.min(MAX_ITEMS, list.size())));
+        for (Item i : list.subList(kept.size(), list.size())) if (i.expansion() != null) kept.add(i);
+        return new Result(c.prefix, List.copyOf(kept));
     }
 
     /** Adds a suggestion when it matches the prefix, keeping the best score per label. */

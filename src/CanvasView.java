@@ -1406,8 +1406,10 @@ final class CanvasView {
             if (!app.selection.contains(agent)) { app.selection.clear(); app.selection.add(agent); }
             items.add(Overlays.Item.of("message-square", "Chat with " + a.name(), () -> app.openChat(Conversations.agentKey(agent))));
             items.add(Overlays.Item.of("pencil", "Edit agent…\tE", () -> app.overlays.agentEditor(agent)));
-            if (app.execution != null && app.execution.agentBusy(agent))
-                items.add(Overlays.Item.of("square", "Stop " + a.name() + "'s turn", () -> app.execution.stopAgent(agent)));
+            if (app.execution != null && app.execution.agentBusy(agent)) {
+                items.add(Overlays.Item.of("square", "Interrupt " + a.name(), () -> app.execution.interruptAgent(agent)));
+                items.add(Overlays.Item.of("x", "Force Stop " + a.name() + "'s Turn", () -> app.execution.stopAgent(agent)));
+            }
             if (home != null) {
                 String alone = home.members.size() == 1 ? a.name() + " is the only agent in “" + home.name + "”, so it leads it" : null;
                 items.add(Overlays.Item.toggle("crown", "Team lead", () -> agent.equals(layout.lead(home)), () -> app.setTeamLead(agent, !agent.equals(layout.lead(home))), alone));

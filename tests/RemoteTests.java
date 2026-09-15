@@ -35,6 +35,8 @@ public class RemoteTests {
         final Thread uiThread;
         final String base;
         final Set<String> busyAgents = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        /** The chat whose next message the fake execution reports as delivered into a running turn. */
+        volatile String deliveredTo = "";
 
         Rig() throws Exception {
             app.overlays = new Overlays(app);
@@ -49,6 +51,10 @@ public class RemoteTests {
                 public void stopAgent(String agentId) { sent.add("stop agent " + agentId); }
                 public boolean stopJob(String id) { sent.add("stop job " + id); return id.equals("j7"); }
                 public void stopChat(String key) { sent.add("stop chat " + key); }
+                public void interruptAgent(String agentId) { sent.add("interrupt agent " + agentId); }
+                public boolean interruptJob(String id) { sent.add("interrupt job " + id); return id.equals("j7"); }
+                public void interruptChat(String key) { sent.add("interrupt chat " + key); }
+                public String lastDelivery(String key) { return deliveredTo.equals(key) ? "running" : null; }
             };
             server = new RemoteServer(app, null, new RemoteServer.Options(false, true, false, TOKEN, 0, null, null));
             app.remote = server;
@@ -522,14 +528,22 @@ public class RemoteTests {
         var waits = rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:ui\",\"text\":\"and this\"}"));
         check(Boolean.TRUE.equals(waits.get("ok")) && Boolean.TRUE.equals(Json.at(waits, "data", "queued")) && rig.sent.contains("agent:ui=and this"), "a follow-up to a working agent is sent and waits: " + waits);
         var free = rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:core\",\"text\":\"meanwhile\"}"));
-        check(Boolean.FALSE.equals(Json.at(free, "data", "queued")), "a free agent starts at once: " + free);
+        check(Boolean.FALSE.equals(Json.at(free, "data", "queued")) && Json.at(free, "data", "delivered") == null, "a free agent starts at once: " + free);
+        rig.deliveredTo = "agent:ui";
+        var into = rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:ui\",\"text\":\"also the footer\"}"));
+        check("running".equals(Json.str(into, "data", "delivered")) && Boolean.FALSE.equals(Json.at(into, "data", "queued")), "a message into the running turn says so: " + into);
+        rig.deliveredTo = "";
         Map<String, Object> during = rig.json(rig.get("/v1/state"));
         check("j7".equals(Json.str(during, "run", "jobs", 0, "id")) && "ui".equals(Json.str(during, "run", "jobs", 0, "working", 0)) && "Tidy up".equals(Json.str(during, "run", "jobs", 0, "title")), "the snapshot lists jobs: " + Json.at(during, "run"));
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\"}")).get("ok")) && rig.sent.contains("stop agent ui"), "stop one agent");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\"}")).get("ok")) && rig.sent.contains("stop job j7")
-                && Boolean.FALSE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j9\"}")).get("ok")), "stop one job");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\"}")).get("ok")) && rig.sent.contains("stop chat bubble:b1"), "stop what works in a chat");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{}")).get("ok")) && rig.sent.contains("stop"), "stop everything");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\"}")).get("ok")) && rig.sent.contains("interrupt agent ui"), "an agent is interrupted by default");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\",\"mode\":\"kill\"}")).get("ok")) && rig.sent.contains("stop agent ui"), "or stopped outright");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\"}")).get("ok")) && rig.sent.contains("interrupt job j7")
+                && Boolean.FALSE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j9\"}")).get("ok")), "interrupt one job");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\",\"mode\":\"kill\"}")).get("ok")) && rig.sent.contains("stop job j7"), "kill one job");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\"}")).get("ok")) && rig.sent.contains("interrupt chat bubble:b1"), "interrupt what works in a chat");
+        check(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\",\"mode\":\"gently\"}").statusCode() == 400, "an unknown mode is a bad request");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"mode\":\"interrupt\"}")).get("ok")) && rig.sent.contains("interrupt job j7"), "everything can be interrupted too");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{}")).get("ok")) && rig.sent.contains("stop"), "stop everything kills by default");
         rig.ui(() -> { rig.app.busy = false; rig.busyAgents.clear(); return null; });
     }
 

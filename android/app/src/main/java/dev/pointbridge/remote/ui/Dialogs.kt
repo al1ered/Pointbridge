@@ -237,11 +237,11 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(pal.c(0xff1f1f1f)).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spinner(13.dp, pal.amber)
                 Spacer(Modifier.width(10.dp))
-                Txt((agent?.name ?: "This agent") + (if (working) " is working" else " has work waiting") + ". You can save once it's free, or stop its turn first.",
+                Txt((agent?.name ?: "This agent") + (if (working) " is working" else " has work waiting") + ". You can save once it's free, or interrupt its turn first.",
                     Size.small, pal.text2, maxLines = 3, modifier = Modifier.weight(1f))
                 if (working) {
                     Spacer(Modifier.width(8.dp))
-                    Button("Stop turn", height = 32.dp) { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
+                    Button("Interrupt", height = 32.dp) { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
                 }
             }
             Spacer(Modifier.height(16.dp))

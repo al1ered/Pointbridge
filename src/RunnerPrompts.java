@@ -283,13 +283,17 @@ final class RunnerPrompts {
         return p.toString();
     }
 
-    static String chat(Context c, Team.Agent self, List<Line> history, String message) {
+    static String chat(Context c, Team.Agent self, List<Line> history, String message) { return chat(c, self, history, message, false); }
+
+    /** {@code afterInterrupt}: the user interrupted the agent's previous turn in this chat. */
+    static String chat(Context c, Team.Agent self, List<Line> history, String message, boolean afterInterrupt) {
         StringBuilder p = new StringBuilder();
         p.append(folders(c)).append("\n\n");
         RunnerHost.Bubble bubble = c.team().groupOf(self.id());
         if (bubble != null) p.append(roster(c.team(), bubble, self)).append("\n\n");
         p.append("You are in a direct chat with the user.\n\n");
         if (!history.isEmpty()) p.append("Recent conversation:\n").append(transcript(history)).append("\n\n");
+        if (afterInterrupt) p.append(INTERRUPTED).append("\n\n");
         p.append(message.startsWith(MESSAGES) ? message.strip() : "New message from the user:\n" + message.strip()).append("\n\n");
         p.append("""
                 Rules:
@@ -300,6 +304,19 @@ final class RunnerPrompts {
     }
 
     static final String MESSAGES = "New messages from the user, oldest first:";
+
+    static final String INTERRUPTED = "The user interrupted your previous turn before it finished; anything you had not done yet was not done.";
+
+    /**
+     * A direct chat's next message for a session that continues (the CLI already has the conversation and the rules): just
+     * what's new, and whether the user interrupted the last turn.
+     */
+    static String chatContinued(String message, boolean afterInterrupt) {
+        StringBuilder p = new StringBuilder();
+        if (afterInterrupt) p.append(INTERRUPTED).append("\n\n");
+        p.append(message.startsWith(MESSAGES) ? message.strip() : message.strip());
+        return p.toString();
+    }
 
     /** Several messages that waited for one turn, as one block (a single message stays as it is). */
     static String messages(List<String> texts) {

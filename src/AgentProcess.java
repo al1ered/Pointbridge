@@ -20,7 +20,7 @@ final class AgentProcess {
 
     /** How a turn ended; {@code json} is the API's spelling. */
     enum Status {
-        RUNNING("running"), DONE("done"), FAILED("failed"), STOPPED("stopped"), HANDED_OFF("handedOff");
+        RUNNING("running"), DONE("done"), FAILED("failed"), STOPPED("stopped"), HANDED_OFF("handedOff"), INTERRUPTED("interrupted");
 
         final String json;
 
