@@ -718,7 +718,8 @@ final class ChatPanel {
         // Turns still running: a live row each, after the messages.
         if (app.processView != GpuWorkspace.PROCESS_HIDDEN && !messages.isEmpty()) {
             for (AgentProcess.Run run : app.processes.live(key, app::chatKey)) {
-                String header = groupChat ? authorName(run.agent) : null;
+                // Named in group chats, and in a direct chat when someone else works there (a request routed from it).
+                String header = groupChat || !run.agent.equals(Conversations.targetId(key)) ? authorName(run.agent) : null;
                 boolean open = runOpen.getOrDefault(run.id, false);
                 float body = open ? timeline(key, run, inMax - BX * 2, null).height() + 4 : Math.min(RECENT, run.steps == null ? 0 : run.steps.size()) * LIVE_ROW;
                 float lh = BY + (header == null ? 0 : NAME_LINE) + LIVE_LINE + body + BY + 2;

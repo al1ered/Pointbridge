@@ -26,7 +26,7 @@ final class CliAgent implements AgentBackend {
     private static final Pattern SHELL_WRAPPER = Pattern.compile("^(?:\\S*/)?(?:bash|sh|zsh)\\s+-l?c\\s+(['\"])(.*)\\1\\s*$", Pattern.DOTALL);
 
     /** opencode config for read-only turns: the edit tools (write, edit, patch) and the shell are denied, so they are not offered. */
-    static final String OPENCODE_READ_ONLY = "{\"permission\":{\"edit\":\"deny\",\"bash\":\"deny\"}}";
+    static final String OPENCODE_READ_ONLY = "{\"snapshot\":false,\"permission\":{\"edit\":\"deny\",\"bash\":\"deny\"}}";
 
     /** Executable per provider id; missing entries run the provider id itself. */
     private final Map<String, String> executables;
@@ -213,22 +213,37 @@ final class CliAgent implements AgentBackend {
         Map<String, String> env = new HashMap<>();
         env.put("CLAUDECODE", null);
         env.put("CLAUDE_CODE_ENTRYPOINT", null);
-        if ("opencode".equals(turn.agent().provider())) {
-            String config = opencodeConfig(turn);
-            if (config != null) env.put("OPENCODE_CONFIG_CONTENT", config);
-        }
+        if ("opencode".equals(turn.agent().provider())) env.put("OPENCODE_CONFIG_CONTENT", opencodeConfig(turn, System.getenv("OPENCODE_CONFIG_CONTENT")));
         return env;
     }
 
+    static String opencodeConfig(Turn turn) { return opencodeConfig(turn, null); }
+
     /**
-     * opencode's inline config for a turn: read-only turns deny edits and the shell, and a turn with attached files may read
-     * the attachment store (outside the working folder opencode would otherwise ask, and nobody can answer). Null when
-     * neither applies, so opencode's own permissions stand.
+     * opencode's inline config for a turn, on top of any the user set in {@code OPENCODE_CONFIG_CONTENT} ({@code existing}).
+     * Snapshots are off unless that config chooses: opencode snapshots the git work tree around every step, and a project
+     * inside a larger repository (a home folder with {@code git init}) turned a one-second answer into minutes; Pointbridge
+     * never uses opencode's undo. Read-only turns deny edits and the shell, and a turn with attached files may read the
+     * attachment store (outside the working folder opencode would otherwise ask, and nobody can answer).
      */
-    static String opencodeConfig(Turn turn) {
-        if (turn.readDir() == null) return turn.canEdit() ? null : OPENCODE_READ_ONLY;
-        String outside = "\"external_directory\":{" + Conversations.quote(turn.readDir() + "/*") + ":\"allow\"}";
-        return turn.canEdit() ? "{\"permission\":{" + outside + "}}" : "{\"permission\":{\"edit\":\"deny\",\"bash\":\"deny\"," + outside + "}}";
+    static String opencodeConfig(Turn turn, String existing) {
+        Map<String, Object> config = Json.object(existing);
+        config = config == null ? new LinkedHashMap<>() : new LinkedHashMap<>(config);
+        config.putIfAbsent("snapshot", false);
+        Map<String, Object> permission = new LinkedHashMap<>();
+        if (config.get("permission") instanceof Map<?, ?> theirs) theirs.forEach((k, v) -> permission.put(String.valueOf(k), v));
+        if (!turn.canEdit()) {
+            permission.put("edit", "deny");
+            permission.put("bash", "deny");
+        }
+        if (turn.readDir() != null) {
+            Map<String, Object> outside = new LinkedHashMap<>();
+            if (permission.get("external_directory") instanceof Map<?, ?> theirs) theirs.forEach((k, v) -> outside.put(String.valueOf(k), v));
+            outside.put(turn.readDir() + "/*", "allow");
+            permission.put("external_directory", outside);
+        }
+        if (!permission.isEmpty()) config.put("permission", permission);
+        return Json.write(config);
     }
 
     /** Codex has no system-prompt flag, so the role and rules lead the prompt. */

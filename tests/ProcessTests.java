@@ -26,6 +26,7 @@ public class ProcessTests {
         failureAndHandoff();
         stop();
         routed();
+        opencodeInChat();
         persistence();
         try (RemoteTests.Rig rig = new RemoteTests.Rig()) {
             endpoints(rig);
@@ -330,6 +331,79 @@ public class ProcessTests {
         check(route.purpose.equals("route") && route.agent.equals("lead") && route.status == AgentProcess.Status.DONE && route.steps.stream().anyMatch(s -> s.kind.equals("think")), "the note holds the routing turn: " + route.summaryJson());
         AgentProcess.Run chat = only(host.find("agent:core", m -> m.author().equals("core")), "the forwarded reply");
         check(chat.purpose.equals("chat") && chat.agent.equals("core"), "the chosen agent's reply holds its own turn: " + chat.summaryJson());
+        // The work shows where the user asked: the reply is in the main chat too, holding a copy of the turn with every step.
+        AgentProcess.Run copy = only(host.find("bubble:b1", m -> m.author().equals("core") && m.text().equals("Done in the runner.")), "the reply in the main chat");
+        check(!copy.id.equals(chat.id) && copy.key.equals("bubble:b1") && copy.agent.equals("core") && copy.purpose.equals("chat") && copy.status == AgentProcess.Status.DONE,
+                "a copy of the turn, filed under the main chat: " + copy.summaryJson());
+        check(copy.steps.stream().map(st -> st.kind + ":" + st.title).toList().equals(chat.steps.stream().map(st -> st.kind + ":" + st.title).toList())
+                && copy.steps.get(1).exit == 0 && "a.txt".equals(copy.steps.get(1).output), "the copy has the same steps and results: " + copy.steps.stream().map(st -> st.kind).toList());
+
+        // While it works, the turn is live in the main chat; stopping from the main chat stops the forwarded turn.
+        Host live = new Host();
+        live.snapshot = host.snapshot;
+        TeamRunner blocking = new TeamRunner(live, new Backend(t -> t.purpose() == AgentBackend.Purpose.ROUTE
+                ? "{\"difficulty\":\"small\",\"target\":\"Core lead\",\"why\":\"x\"}" : "BLOCK"));
+        blocking.sendToBubble("b1", "Wait forever");
+        long until = System.currentTimeMillis() + 5000;
+        while (live.book.live("bubble:b1", k -> k).stream().noneMatch(r -> r.agent.equals("core")) && System.currentTimeMillis() < until) Thread.sleep(10);
+        check(live.book.live("bubble:b1", k -> k).stream().anyMatch(r -> r.agent.equals("core") && r.purpose.equals("chat")), "the forwarded turn is live in the main chat");
+        check(live.book.live("agent:core", k -> k).size() == 1, "and in the agent's own chat");
+        check(blocking.chatBusy("bubble:b1"), "the main chat counts as busy while the forwarded turn runs");
+        blocking.stopChat("bubble:b1");
+        check(blocking.awaitIdle(10_000), "stopped from the main chat");
+        AgentProcess.Run stoppedCopy = only(live.find("bubble:b1", m -> m.text().startsWith("Stopped by you")), "the stop note in the main chat");
+        check(stoppedCopy.status == AgentProcess.Status.STOPPED && stoppedCopy.agent.equals("core"), "the stopped copy goes under it: " + stoppedCopy.summaryJson());
+        check(live.find("agent:core", m -> m.text().startsWith("Stopped by you")) != null, "the agent's chat says so too");
+
+        // A request routed to a team: its turns are live in the main chat, and what the team says in its chat shows there too.
+        Host teamHost = new Host();
+        teamHost.snapshot = host.snapshot;
+        TeamRunner teamRunner = new TeamRunner(teamHost, new Backend(t -> switch (t.purpose()) {
+            case ROUTE -> "{\"difficulty\":\"large\",\"target\":\"UI team\",\"why\":\"a new screen\"}";
+            case DECIDE -> "TASK agent:ui-dev\nBuild it.\nEND TASK";
+            default -> "Built the screen.";
+        }));
+        teamRunner.sendToBubble("b1", "A settings screen");
+        check(teamRunner.awaitIdle(10_000), "routed team run finished");
+        Conversations.Message report = teamHost.thread("bubble:b2").getLast();
+        Conversations.Message mirrored = teamHost.find("bubble:b1", m -> m.author().equals(report.author()) && m.text().equals(report.text()));
+        check(mirrored != null && mirrored.processes().size() == report.processes().size(), "the team's last message shows in the main chat with its turns: " + RunnerTests.authorsKinds(teamHost.thread("bubble:b1")));
+        long copies = teamHost.book.all().stream().filter(r -> r.key.equals("bubble:b1") && !r.purpose.equals("route")).count();
+        long originals = teamHost.book.all().stream().filter(r -> r.key.equals("bubble:b2") || r.key.startsWith("agent:")).count();
+        check(copies == originals && copies >= 2, "every turn of the team's job had a copy in the main chat: " + copies + " of " + originals);
+    }
+
+    /** opencode turns reach the chat like any other: a real opencode stream, routed, shows its steps in both chats. */
+    static void opencodeInChat() throws Exception {
+        Path dir = Files.createTempDirectory("pointbridge-proc-oc-");
+        Path fake = dir.resolve("fake-opencode.sh");
+        Files.writeString(fake, "#!/bin/sh\ncat > /dev/null\ncat '" + RunnerTests.fixture("opencode-stream.jsonl").toAbsolutePath() + "'\n");
+        fake.toFile().setExecutable(true);
+        RunnerHost.Snapshot base = RunnerTests.team(dir, 0, false, "claude");
+        List<Team.Agent> agents = new ArrayList<>();
+        for (Team.Agent a : base.agents()) {
+            if (a.id().equals("lead")) agents.add(new Team.Agent(a.id(), a.name(), "opencode", "opencode/big-pickle", a.role(), a.parent(), "", "", true));
+            else if (a.id().equals("ui-dev")) agents.add(new Team.Agent(a.id(), a.name(), "opencode", "opencode/big-pickle", a.role(), a.parent(), "", "", false));
+            else agents.add(a);
+        }
+        Host host = new Host();
+        host.snapshot = new RunnerHost.Snapshot(agents, base.bubbles(), base.rootId(), base.project(), base.storage(), false, 0);
+        CliAgent cli = new CliAgent(Map.of("opencode", fake.toString()));
+        // The router's own stream is the same recording; its text isn't JSON, so the fallback plans. Route by hand instead:
+        TeamRunner runner = new TeamRunner(host, new AgentBackend() {
+            @Override public String run(Turn turn, Listener l, Cancel cancel) throws Exception {
+                if (turn.purpose() == Purpose.ROUTE) return "{\"difficulty\":\"small\",\"target\":\"UI engineer\",\"why\":\"x\"}";
+                return cli.run(turn, l, cancel);
+            }
+        });
+        runner.sendToBubble("b1", "Make made.txt");
+        check(runner.awaitIdle(10_000), "opencode run finished");
+        AgentProcess.Run own = only(host.find("agent:ui-dev", m -> m.author().equals("ui-dev")), "opencode's reply in its chat");
+        AgentProcess.Run copy = only(host.find("bubble:b1", m -> m.author().equals("ui-dev")), "opencode's reply in the main chat");
+        List<String> kinds = own.steps.stream().map(st -> st.kind).toList();
+        check(kinds.contains("read") && kinds.contains("edit") && kinds.contains("command") && kinds.contains("think"), "opencode's reads, edits, commands and reasoning are steps: " + kinds);
+        check(copy.steps.stream().map(st -> st.kind).toList().equals(kinds) && copy.steps.stream().anyMatch(st -> "made.txt\n".equals(st.output) || "made.txt".equals(st.output)),
+                "the main chat's copy shows them too, with the command output: " + copy.steps.stream().map(st -> st.kind + "=" + st.output).toList());
     }
 
     // ── Saving ────────────────────────────────────────────────────────────

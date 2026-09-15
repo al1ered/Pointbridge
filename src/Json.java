@@ -71,6 +71,42 @@ final class Json {
     @SuppressWarnings("unchecked")
     private static <T> T cast(Object o) { return (T) o; }
 
+    // ── Writer ────────────────────────────────────────────────────────────
+
+    /** Serializes what {@link #parse} produces (maps, lists, strings, numbers, booleans, null) back to compact JSON. */
+    static String write(Object value) {
+        StringBuilder b = new StringBuilder();
+        write(b, value);
+        return b.toString();
+    }
+
+    private static void write(StringBuilder b, Object v) {
+        if (v == null) b.append("null");
+        else if (v instanceof String t) b.append(Conversations.quote(t));
+        else if (v instanceof Boolean || v instanceof Long || v instanceof Integer) b.append(v);
+        else if (v instanceof Number n) b.append(Double.isFinite(n.doubleValue()) ? String.valueOf(n) : "null");
+        else if (v instanceof Map<?, ?> m) {
+            b.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                if (!first) b.append(',');
+                first = false;
+                b.append(Conversations.quote(String.valueOf(e.getKey()))).append(':');
+                write(b, e.getValue());
+            }
+            b.append('}');
+        } else if (v instanceof Collection<?> c) {
+            b.append('[');
+            boolean first = true;
+            for (Object o : c) {
+                if (!first) b.append(',');
+                first = false;
+                write(b, o);
+            }
+            b.append(']');
+        } else b.append(Conversations.quote(String.valueOf(v)));
+    }
+
     // ── Parser ────────────────────────────────────────────────────────────
 
     private IllegalArgumentException error(String what) {

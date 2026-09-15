@@ -37,6 +37,8 @@ final class TeamRunner implements Execution {
     private final AtomicInteger ids = new AtomicInteger();
     /** Direct chats: messages waiting for a turn that hasn't started yet. */
     private final Map<String, Mailbox> mailboxes = new ConcurrentHashMap<>();
+    /** Who took the last routed request, by the chat it came in (shown to the router so follow-ups go back to them). */
+    private final Map<String, String> lastRoute = new ConcurrentHashMap<>();
     private String lastStatus = "Ready";
 
     TeamRunner(GpuWorkspace app) { this(new AppHost(app), new CliAgent()); }
@@ -76,6 +78,14 @@ final class TeamRunner implements Execution {
         final Map<AgentBackend.Cancel, String> turns = new ConcurrentHashMap<>();
         /** The CLI session each agent's last turn in this job left, so its next turn continues warm. */
         final Map<String, String> sessions = new ConcurrentHashMap<>();
+        /**
+         * The chat a routed request came in (null: none). The job's turns show there live too, as copies that follow the
+         * originals step by step, and what it says in its own chat is posted there as well, so the user watches the work
+         * where they asked for it. Set before the job's first turn starts.
+         */
+        volatile String mirror;
+        /** Each turn's copy in {@link #mirror}, by the turn's id. */
+        final Map<String, String> mirrors = new ConcurrentHashMap<>();
         final AtomicInteger failures = new AtomicInteger();
         volatile boolean stopped;
         /** The status it ended with; null while it runs. */
@@ -251,6 +261,8 @@ final class TeamRunner implements Execution {
     private boolean worksIn(Job job, String key) {
         String chat = host.chatKey(key);
         if (host.chatKey(job.threadKey).equals(chat)) return true;
+        String mirror = job.mirror;
+        if (mirror != null && host.chatKey(mirror).equals(chat)) return true;
         for (List<String> t : job.typing) if (host.chatKey(t.getFirst()).equals(chat)) return true;
         for (String k : job.runningProcesses.values()) if (host.chatKey(k).equals(chat)) return true;
         return false;
@@ -285,7 +297,7 @@ final class TeamRunner implements Execution {
         RunnerHost.Snapshot team = host.snapshot();
         RunnerHost.Bubble bubble = team.bubble(bubbleId);
         if (bubble == null) { host.message(key, "system", "That bubble no longer exists.", Conversations.Kind.SYSTEM); return; }
-        submitTeam(team, bubble, text == null ? "" : text.strip(), files, host.recent(key, 6), true);
+        submitTeam(team, bubble, text == null ? "" : text.strip(), files, host.recent(key, 6), true, null);
     }
 
     @Override public void sendToAgent(String agentId, String text, List<Attachments.Attachment> attachments) {
@@ -295,21 +307,26 @@ final class TeamRunner implements Execution {
         RunnerHost.Snapshot team = host.snapshot();
         Team.Agent agent = team.agent(agentId);
         if (agent == null) { host.message(key, "system", "That agent no longer exists.", Conversations.Kind.SYSTEM); return; }
-        submitChat(team, agent, text == null ? "" : text.strip(), files);
+        submitChat(team, agent, text == null ? "" : text.strip(), files, null);
     }
 
     /** A request to a bubble: its own job, next to whatever else runs. {@code mayRoute}: a request to the main bubble may go through its router. */
-    private void submitTeam(RunnerHost.Snapshot team, RunnerHost.Bubble bubble, String request, List<Attachments.Attachment> files, List<Conversations.Message> history, boolean mayRoute) {
+    private void submitTeam(RunnerHost.Snapshot team, RunnerHost.Bubble bubble, String request, List<Attachments.Attachment> files, List<Conversations.Message> history, boolean mayRoute, String origin) {
         String key = Conversations.bubbleKey(bubble.id());
         Job job = new Job(nextId(), key, request, files, host.attachments(), team, true, null);
+        job.mirror = origin;
         List<RunnerPrompts.Line> earlier = lines(job, history);
         userMessage(key, request, files);
         Team.Agent router = mayRoute ? router(team, bubble) : null;
         Team.Agent first = router != null ? router : team.members(bubble).stream().findFirst().orElse(null);
-        if (first != null && gate.busy(first.id()))
-            host.message(key, "system", first.name() + " is busy with another job, so this starts as soon as it's free.", Conversations.Kind.SYSTEM);
+        if (first != null && gate.busy(first.id())) {
+            String note = first.name() + " is busy with another job, so this starts as soon as it's free.";
+            host.message(key, "system", note, Conversations.Kind.SYSTEM);
+            if (origin != null) host.message(origin, "system", note, Conversations.Kind.SYSTEM);
+        }
+        String previous = router == null ? null : previousRoute(team, key, history);
         start(job, () -> {
-            if (router != null) runRouted(job, bubble, router, earlier);
+            if (router != null) runRouted(job, bubble, router, earlier, previous);
             else runTeam(job, bubble, earlier);
         });
     }
@@ -318,7 +335,7 @@ final class TeamRunner implements Execution {
      * A message to an agent's direct chat. It's posted at once; the agent answers it in its next turn, which starts now when
      * the agent is free or waits for its current one. Messages that arrive while that turn waits join it.
      */
-    private void submitChat(RunnerHost.Snapshot team, Team.Agent agent, String request, List<Attachments.Attachment> files) {
+    private void submitChat(RunnerHost.Snapshot team, Team.Agent agent, String request, List<Attachments.Attachment> files, String origin) {
         String key = Conversations.agentKey(agent.id());
         Mailbox box = mailboxes.computeIfAbsent(key, k -> new Mailbox());
         Job job;
@@ -326,14 +343,20 @@ final class TeamRunner implements Execution {
             userMessage(key, request, files);
             if (box.pending != null) {
                 box.pending.add(new Note(request, files));
+                // It joins a turn that hasn't started yet, which then shows in the chat it was routed from too.
+                if (origin != null && box.taker != null && box.taker.mirror == null) box.taker.mirror = origin;
                 return;
             }
             box.pending = new ArrayList<>(List.of(new Note(request, files)));
             job = new Job(nextId(), key, request, files, host.attachments(), team, false, box);
+            job.mirror = origin;
             box.taker = job;
         }
-        if (gate.busy(agent.id()))
-            host.message(key, "system", agent.name() + " is busy with another job, so your message goes out as soon as it's free.", Conversations.Kind.SYSTEM);
+        if (gate.busy(agent.id())) {
+            String note = agent.name() + " is busy with another job, so your message goes out as soon as it's free.";
+            host.message(key, "system", note, Conversations.Kind.SYSTEM);
+            if (origin != null) host.message(origin, "system", note, Conversations.Kind.SYSTEM);
+        }
         start(job, () -> runChat(job, agent));
     }
 
@@ -366,15 +389,22 @@ final class TeamRunner implements Execution {
             for (String id : job.active.keySet()) if (shows(job, id)) host.state(id, "Stopped", null);
             job.active.clear();
             // Turns cut short (and finished ones nothing holds yet) go under the stop note in the chat they worked for.
-            for (String id : job.runningProcesses.keySet()) host.processEnd(id, AgentProcess.Status.STOPPED);
+            for (String id : job.runningProcesses.keySet()) {
+                host.processEnd(id, AgentProcess.Status.STOPPED);
+                String copy = job.mirrors.get(id);
+                if (copy != null) host.processEnd(copy, AgentProcess.Status.STOPPED);
+            }
             Map<String, List<String>> held = new LinkedHashMap<>();
             held.put(job.threadKey, new ArrayList<>());
             job.unattached.forEach((id, key) -> held.computeIfAbsent(key, k -> new ArrayList<>()).add(id));
+            List<String> copies = new ArrayList<>();
+            for (List<String> ids : held.values()) for (String id : ids) if (job.mirrors.containsKey(id)) copies.add(job.mirrors.get(id));
             job.runningProcesses.clear();
             job.unattached.clear();
             String where = job.teamRun && job.dir != null ? " " + whereChanges(job, false) : "";
             host.message(job.threadKey, "system", "Stopped by you." + where, Conversations.Kind.SYSTEM, List.of(), held.remove(job.threadKey));
             held.forEach((key, ids) -> host.message(key, "system", "Stopped by you.", Conversations.Kind.SYSTEM, List.of(), ids));
+            if (job.mirror != null) host.message(job.mirror, "system", "Stopped by you." + where, Conversations.Kind.SYSTEM, List.of(), copies);
             // Messages still waiting for this job's turn are dropped with it, so the next message starts a turn of its own.
             if (job.mailbox != null) synchronized (job.mailbox) {
                 if (job.mailbox.taker == job) { job.mailbox.pending = null; job.mailbox.taker = null; }
@@ -529,7 +559,7 @@ final class TeamRunner implements Execution {
      * chat for trivial to medium work, a request to a team for large work) and this job ends. An answer that can't be used
      * gets one retry, then the main bubble plans the request as it would without a router.
      */
-    private void runRouted(Job job, RunnerHost.Bubble main, Team.Agent router, List<RunnerPrompts.Line> history) {
+    private void runRouted(Job job, RunnerHost.Bubble main, Team.Agent router, List<RunnerPrompts.Line> history, String previous) {
         begin(job);
         String key = job.threadKey;
         job.dir = job.team.project();
@@ -537,12 +567,12 @@ final class TeamRunner implements Execution {
             List<RunnerPrompts.Target> targets = routeTargets(job.team, router);
             String request = job.withFiles(job.request, job.requestFiles);
             Outcome answer = turn(job, main, router, AgentBackend.Purpose.ROUTE, key, "Thinking", "Choosing who takes this", false, job.requestFiles,
-                    a -> RunnerPrompts.route(job.context(), a, routeOptions(job.team, routeTargets(job.team, a)), history, request));
+                    a -> RunnerPrompts.route(job.context(), a, routeOptions(job.team, routeTargets(job.team, a)), history, request, previous));
             List<String> held = new ArrayList<>(answer == null ? List.of() : answer.processes());
             RunnerPrompts.Route route = answer == null ? null : RunnerPrompts.parseRoute(answer.text(), routeTargets(job.team, answer.by()));
             if (answer != null && route == null) {
                 Outcome again = turn(job, main, answer.by(), AgentBackend.Purpose.ROUTE, key, "Thinking", "Choosing again", false, job.requestFiles,
-                        a -> RunnerPrompts.route(job.context(), a, routeOptions(job.team, routeTargets(job.team, a)), history, request) + "\n\n" + RunnerPrompts.routeRetry(answer.text()));
+                        a -> RunnerPrompts.route(job.context(), a, routeOptions(job.team, routeTargets(job.team, a)), history, request, previous) + "\n\n" + RunnerPrompts.routeRetry(answer.text()));
                 if (again != null) {
                     held.addAll(again.processes());
                     route = RunnerPrompts.parseRoute(again.text(), routeTargets(job.team, again.by()));
@@ -563,18 +593,45 @@ final class TeamRunner implements Execution {
             String why = route.why().isBlank() ? route.difficulty() : route.difficulty() + ": " + route.why();
             RunnerPrompts.Target t = route.target();
             RunnerHost.Bubble toTeam = t.bubble() ? job.team.bubble(t.id()) : route.large() ? teamLedBy(job.team, t.id()) : null;
+            // The work then shows in this chat as well as the one it's sent to (see Job.mirror).
             if (toTeam != null) {
                 say(job, key, "system", "Sent to “" + toTeam.name() + "” (" + why + ").", Conversations.Kind.SYSTEM, List.of(), held);
-                submitTeam(job.team, toTeam, job.request, job.requestFiles, List.of(), false);
+                lastRoute.put(chat(job.team, key), "the “" + toTeam.name() + "” team");
+                submitTeam(job.team, toTeam, job.request, job.requestFiles, List.of(), false, key);
             } else {
                 Team.Agent target = job.team.agent(t.id());
                 say(job, key, "system", "Sent to " + target.name() + " (" + why + ").", Conversations.Kind.SYSTEM, List.of(), held);
-                submitChat(job.team, target, job.request, job.requestFiles);
+                lastRoute.put(chat(job.team, key), target.name());
+                submitChat(job.team, target, job.request, job.requestFiles, key);
             }
             finish(job, "Routed");
         } catch (AgentBackend.Stopped stopped) {
             // stop() already reported it.
         }
+    }
+
+    /**
+     * Who took the last routed request in the chat {@code key}: remembered while Pointbridge runs, else read from the latest
+     * "Sent to …" note in {@code history}. Null when nothing was routed there.
+     */
+    private String previousRoute(RunnerHost.Snapshot team, String key, List<Conversations.Message> history) {
+        String known = lastRoute.get(chat(team, key));
+        if (known != null) return known;
+        return previousRoute(history);
+    }
+
+    static String previousRoute(List<Conversations.Message> history) {
+        if (history == null) return null;
+        for (int i = history.size() - 1; i >= 0; i--) {
+            Conversations.Message m = history.get(i);
+            if (m.kind() != Conversations.Kind.SYSTEM || !m.text().startsWith("Sent to ")) continue;
+            int end = m.text().lastIndexOf(" (");
+            if (end <= "Sent to ".length()) continue;
+            String name = m.text().substring("Sent to ".length(), end).strip();
+            if (name.equals("the whole team")) return null;
+            return name.startsWith("“") && name.endsWith("”") ? "the " + name + " team" : name;
+        }
+        return null;
     }
 
     /** The bubble an agent leads when it's a team (more members, or bubbles under it), else null. */
@@ -982,7 +1039,12 @@ final class TeamRunner implements Execution {
             @Override public void activity(String kind, String detail, String path) { TeamRunner.this.activity(job, agent.id(), kind, detail, path, null, null); }
             @Override public void step(String kind, String detail, String path, String text, String call) { TeamRunner.this.activity(job, agent.id(), kind, detail, path, text, call); }
             @Override public void result(String call, String output, Integer exit, boolean failed) {
-                synchronized (job) { if (!job.stopped) host.processResult(process, call, output, exit, failed); }
+                synchronized (job) {
+                    if (job.stopped) return;
+                    host.processResult(process, call, output, exit, failed);
+                    String copy = job.mirrors.get(process);
+                    if (copy != null) host.processResult(copy, call, output, exit, failed);
+                }
             }
             @Override public void doing(String text) { state(job, agent.id(), status, text); }
             @Override public void output(String chunk) { TeamRunner.this.output(job, agent.id(), chunk); }
@@ -999,13 +1061,37 @@ final class TeamRunner implements Execution {
             job.runningProcesses.put(id, threadKey);
             job.unattached.put(id, threadKey);
             host.processStart(id, threadKey, actor.id(), purpose.name().toLowerCase(Locale.ROOT), label);
+            String copyKey = mirrorKey(job, threadKey);
+            if (copyKey != null) {
+                String copy = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+                job.mirrors.put(id, copy);
+                host.processStart(copy, copyKey, actor.id(), purpose.name().toLowerCase(Locale.ROOT), label);
+            }
         }
         return id;
     }
 
+    /** Where a turn or message in {@code key} is copied to: the job's routed-from chat, unless that's the same chat. */
+    private String mirrorKey(Job job, String key) {
+        String mirror = job.mirror;
+        if (mirror == null || key == null) return null;
+        return chat(job.team, mirror).equals(chat(job.team, key)) ? null : mirror;
+    }
+
+    /** The chat a thread key shows in, from the job's snapshot (a one-member bubble's thread is its agent's chat), without asking the UI thread. */
+    static String chat(RunnerHost.Snapshot team, String key) {
+        if (key == null || !Conversations.isBubble(key)) return key;
+        RunnerHost.Bubble b = team.bubble(Conversations.targetId(key));
+        return b != null && b.members().size() == 1 ? Conversations.agentKey(b.members().getFirst()) : key;
+    }
+
     private void endProcess(Job job, String id, AgentProcess.Status status) {
         synchronized (job) {
-            if (job.runningProcesses.remove(id) != null && !job.stopped) host.processEnd(id, status);
+            if (job.runningProcesses.remove(id) != null && !job.stopped) {
+                host.processEnd(id, status);
+                String copy = job.mirrors.get(id);
+                if (copy != null) host.processEnd(copy, status);
+            }
         }
     }
 
@@ -1106,22 +1192,35 @@ final class TeamRunner implements Execution {
     }
 
     private void say(Job job, String key, String author, String text, Conversations.Kind kind) {
-        synchronized (job) { if (!job.stopped) host.message(key, author, text, kind); }
+        say(job, key, author, text, kind, List.of(), List.of());
     }
 
     private void say(Job job, String key, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files) {
-        if (files == null || files.isEmpty()) { say(job, key, author, text, kind); return; }
-        synchronized (job) { if (!job.stopped) host.message(key, author, text, kind, files); }
+        say(job, key, author, text, kind, files, List.of());
     }
 
-    /** A message holding the turns {@code processes}. */
+    /**
+     * A message holding the turns {@code processes}. What the job says in its own chat also goes to the chat it was routed
+     * from, holding the copies of those turns.
+     */
     private void say(Job job, String key, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files, List<String> processes) {
-        if (processes == null || processes.isEmpty()) { say(job, key, author, text, kind, files); return; }
         synchronized (job) {
             if (job.stopped) return;
-            host.message(key, author, text, kind, files == null ? List.of() : files, processes);
-            processes.forEach(job.unattached::remove);
+            post(key, author, text, kind, files, processes);
+            if (processes != null) processes.forEach(job.unattached::remove);
+            String copyKey = job.mirror == null || !chat(job.team, key).equals(chat(job.team, job.threadKey)) ? null : mirrorKey(job, key);
+            if (copyKey != null) {
+                List<String> copies = new ArrayList<>();
+                if (processes != null) for (String id : processes) if (job.mirrors.containsKey(id)) copies.add(job.mirrors.get(id));
+                post(copyKey, author, text, kind, files, copies);
+            }
         }
+    }
+
+    private void post(String key, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files, List<String> processes) {
+        if (processes != null && !processes.isEmpty()) host.message(key, author, text, kind, files == null ? List.of() : files, processes);
+        else if (files != null && !files.isEmpty()) host.message(key, author, text, kind, files);
+        else host.message(key, author, text, kind);
     }
 
     /** Whether this job's statuses show on an agent: not while another job's turn has it. */
@@ -1155,6 +1254,11 @@ final class TeamRunner implements Execution {
             if (job.stopped) return;
             if (on) job.typing.add(List.of(key, agentId)); else job.typing.remove(List.of(key, agentId));
             host.typing(key, agentId, on);
+            String copyKey = chat(job.team, key).equals(chat(job.team, job.threadKey)) ? mirrorKey(job, key) : null;
+            if (copyKey != null) {
+                if (on) job.typing.add(List.of(copyKey, agentId)); else job.typing.remove(List.of(copyKey, agentId));
+                host.typing(copyKey, agentId, on);
+            }
         }
     }
 
@@ -1166,7 +1270,11 @@ final class TeamRunner implements Execution {
             if (job.stopped) return;
             host.activity(agentId, kind, detail, path);
             String process = job.lastProcess.get(agentId);
-            if (process != null) host.processStep(process, kind, detail, path, text, call);
+            if (process != null) {
+                host.processStep(process, kind, detail, path, text, call);
+                String copy = job.mirrors.get(process);
+                if (copy != null) host.processStep(copy, kind, detail, path, text, call);
+            }
         }
     }
 

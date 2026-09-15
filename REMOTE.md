@@ -230,6 +230,12 @@ that agent's next turn.
   routing turn; the user's message then goes, unchanged and as the user's, to the chosen agent's direct chat (trivial to
   medium work) or to the chosen team (large work), and the main chat gets a note such as “Sent to BackendDev1 (small:
   reuses the freeze code).” holding the routing turn. An unusable answer is retried once, then the main bubble plans.
+  The routed work also shows in the chat the request came in: every turn of the forwarded job gets a copy there (its own
+  process id, `key` that chat, the same steps and results as they arrive, live in `processes` and `process` events), and
+  what the job posts in its own chat (the agent's reply, a team's notes and report, a failure or stop note) is posted
+  there too, holding the copies. The chosen agent's or team's own chat keeps the originals. That chat counts as working
+  in the job, so `/v1/run/stop {"key"}` for it stops the forwarded work. The routing prompt names who took the last
+  request routed in that chat, so a follow-up about the same work goes back to them.
 - **Team edits** go on while jobs run: each job works from the team as it was when it started. Editing or removing an
   agent that is working or has work waiting is refused, and so is replacing the whole team from a template.
 - `run.busy` is true while any job runs; `run.status` is “Running”, “Running 2 jobs”, or how the last job ended.

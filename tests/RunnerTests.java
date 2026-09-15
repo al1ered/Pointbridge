@@ -252,7 +252,17 @@ public class RunnerTests {
                 && ocWork.get(ocWork.indexOf("--variant") + 1).equals("high") && ocWork.getLast().equals("--auto"), "opencode command: " + ocWork);
         var ocRead = new AgentBackend.Turn(oc, AgentBackend.Purpose.DISCUSS, "SYS", "PROMPT", dir, false);
         check(CliAgent.OPENCODE_READ_ONLY.equals(CliAgent.environment(ocRead).get("OPENCODE_CONFIG_CONTENT")), "read-only opencode turns deny edits and the shell");
-        check(!CliAgent.environment(new AgentBackend.Turn(oc, AgentBackend.Purpose.WORK, "S", "P", dir, true)).containsKey("OPENCODE_CONFIG_CONTENT"), "work turns keep opencode's own permissions");
+        var ocWorkTurn = new AgentBackend.Turn(oc, AgentBackend.Purpose.WORK, "S", "P", dir, true);
+        check("{\"snapshot\":false}".equals(CliAgent.opencodeConfig(ocWorkTurn)), "work turns keep opencode's own permissions and only turn snapshots off: " + CliAgent.opencodeConfig(ocWorkTurn));
+        check(CliAgent.environment(ocWorkTurn).containsKey("OPENCODE_CONFIG_CONTENT"), "every opencode turn gets the inline config");
+        // The user's own inline config is kept: their keys stay, snapshots go off unless they chose, read-only turns add their denials.
+        String mine = "{\"model\":\"opencode/big-pickle\",\"permission\":{\"webfetch\":\"allow\"}}";
+        Map<String, Object> merged = Json.object(CliAgent.opencodeConfig(ocRead, mine));
+        check(merged != null && "opencode/big-pickle".equals(Json.str(merged, "model")) && Boolean.FALSE.equals(merged.get("snapshot"))
+                && "allow".equals(Json.str(merged, "permission", "webfetch")) && "deny".equals(Json.str(merged, "permission", "edit")) && "deny".equals(Json.str(merged, "permission", "bash")),
+                "the user's inline config merges: " + merged);
+        check(Boolean.TRUE.equals(Json.object(CliAgent.opencodeConfig(ocWorkTurn, "{\"snapshot\":true}")).get("snapshot")), "a snapshot choice in the user's config stands");
+        check("{\"snapshot\":false}".equals(CliAgent.opencodeConfig(ocWorkTurn, "not json")), "an unreadable user config is replaced");
         check(Json.object(CliAgent.OPENCODE_READ_ONLY) != null && "deny".equals(Json.str(Json.parse(CliAgent.OPENCODE_READ_ONLY), "permission", "bash")), "read-only config is valid JSON");
         check(CliAgent.input(ocRead).matches("(?s)SYS.*PROMPT"), "opencode gets the role in the prompt");
 
@@ -934,10 +944,26 @@ public class RunnerTests {
         AgentBackend.Turn route = backend.turns.getFirst();
         check(!route.canEdit() && route.prompt().contains("UI engineer [agent:ui-dev]") && route.prompt().contains("UI team [bubble:b2]") && !route.prompt().contains("[agent:lead]") && route.prompt().contains("\"difficulty\""), "the routing prompt lists everyone else: " + route.prompt());
         var main = host.thread("bubble:b1");
-        check(authorsKinds(main).equals(List.of("user/TEXT", "system/SYSTEM")) && main.getLast().text().equals("Sent to UI engineer (small: a panel tweak)."), "the note in the main chat: " + authorsKinds(main));
+        // The work shows where the user asked: the agent's reply is posted in the main chat too.
+        check(authorsKinds(main).equals(List.of("user/TEXT", "system/SYSTEM", "ui-dev/TEXT")) && main.get(1).text().equals("Sent to UI engineer (small: a panel tweak).")
+                && main.getLast().text().equals("Changed the panel."), "the note and the reply in the main chat: " + authorsKinds(main));
         var chat = host.thread("agent:ui-dev");
         check(authorsKinds(chat).equals(List.of("user/TEXT", "ui-dev/TEXT")) && chat.getFirst().text().equals("Round the panel corners"), "the message goes to the agent as the user's: " + authorsKinds(chat));
         check(host.running.getLast().equals("false:Complete"), "status after the forwarded turn: " + host.running);
+
+        // A follow-up in the same chat: the router is told who took the last request, so the same work goes back to them.
+        runner.sendToBubble("b1", "Also round the buttons");
+        check(runner.awaitIdle(10_000), "follow-up finished");
+        AgentBackend.Turn followUp = backend.turns.get(2);
+        check(followUp.purpose() == AgentBackend.Purpose.ROUTE && followUp.prompt().contains("The last request in this chat went to UI engineer."), "the router knows who took the last request: " + followUp.prompt());
+        // After a restart the note in the chat says it.
+        FakeHost later = new FakeHost();
+        later.snapshot = routed;
+        later.message("bubble:b1", "system", "Sent to “UI team” (large: a new screen).", Conversations.Kind.SYSTEM);
+        FakeBackend again = new FakeBackend(t -> t.purpose() == AgentBackend.Purpose.ROUTE ? "{\"difficulty\":\"small\",\"target\":\"UI engineer\",\"why\":\"x\"}" : "ok");
+        TeamRunner laterRunner = new TeamRunner(later, again);
+        laterRunner.sendToBubble("b1", "Make it blue");
+        check(laterRunner.awaitIdle(10_000) && again.turns.getFirst().prompt().contains("The last request in this chat went to the “UI team” team."), "read from the last note: " + again.turns.getFirst().prompt());
 
         // Large work goes to that team as a request; a bad answer retries once, then the main bubble plans.
         FakeHost big = new FakeHost();
@@ -952,6 +978,8 @@ public class RunnerTests {
         check(bigRunner.awaitIdle(10_000), "large run finished");
         check(team.calls.equals(List.of("lead:ROUTE", "ui:DECIDE", "ui-dev:WORK")), "large work becomes the team's request: " + team.calls);
         check(big.thread("bubble:b2").getFirst().author().equals("user") && big.thread("bubble:b2").getFirst().text().equals("A settings screen"), "posted in the team's chat as the user's");
+        var teamLast = big.thread("bubble:b2").getLast();
+        check(big.thread("bubble:b1").stream().anyMatch(m -> m.author().equals(teamLast.author()) && m.text().equals(teamLast.text())), "the team's report shows in the main chat too: " + authorsKinds(big.thread("bubble:b1")));
 
         FakeHost confused = new FakeHost();
         confused.snapshot = routed;

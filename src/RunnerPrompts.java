@@ -316,12 +316,20 @@ final class RunnerPrompts {
      * target, one line each, keyed like plan targets; the answer is one line of JSON (see {@link #parseRoute}).
      */
     static String route(Context c, Team.Agent self, String options, List<Line> history, String request) {
+        return route(c, self, options, history, request, null);
+    }
+
+    /** {@code previous}: who took the last request routed in this chat (an agent's name, or "the “X” team"), or null. */
+    static String route(Context c, Team.Agent self, String options, List<Line> history, String request, String previous) {
         StringBuilder p = new StringBuilder();
         p.append(folders(c)).append("\n\n");
         p.append("You route requests for this team. You don't do the work and you don't read code or run anything: decide in a few seconds who "
                 + "takes the request below, from what the names and roles say.\n\n");
         p.append("Who can take it:\n").append(options.strip()).append("\n\n");
         if (!history.isEmpty()) p.append("Earlier in this chat:\n").append(transcript(history)).append("\n\n");
+        if (previous != null && !previous.isBlank())
+            p.append("The last request in this chat went to ").append(previous.strip()).append(". A follow-up about that same work (a fix, a change, "
+                    + "\"also …\", a question about what was done) goes to them again, even when someone else could do it; a new, unrelated request is chosen as usual.\n\n");
         p.append("Request from the user:\n").append(request.strip()).append("\n\n");
         p.append("""
                 How to choose:
