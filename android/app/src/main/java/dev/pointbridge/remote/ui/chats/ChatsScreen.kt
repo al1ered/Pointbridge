@@ -499,7 +499,10 @@ private fun MessageBubble(
             Spacer(Modifier.width(6.dp))
         }
         Box(
-            Modifier.widthIn(max = max).clip(shape).background(if (item.out) p.bubbleOut else p.bubbleIn)
+            // Painted in the bubble's shape, not clipped to it: a clip to a custom path makes Compose hit-test every touch
+            // against that path, which fails more than ~16 000 px down a tall message (a long turn's steps opened above
+            // its videos), so nothing below that point could be tapped. Nothing inside draws outside the bubble anyway.
+            Modifier.widthIn(max = max).background(if (item.out) p.bubbleOut else p.bubbleIn, shape)
                 .combinedClickable(remember { MutableInteractionSource() }, null, onClick = {}, onLongClick = {
                     (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("message", m.text))
                     nav.toast("Copied message", ToastKind.OK)
