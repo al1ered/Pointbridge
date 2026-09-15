@@ -56,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -282,6 +283,18 @@ private fun Conversation(nav: Nav, key: String) {
     LaunchedEffect(newest, summary?.lastSeq, summary?.epoch) { nav.app.prefs.markRead(summary?.markKey ?: key, maxOf(newest, summary?.lastSeq ?: -1)) }
 
     val running by nav.remote.running.collectAsState()
+    // Follow-ups: what works in this chat, and the user's messages still waiting for a busy agent (REMOTE.md, Jobs).
+    val jobs = snap.run.jobs
+    val chatBusy = if (snap.run.concurrent) dev.pointbridge.remote.net.Jobs.inChat(jobs, running.values, key) else snap.run.busy
+    val send = nav.queuedSends[key]
+    var clock by remember(key) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(send) {
+        clock = System.currentTimeMillis()
+        if (send != null) while (System.currentTimeMillis() - send.at <= dev.pointbridge.remote.net.Jobs.SEND_GRACE_MS + 250) { kotlinx.coroutines.delay(500); clock = System.currentTimeMillis() }
+    }
+    val queued = remember(history.messages, jobs, running, send, clock) {
+        dev.pointbridge.remote.net.Jobs.queuedMessages(history.messages, jobs, running.values, key, send, clock)
+    }
     val view = snap.settings.processView ?: "collapsed"
     val showProcesses = view != "hidden"
     val expandedView by androidx.compose.runtime.rememberUpdatedState(view == "expanded")
@@ -345,7 +358,7 @@ private fun Conversation(nav: Nav, key: String) {
                                     }
                                 }
                                 is Item.Bubble -> MessageBubble(nav, key, item, group, team, if (item.out) outMax else inMax, expanded[item.message.seq] == true,
-                                    if (showProcesses) open else null, toggled) {
+                                    if (showProcesses) open else null, toggled, queued = item.message.seq in queued) {
                                     expanded[item.message.seq] = expanded[item.message.seq] != true
                                 }
                                 is Item.Live -> LiveTurn(nav, key, item.run, group, team, inMax, open)
@@ -357,7 +370,7 @@ private fun Conversation(nav: Nav, key: String) {
             val away by remember { derivedStateOf { state.firstVisibleItemIndex > 2 } }
             JumpToLatest(away, Modifier.align(Alignment.BottomEnd).padding(12.dp)) { scope.launch { state.animateScrollToItem(0) } }
         }
-        Composer(nav, key, group, snap.team.root?.id == id, summary?.title ?: "", snap.run.busy)
+        Composer(nav, key, group, snap.team.root?.id == id, summary?.title ?: "", chatBusy, snap.run.concurrent, history.messages.lastOrNull()?.seq ?: -1)
     }
 }
 
@@ -459,7 +472,10 @@ private fun bubbleShape(out: Boolean, first: Boolean, last: Boolean, density: Fl
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(nav: Nav, key: String, item: Item.Bubble, group: Boolean, team: Team, max: Dp, expanded: Boolean, open: ProcessOpen?, onProcessToggle: () -> Unit, onToggle: () -> Unit) {
+private fun MessageBubble(
+    nav: Nav, key: String, item: Item.Bubble, group: Boolean, team: Team, max: Dp, expanded: Boolean, open: ProcessOpen?, onProcessToggle: () -> Unit,
+    queued: Boolean = false, onToggle: () -> Unit,
+) {
     val p = pal
     val m = item.message
     val density = LocalDensity.current.density
@@ -472,7 +488,8 @@ private fun MessageBubble(nav: Nav, key: String, item: Item.Bubble, group: Boole
     val keep = if (job) 12 else 40
     val collapsible = rowCount > collapseAt
     val shown = if (collapsible && !expanded) visibleBlocks(blocks, keep) else blocks
-    val time = clock(m.at)
+    // A message waiting for a busy agent says so where its time is.
+    val time = if (queued) "Queued  " + clock(m.at) else clock(m.at)
     val timeColor = if (item.out) p.c(0xff8f8f8f) else p.text3
     val endsInText = !collapsible && shown.lastOrNull().let { it is Block.Para || it is Block.Heading || it is Block.Bullet }
 
@@ -571,7 +588,7 @@ private fun MessageBlocks(blocks: List<Block>, timeSuffix: String?) {
 // ── Composer ──────────────────────────────────────────────────────────────
 
 @Composable
-private fun Composer(nav: Nav, key: String, group: Boolean, root: Boolean, title: String, busy: Boolean) {
+private fun Composer(nav: Nav, key: String, group: Boolean, root: Boolean, title: String, busy: Boolean, concurrent: Boolean, newest: Long) {
     val p = pal
     val drafts = nav.drafts
     val draft = drafts[key].orEmpty()
@@ -595,32 +612,40 @@ private fun Composer(nav: Nav, key: String, group: Boolean, root: Boolean, title
             IconButton(R.drawable.ic_paperclip, tint = p.text3, size = 38.dp, iconSize = 19.dp) { nav.dialog = Dialog.Attach(key) }
             Spacer(Modifier.weight(1f))
             val size = 36.dp
-            if (busy) {
-                Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(p.c(0xff2e2e2e))
-                    .pressable(pressedScale = .92f) { nav.run("/v1/run/stop", quiet = true) }, contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(p.text))
-                }
-            } else {
-                val ready = pending.orEmpty().mapNotNull { it.attachment }
-                val uploading = pending.orEmpty().any { it.attachment == null && it.error == null }
-                val enabled = (draft.isNotBlank() || ready.isNotEmpty()) && !uploading
-                val fill by animateColorAsState(if (enabled) p.c(0xffe6e6e6) else p.c(0xff222222), label = "send")
-                Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(fill).pressable(enabled, .92f) {
-                    val text = draft.trim()
-                    val sent = pending?.toList().orEmpty()
-                    drafts[key] = ""
-                    pending?.clear()
-                    val body = JSONObject().put("key", key).put("text", text)
-                    if (ready.isNotEmpty()) body.put("attachments", org.json.JSONArray(ready.map { it.id }))
-                    nav.run("/v1/chat/send", body, quiet = true) { result ->
-                        if (!result.ok) {
-                            if (drafts[key].isNullOrEmpty()) drafts[key] = text
-                            nav.pendingFor(key).addAll(0, sent.filter { it.attachment != null })
-                        }
+            // Stop sits beside Send while something works in this chat; sending stays possible (follow-ups wait their turn).
+            AnimatedVisibility(busy, enter = fadeIn(tween(160)) + scaleIn(initialScale = .85f), exit = fadeOut(tween(140)) + scaleOut(targetScale = .85f)) {
+                Row {
+                    Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(p.c(0xff2e2e2e))
+                        .pressable(pressedScale = .92f) {
+                            nav.run("/v1/run/stop", if (concurrent) JSONObject().put("key", key) else JSONObject(), quiet = true)
+                        }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(p.text))
                     }
-                }, contentAlignment = Alignment.Center) {
-                    Icon(R.drawable.ic_arrow_up, if (enabled) p.c(0xff0a0a0a) else p.text4, 18.dp)
+                    Spacer(Modifier.width(8.dp))
                 }
+            }
+            val ready = pending.orEmpty().mapNotNull { it.attachment }
+            val uploading = pending.orEmpty().any { it.attachment == null && it.error == null }
+            // An older PC refuses sends while it runs: keep its single Stop instead of offering a Send that can't go through.
+            val enabled = (draft.isNotBlank() || ready.isNotEmpty()) && !uploading && (concurrent || !busy)
+            val fill by animateColorAsState(if (enabled) p.c(0xffe6e6e6) else p.c(0xff222222), label = "send")
+            Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(fill).pressable(enabled, .92f) {
+                val text = draft.trim()
+                val sent = pending?.toList().orEmpty()
+                drafts[key] = ""
+                pending?.clear()
+                val body = JSONObject().put("key", key).put("text", text)
+                if (ready.isNotEmpty()) body.put("attachments", org.json.JSONArray(ready.map { it.id }))
+                nav.run("/v1/chat/send", body, quiet = true) { result ->
+                    if (!result.ok) {
+                        if (drafts[key].isNullOrEmpty()) drafts[key] = text
+                        nav.pendingFor(key).addAll(0, sent.filter { it.attachment != null })
+                    } else if (result.data?.optBoolean("queued") == true) {
+                        nav.queuedSends[key] = dev.pointbridge.remote.net.QueuedSend(newest, System.currentTimeMillis())
+                    }
+                }
+            }, contentAlignment = Alignment.Center) {
+                Icon(R.drawable.ic_arrow_up, if (enabled) p.c(0xff0a0a0a) else p.text4, 18.dp)
             }
         }
     }

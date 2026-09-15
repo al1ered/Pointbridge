@@ -32,7 +32,7 @@ public class TemplateTests {
     /** Lead (main) over UI and Core; Utils is controlled by both UI and Core (a shared team). */
     static List<Team.Agent> team(BubbleLayout layout) {
         List<Team.Agent> agents = new ArrayList<>(List.of(
-                new Team.Agent("lead", "Nilmod lead", "claude", "opus", "Plans nilmod's work.", "", "max", "--dangerously-skip-permissions"),
+                new Team.Agent("lead", "Nilmod lead", "claude", "opus", "Plans nilmod's work.", "", "max", "--dangerously-skip-permissions", true),
                 new Team.Agent("planner", "Planner", "codex", "gpt-5.6-sol", "Challenges plans.", "lead", "high", ""),
                 new Team.Agent("ui", "UI lead", "claude", "", "Owns the NILMOD interface.", "lead"),
                 new Team.Agent("ui-dev", "UI engineer", "codex", "", "Builds panels.", "ui"),
@@ -81,7 +81,7 @@ public class TemplateTests {
         check(back != null && back.equals(t), "JSON round trip keeps every field:\n" + t + "\n" + back);
         TeamTemplates.Agent lead = agentNamed(back, "Nilmod lead");
         check(lead.provider().equals("claude") && lead.model().equals("opus") && lead.effort().equals("max") && lead.args().equals("--dangerously-skip-permissions")
-                && lead.role().equals("Plans nilmod's work."), "agent settings: " + lead);
+                && lead.role().equals("Plans nilmod's work.") && lead.routes() && !agentNamed(back, "Planner").routes(), "agent settings, routing included: " + lead);
         float cx = 0, cy = 0;
         for (TeamTemplates.Agent a : back.agents()) { cx += a.x(); cy += a.y(); }
         check(Math.abs(cx) < .5f && Math.abs(cy) < .5f, "positions are relative to the team's centre");
@@ -136,7 +136,7 @@ public class TemplateTests {
         check(bubbleNamed(into, "UI team").parents.equals(List.of(main.id)), "controllers point at the new bubbles");
         Team.Agent uiLead = agentNamed(a.agents(), "UI lead"), uiDev = agentNamed(a.agents(), "UI engineer"), head = agentNamed(a.agents(), "Nilmod lead");
         check(uiDev.parent().equals(uiLead.id()) && uiLead.parent().equals(head.id()) && head.parent().isEmpty(), "reporting lines follow the bubbles");
-        check(agentNamed(a.agents(), "Fetcher").effort().equals("medium") && agentNamed(a.agents(), "Planner").model().equals("gpt-5.6-sol"), "settings carried over");
+        check(agentNamed(a.agents(), "Fetcher").effort().equals("medium") && agentNamed(a.agents(), "Planner").model().equals("gpt-5.6-sol") && head.routes() && !uiLead.routes(), "settings carried over, routing included");
         float cx = 0, cy = 0;
         for (Team.Agent x : a.agents()) { cx += into.positions.get(x.id()).x; cy += into.positions.get(x.id()).y; }
         check(Math.abs(cx / 6 - 500) < 1 && Math.abs(cy / 6 + 40) < 1, "centred where asked");

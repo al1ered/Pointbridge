@@ -515,6 +515,9 @@ final class Overlays {
         if (modal != null && modalClosing < 0 && modal.submit()) close();
     }
 
+    /** Presses the open dialog's main button (smoke runs). */
+    void submitModal() { submit(); }
+
     private float label(String text, float x, float y) {
         app.gpu.text(text, x, y, 11.5f, Ui.TEXT_2, GpuContext.MEDIUM);
         return y + 20;
@@ -530,6 +533,10 @@ final class Overlays {
         TextInput args = new TextInput(agent.args(), 2000, false);
         String[] provider = {Providers.known(agent.provider()) ? agent.provider() : Providers.ALL.getFirst().id()};
         String[] effort = {agent.effort()};
+        boolean[] routes = {agent.routes()};
+        // Routing only applies to the main bubble's lead: it takes every request to the main chat first.
+        BubbleLayout.Bubble root = app.layout.root();
+        boolean routerSeat = root != null && agentId.equals(app.layout.lead(root));
         Team.Agent parent = agent.parent().isEmpty() ? null : app.agent(agent.parent());
         // Register inputs before focusing so the first field can select its text.
         app.ui.bind("editor.name", name);
@@ -540,7 +547,7 @@ final class Overlays {
                 // Room for the tallest preset list of any provider, so switching providers doesn't resize the dialog.
                 float chips = 0, w = Math.min(width(), app.ui.w - 40) - 44;
                 for (Providers.Provider p : Providers.ALL) chips = Math.max(chips, presetChips(p, model, 0, 0, w, false));
-                return 66 + 68 + (20 + 40 + chips + 12) + 68 + 124 + 54;
+                return 66 + 68 + (20 + 40 + chips + 12) + 68 + (routerSeat ? 68 : 0) + 124 + 54;
             }
 
             List<String> fields() { return List.of("editor.name", "editor.model", "editor.role", "editor.args"); }
@@ -582,6 +589,21 @@ final class Overlays {
                     gpu.textMid(p.label() + " has no effort flag; it uses its own settings.", x, fy + 18, 12, Ui.TEXT_3, GpuContext.REGULAR);
                 }
 
+                if (routerSeat) {
+                    fy = label("Routing", x, fy + 48);
+                    hint("A quick turn picks who takes each request", x, w, fy, TEXT_HINT);
+                    String id = "editor.routes";
+                    ui.region(id, x, fy, w, 34, Ui.CURSOR_HAND, () -> routes[0] = !routes[0]);
+                    float hoverT = ui.ease("hover." + id, ui.hover(id));
+                    Render2D.fillRound(gpu, x, fy, w, 34, 9, Ui.mix(0xff141414, 0xff1a1a1a, hoverT));
+                    gpu.textMid("Routes requests", x + 12, fy + 17, 12.5f, Ui.TEXT, GpuContext.REGULAR);
+                    String what = routes[0] ? "small jobs to an agent, big ones to a team" : "plans every request itself";
+                    float tw = gpu.textWidth("Routes requests", 12.5f, GpuContext.REGULAR);
+                    gpu.textMid(gpu.ellipsize(what, w - tw - 12 - 60, 11.5f, GpuContext.REGULAR), x + 12 + tw + 10, fy + 17, 11.5f, Ui.TEXT_3, GpuContext.REGULAR);
+                    toggleSwitch(x + w - 12 - 28, fy + 17, ui.ease("editor.routes.on", routes[0]), ui.hover(id), false);
+                    fy -= 48 - 46;
+                }
+
                 fy = label("Role", x, fy + 48);
                 ui.textField("editor.role", role, x, fy, w, 92, "What this agent is responsible for", 12.5f, 11, 8, true);
 
@@ -596,7 +618,7 @@ final class Overlays {
                 if (name.isBlank()) { app.ui.focus("editor.name"); toast("Give the agent a name.", WARN); return false; }
                 String problem = argsProblem(args.value());
                 if (problem != null) { app.ui.focus("editor.args"); toast("Extra arguments: " + problem, WARN); return false; }
-                app.updateAgent(agentId, name.value().strip(), provider[0], model.value().strip(), role.value().strip(), effort[0], args.value().strip());
+                app.updateAgent(agentId, name.value().strip(), provider[0], model.value().strip(), role.value().strip(), effort[0], args.value().strip(), routes[0]);
                 toast("Saved " + name.value().strip(), OK);
                 return true;
             }

@@ -1505,7 +1505,7 @@ final class RemoteServer {
         }
         out.endArray();
 
-        out.key("providers").raw(PROVIDERS);
+        out.key("providers").raw(providers());
         screenState(out);
         terminalState(out);
 
@@ -1516,7 +1516,7 @@ final class RemoteServer {
             Point2D.Float p = layout.positions.get(a.id());
             String icon = Icons.provider(a.provider(), a.model());
             out.begin().key("id").value(a.id()).key("name").value(a.name()).key("provider").value(a.provider()).key("model").value(a.model())
-                    .key("role").value(a.role()).key("parent").value(a.parent()).key("effort").value(a.effort()).key("args").value(a.args())
+                    .key("role").value(a.role()).key("parent").value(a.parent()).key("effort").value(a.effort()).key("args").value(a.args()).key("routes").value(a.routes())
                     .key("icon").value(icon.substring(icon.indexOf('/') + 1))
                     .key("status").value(app.statuses.get(a.id())).key("doing").value(app.doing.get(a.id()));
             if (positions) out.key("x").value(p == null ? Float.NaN : half(p.x)).key("y").value(p == null ? Float.NaN : half(p.y));
@@ -1582,8 +1582,18 @@ final class RemoteServer {
 
     private static float half(float v) { return Math.round(v * 2) / 2f; }
 
-    /** The providers array: every CLI with its model presets and effort levels (fixed, so serialized once). */
-    static final String PROVIDERS = providersJson();
+    /** The providers array, serialized again only when opencode's reported models change (they arrive after launch). */
+    private record ProvidersCache(List<Providers.Choice> opencode, String json) {}
+    private static volatile ProvidersCache providersCache;
+
+    /** Every CLI with its model presets and effort levels. */
+    static String providers() {
+        Providers.Provider opencode = Providers.byId("opencode");
+        List<Providers.Choice> models = opencode == null ? List.of() : opencode.models();
+        ProvidersCache cached = providersCache;
+        if (cached == null || !cached.opencode().equals(models)) providersCache = cached = new ProvidersCache(models, providersJson());
+        return cached.json();
+    }
 
     private static String providersJson() {
         JsonOut out = new JsonOut().beginArray();
@@ -2243,20 +2253,22 @@ final class RemoteServer {
                 String bubble = optionalText(body, "bubble", 200), name = text(body, "name", 80), provider = provider(body);
                 String model = blank(optionalText(body, "model", 120)), role = blank(optionalText(body, "role", 4000));
                 String effort = effort(body, provider, ""), args = args(body, "");
+                boolean routes = flag(body, "routes", false);
                 if (name.isBlank()) throw new HttpError(400, "name is empty");
-                yield () -> app.addAgent(bubble, name.strip(), provider, model, role, effort, args);
+                yield () -> app.addAgent(bubble, name.strip(), provider, model, role, effort, args, routes);
             }
             case "/v1/agent/update" -> {
                 String id = text(body, "id", 200), name = text(body, "name", 80), provider = provider(body);
                 String model = blank(optionalText(body, "model", 120)), role = blank(optionalText(body, "role", 4000));
                 String effort = effort(body, provider, null), args = args(body, null);
+                Boolean routes = body.containsKey("routes") ? flag(body, "routes", false) : null;
                 if (name.isBlank()) throw new HttpError(400, "name is empty");
                 yield () -> {
                     Team.Agent old = agentOrRefuse(id);
                     if (!app.editable(List.of(id))) return null;
-                    // Effort and args left out keep their values (older phones don't send them); an effort the new provider lacks is cleared.
+                    // Effort, args and routes left out keep their values (older phones don't send them); an effort the new provider lacks is cleared.
                     String keptEffort = effort != null ? effort : Providers.byId(provider).hasEffort(old.effort()) ? old.effort() : "";
-                    app.updateAgent(id, name.strip(), provider, model, role, keptEffort, args != null ? args : old.args());
+                    app.updateAgent(id, name.strip(), provider, model, role, keptEffort, args != null ? args : old.args(), routes);
                     app.overlays.toast("Saved " + name.strip(), Overlays.OK);
                     return null;
                 };

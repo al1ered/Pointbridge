@@ -57,7 +57,7 @@ The snapshot, the same object the `state` event carries:
   "team": {
     "rootId": "b1", "unsaved": false,
     "agents": [{"id": "lead", "name": "Project lead", "provider": "claude", "model": "", "role": "…",
-                "parent": "", "effort": "high", "args": "--add-dir ../shared", "icon": "claude",
+                "parent": "", "effort": "high", "args": "--add-dir ../shared", "routes": false, "icon": "claude",
                 "x": -14.0, "y": 0.0, "status": "Working", "doing": "Editing Foo.java"}],
     "bubbles": [{"id": "b1", "name": "Management", "parent": "", "parents": [], "lead": "lead", "members": ["lead", "planner"],
                  "x": 0.0, "y": 0.0}]
@@ -76,9 +76,12 @@ The snapshot, the same object the `state` event carries:
   with its model presets and effort levels, so the phone's agent editor mirrors the desktop's. The first
   model and the first effort are always *Default* with value `""` (the CLI's default). A provider with only
   that one effort (Qwen Code) has no effort setting. The model field accepts any text; presets are
-  suggestions. `modelHint` is the model field's placeholder.
+  suggestions. `modelHint` is the model field's placeholder. opencode's presets gain its own free `opencode/*`
+  models (Nemotron and the rest) a moment after launch, once `opencode models` has answered, after the built-in ones
+  (Big Pickle first); the snapshot is sent again then.
 - `effort` is one of the provider's effort values (`""` for the default). `args` is the agent's extra
-  command-line arguments as typed, shell-style (`""` for none).
+  command-line arguments as typed, shell-style (`""` for none). `routes` is the *Routes requests* switch: it only
+  takes effect for the main bubble's first member (see [Jobs](#jobs)), and the desktop only offers it there.
 - `parents` lists the bubbles that control a bubble, in order: any of them can hand it jobs (a shared team
   has several). The first is its main controller, which reporting lines follow; `parent` repeats it (or
   `""`) for older phones. The main bubble's list is empty. The graph never has loops.
@@ -188,8 +191,8 @@ and reloads `/v1/state` on reconnect.
 | `/v1/capture/screen` | `{}` | screenshots the PC's screen (`grim` on Wayland) into a new attachment. Answers `data:` the attachment |
 | `/v1/run/stop` | `{"job"?,"agent"?,"key"?}` | with nothing: stops everything. `job`: that job (`ok:false` when it isn't running). `agent`: the turn that agent is running (its job carries on without it; turns waiting for the agent go ahead). `key`: the jobs working in that chat |
 | `/v1/team/save` | `{}` | saves the team and bubbles |
-| `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
-| `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?}` | like the agent editor's Save. Leaving out `effort` or `args` keeps the agent's current value; an effort the new provider doesn't offer is then cleared |
+| `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?, "routes"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
+| `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?,"routes"?}` | like the agent editor's Save. Leaving out `effort`, `args` or `routes` keeps the agent's current value; an effort the new provider doesn't offer is then cleared. Refused while the agent is working or has work waiting |
 | `/v1/agent/remove` | `{"id"}` | like *Remove agent* |
 | `/v1/agent/lead` | `{"id","lead"?:true\|false}` | the *Team lead* switch: `true` (the default) makes the agent its team's lead; `false` hands the lead to the next member. No change (and no `message`) when it already is or isn't the lead; refused for an agent alone in its team |
 | `/v1/agent/drop` | `{"ids":[…], "bubble"?:"…", "x", "y"}` | a canvas drop, mirroring `CanvasView.releaseAgents`: into `bubble` when given, else a new bubble at `x,y` (a bubble's whole membership just moves) |

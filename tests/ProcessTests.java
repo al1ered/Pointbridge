@@ -25,6 +25,7 @@ public class ProcessTests {
         teamRun();
         failureAndHandoff();
         stop();
+        routed();
         persistence();
         try (RemoteTests.Rig rig = new RemoteTests.Rig()) {
             endpoints(rig);
@@ -312,6 +313,23 @@ public class ProcessTests {
         check(runner.awaitIdle(10_000), "stopped");
         AgentProcess.Run stopped = only(host.find("agent:ui", m -> m.text().startsWith("Stopped by you")), "the stop note");
         check(stopped.status == AgentProcess.Status.STOPPED && stopped.steps.size() == 3, "a stopped turn goes under the stop note: " + stopped.summaryJson());
+    }
+
+    /** A routed request: the main chat's note holds the routing turn, and the agent's reply holds its own turn. */
+    static void routed() throws Exception {
+        Host host = new Host();
+        RunnerHost.Snapshot base = RunnerTests.team(Files.createTempDirectory("pointbridge-proc-route-"), 0, false, "claude");
+        List<Team.Agent> agents = new ArrayList<>(base.agents());
+        agents.set(0, agents.getFirst().withRoutes(true));
+        host.snapshot = new RunnerHost.Snapshot(agents, base.bubbles(), base.rootId(), base.project(), base.storage(), false, 0);
+        TeamRunner runner = new TeamRunner(host, new Backend(t -> t.purpose() == AgentBackend.Purpose.ROUTE
+                ? "{\"difficulty\":\"trivial\",\"target\":\"Core lead\",\"why\":\"one runner file\"}" : "Done in the runner."));
+        runner.sendToBubble("b1", "Rename the timeout constant");
+        check(runner.awaitIdle(10_000), "routed run finished");
+        AgentProcess.Run route = only(host.find("bubble:b1", m -> m.text().equals("Sent to Core lead (trivial: one runner file).")), "the routing note");
+        check(route.purpose.equals("route") && route.agent.equals("lead") && route.status == AgentProcess.Status.DONE && route.steps.stream().anyMatch(s -> s.kind.equals("think")), "the note holds the routing turn: " + route.summaryJson());
+        AgentProcess.Run chat = only(host.find("agent:core", m -> m.author().equals("core")), "the forwarded reply");
+        check(chat.purpose.equals("chat") && chat.agent.equals("core"), "the chosen agent's reply holds its own turn: " + chat.summaryJson());
     }
 
     // ── Saving ────────────────────────────────────────────────────────────

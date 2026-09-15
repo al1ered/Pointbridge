@@ -9,6 +9,8 @@ data class Agent(
     val id: String, val name: String, val provider: String, val model: String, val role: String,
     val parent: String, val icon: String, val x: Float, val y: Float, val status: String?, val doing: String?,
     val effort: String = "", val args: String = "",
+    /** The Routes requests switch; it only takes effect for the main bubble's first member. */
+    val routes: Boolean = false,
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking" || status == "Discussing"
 }
@@ -26,6 +28,9 @@ data class Team(val rootId: String, val unsaved: Boolean, val agents: List<Agent
     fun bubble(id: String?): Bubble? = id?.let { bubblesById[it] }
     fun groupOf(agentId: String): Bubble? = bubbles.firstOrNull { agentId in it.members }
     val root: Bubble? get() = bubble(rootId) ?: bubbles.firstOrNull { it.parents.isEmpty() }
+
+    /** Whether [agentId] is the main bubble's first member: the one seat where Routes requests does anything. */
+    fun routerSeat(agentId: String?): Boolean = agentId != null && root?.let { (it.members.firstOrNull() ?: it.lead) == agentId } == true
 
     /** Bubbles that [id] can hand jobs to, directly or through the teams under it. */
     fun below(id: String): Set<String> {
@@ -68,7 +73,13 @@ data class ChatSummary(
     val markKey: String get() = if (epoch == 0L) key else "$key#$epoch"
 }
 
-data class Run(val busy: Boolean, val status: String, val startedAt: Long, val isolated: Boolean)
+data class Run(
+    val busy: Boolean, val status: String, val startedAt: Long, val isolated: Boolean,
+    /** Jobs running or waiting, oldest first (REMOTE.md, Jobs). Empty from desktops that run one thing at a time. */
+    val jobs: List<Job> = emptyList(),
+    /** Whether the PC reports jobs at all: it runs several at once, takes sends while busy and stops them one by one. */
+    val concurrent: Boolean = false,
+)
 
 data class Settings(
     val theme: String, val backdrop: String, val sounds: String, val reducedMotion: Boolean,
@@ -195,7 +206,7 @@ object Parse {
         return Snapshot(
             instance = o.s("instance"),
             project = Project(project.s("name"), project.s("path"), project.str("branch"), project.str("id")),
-            run = Run(run.optBoolean("busy"), run.s("status", "Ready"), run.optLong("startedAt"), run.optBoolean("isolated")),
+            run = Run(run.optBoolean("busy"), run.s("status", "Ready"), run.optLong("startedAt"), run.optBoolean("isolated"), JobParse.jobs(run.optJSONArray("jobs")), run.has("jobs")),
             settings = Settings(
                 settings.s("theme", "pointbridge-dark"), settings.s("backdrop", "gravity"), settings.s("sounds", "normal"),
                 settings.optBoolean("reducedMotion"), settings.optBoolean("isolateRuns", true), settings.optInt("discussionRounds", 1),
@@ -241,7 +252,7 @@ object Parse {
 
     fun agent(o: JSONObject) = Agent(
         o.s("id"), o.s("name"), o.s("provider"), o.s("model"), o.s("role"), o.s("parent"), o.s("icon", o.s("provider")),
-        o.f("x"), o.f("y"), o.str("status"), o.str("doing"), o.s("effort"), o.s("args"),
+        o.f("x"), o.f("y"), o.str("status"), o.str("doing"), o.s("effort"), o.s("args"), o.optBoolean("routes"),
     )
 
     fun bubble(o: JSONObject): Bubble {

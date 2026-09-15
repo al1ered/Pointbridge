@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -52,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import dev.pointbridge.remote.R
 import dev.pointbridge.remote.net.ActivityRow
 import dev.pointbridge.remote.net.Changes
+import dev.pointbridge.remote.net.Job
+import dev.pointbridge.remote.net.Jobs
 import dev.pointbridge.remote.net.OutputLine
 import dev.pointbridge.remote.net.Snapshot
 import dev.pointbridge.remote.ui.Dialog
@@ -67,6 +70,7 @@ import dev.pointbridge.remote.ui.common.Segmented
 import dev.pointbridge.remote.ui.common.Spinner
 import dev.pointbridge.remote.ui.common.Txt
 import dev.pointbridge.remote.ui.common.rowPress
+import dev.pointbridge.remote.ui.common.pressable
 import dev.pointbridge.remote.ui.explorer.badgeColor
 import dev.pointbridge.remote.ui.theme.Mono
 import dev.pointbridge.remote.ui.theme.Size
@@ -128,10 +132,10 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                 if (snap.run.busy) {
                     Spinner(15.dp, p.green)
                     Spacer(Modifier.width(10.dp))
-                    Txt(snap.run.status, Size.body, p.text, FontWeight.Medium, Modifier.weight(1f, fill = false))
+                    Txt(if (snap.run.jobs.size > 1) "${snap.run.jobs.size} jobs" else snap.run.status, Size.body, p.text, FontWeight.Medium, Modifier.weight(1f, fill = false))
                     if (snap.run.startedAt > 0) Txt("   " + elapsed(now - snap.run.startedAt), Size.secondary, p.text3, family = Mono)
                     Spacer(Modifier.weight(1f))
-                    Button("Stop", height = 34.dp, icon = R.drawable.ic_square) { nav.run("/v1/run/stop", quiet = true) }
+                    Button(if (snap.run.jobs.size > 1) "Stop all" else "Stop", height = 34.dp, icon = R.drawable.ic_square) { nav.run("/v1/run/stop", quiet = true) }
                 } else {
                     Txt("Live", Size.body, p.text, FontWeight.Medium)
                     Spacer(Modifier.width(12.dp))
@@ -144,6 +148,7 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
             }
             if (progress > 0.01f) {
                 Column(Modifier.fillMaxSize().alpha((progress * 1.6f).coerceAtMost(1f))) {
+                    JobsBand(nav, snap, now)
                     val count = snap.changes?.count ?: 0
                     Segmented(listOf("Activity", "Changes" + if (count > 0) "  $count" else "", "Output"), tab, Modifier.padding(horizontal = 14.dp), height = 38.dp) { tab = it }
                     Spacer(Modifier.height(8.dp))
@@ -155,6 +160,54 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** The jobs running or waiting (REMOTE.md, Jobs): what each is, who works on it, how long it's been, and its own Stop. */
+@Composable
+private fun JobsBand(nav: Nav, snap: Snapshot, now: Long) {
+    val p = pal
+    val jobs = snap.run.jobs
+    if (jobs.isEmpty()) return
+    var all by remember { mutableStateOf(false) }
+    val shown = if (all || jobs.size <= 3) jobs else jobs.take(2)
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
+        shown.forEach { job ->
+            JobRow(nav, snap, job, now)
+            Spacer(Modifier.height(4.dp))
+        }
+        if (shown.size < jobs.size) {
+            Txt("${jobs.size - shown.size} more jobs", Size.small, p.text2, FontWeight.Medium, Modifier.rowPress { all = true }.padding(horizontal = 8.dp, vertical = 8.dp))
+        }
+    }
+}
+
+@Composable
+private fun JobRow(nav: Nav, snap: Snapshot, job: Job, now: Long) {
+    val p = pal
+    val chat = snap.chats.firstOrNull { it.key == job.key }
+    val names = { id: String -> snap.team.agent(id)?.name ?: id }
+    val lead = (job.working.firstOrNull() ?: job.queued.firstOrNull())?.let { snap.team.agent(it) }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.c(0xff1b1b1b)).rowPress { nav.openChat(job.key) }
+            .padding(start = 12.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AgentAvatar(lead, 28.dp)
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            Txt(job.title.ifBlank { chat?.title ?: "Request" }, Size.secondary, p.text, FontWeight.Medium)
+            Spacer(Modifier.height(2.dp))
+            // A direct chat is named after the agent already named in who works on it.
+            val where = chat?.title?.takeIf { title -> job.title.isNotBlank() && (job.working + job.queued).none { names(it) == title } }
+            Txt(listOfNotNull(where, Jobs.who(job, names)).joinToString("   "), Size.small, if (job.waiting) p.amber else p.text3)
+        }
+        if (job.startedAt > 0) Txt(elapsed(now - job.startedAt), Size.small, p.text3, family = Mono, modifier = Modifier.padding(horizontal = 6.dp))
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).pressable(pressedScale = .9f) {
+            nav.run("/v1/run/stop", org.json.JSONObject().put("job", job.id), quiet = true)
+        }, contentAlignment = Alignment.Center) {
+            Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(p.text2))
         }
     }
 }

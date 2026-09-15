@@ -247,8 +247,12 @@ class Remote(private val context: Context) {
                 val snap = Parse.snapshot(json)
                 val projectChanged = _snapshot.value?.project?.id != null && snap.project.id != _snapshot.value?.project?.id
                 if ((instance != null && snap.instance != instance) || projectChanged) {
-                    // Pointbridge restarted: sequence numbers start over.
-                    chats.values.forEach { it.value = ChatHistory() }
+                    // Pointbridge restarted: sequence numbers start over. A chat on screen reads its thread again at once
+                    // (it asked for its flow before the restart, so nothing else would load it).
+                    chats.forEach { (key, flow) ->
+                        flow.value = ChatHistory()
+                        if (flow.subscriptionCount.value > 0) scope.launch { loadChat(key) }
+                    }
                     clearProcesses()
                     _activity.value = emptyList()
                     _output.value = emptyList()

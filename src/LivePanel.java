@@ -25,7 +25,9 @@ import java.util.regex.Pattern;
 final class LivePanel {
     static final int ACTIVITY = 0, CHANGES = 1, OUTPUT = 2, BUILD = 3;
     private static final String[] TAB_NAMES = {"Activity", "Changes", "Output", "Build"};
-    private static final float HEADER = Ui.HEADER, ROW = 22, LINE = 18, NOW = 32, INFO = 28, PAD = 6;
+    private static final float HEADER = Ui.HEADER, ROW = 22, LINE = 18, NOW = 32, INFO = 28, PAD = 6, JOB = 28;
+    /** Job rows shown before the rest fold into "n more". */
+    private static final int JOBS_SHOWN = 3;
     private static final int BG = 0xff131313, ROW_HOVER = 0x0bffffff, CARD = 0xff212121;
     private static final Set<String> ACTIVE = Set.of("Working", "Thinking", "Discussing", "Delegated", "Waiting");
     private static final Pattern ANSI = Pattern.compile("\\[[0-9;?]*[ -/]*[@-~]|[()][A-Z0-9]|[=>]");
@@ -415,16 +417,32 @@ final class LivePanel {
         GpuContext gpu = app.gpu;
         List<GpuWorkspace.Activity> rows = activityRows();
         float listY = y, listH = h;
+        // Jobs running at once: one row each, with who works on it and a Stop.
+        List<Execution.JobInfo> jobs = app.execution == null ? List.of() : app.execution.jobs();
+        if (!jobs.isEmpty()) lastJobs = jobs;
+        float jobsT = ui.ease("live.jobs", !jobs.isEmpty());
+        if (jobsT > .01f && !lastJobs.isEmpty()) {
+            int shown = Math.min(lastJobs.size(), JOBS_SHOWN) + (lastJobs.size() > JOBS_SHOWN ? 1 : 0);
+            float full = PAD + shown * JOB + PAD, band = full * Ui.easeOut(jobsT);
+            gpu.clip(x, y, w, band);
+            gpu.pushOpacity(jobsT);
+            drawJobs(x, y - (1 - jobsT) * 6, w, lastJobs, jobs.isEmpty());
+            gpu.popOpacity();
+            gpu.unclip();
+            ui.hairline(x + 12, y + band - .5f, x + w - 12, Ui.alpha(Ui.HAIRLINE, jobsT));
+            listY += band;
+            listH -= band;
+        }
         List<String> active = app.busy ? activeAgents() : List.of();
         float nowT = ui.ease("live.now", !active.isEmpty());
         if (nowT > .01f) {
             float band = NOW * Ui.easeOut(nowT);
-            gpu.clip(x, y, w, band);
+            gpu.clip(x, listY, w, band);
             gpu.pushOpacity(nowT);
-            drawNow(x, y - (1 - nowT) * 6, w, active);
+            drawNow(x, listY - (1 - nowT) * 6, w, active);
             gpu.popOpacity();
             gpu.unclip();
-            ui.hairline(x + 12, y + band - .5f, x + w - 12, Ui.alpha(Ui.HAIRLINE, nowT));
+            ui.hairline(x + 12, listY + band - .5f, x + w - 12, Ui.alpha(Ui.HAIRLINE, nowT));
             listY += band;
             listH -= band;
         }
@@ -637,6 +655,88 @@ final class LivePanel {
             ui.tooltip(cid, name + ", " + status + (doing == null || doing.isBlank() ? "" : "\t" + cap(oneLine(doing), 90)));
             cx += cw + 6;
         }
+    }
+
+    /** The jobs the band showed last, so it can fade out with them after the last one ends. */
+    private List<Execution.JobInfo> lastJobs = List.of();
+
+    /**
+     * One row per running job: what was asked and in which chat, who works on it (or who it waits for), how long it has
+     * run, and Stop. Clicking a row opens its chat. {@code leaving}: the jobs have ended and the band is fading out.
+     */
+    private void drawJobs(float x, float y, float w, List<Execution.JobInfo> jobs, boolean leaving) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        long now = System.currentTimeMillis();
+        int rows = Math.min(jobs.size(), JOBS_SHOWN);
+        float left = x + 12, right = x + w - 12;
+        for (int i = 0; i < rows; i++) {
+            Execution.JobInfo job = jobs.get(i);
+            float ry = y + PAD + i * JOB, cy = ry + JOB / 2;
+            String rid = "live.job." + job.id();
+            String key = app.chatKey(job.key());
+            float stopX = right - 24;
+            if (!leaving) ui.region(rid, left - 6, ry + 2, stopX - 4 - (left - 6), JOB - 4, Ui.CURSOR_HAND, () -> app.openChat(key));
+            float hoverT = ui.ease("hover." + rid, !leaving && ui.hover(rid));
+            if (hoverT > .01f) Render2D.fillRound(gpu, left - 6, ry + 2, stopX - 4 - (left - 6), JOB - 4, 6, Ui.alpha(ROW_HOVER, hoverT));
+
+            // Elapsed time on the right, then Stop.
+            long seconds = Math.max(0, (now - job.startedAt()) / 1000);
+            if (!leaving) ui.wake(ui.time + (1000 - Math.floorMod(now - job.startedAt(), 1000L)) / 1000.0);
+            String clock = clock(seconds);
+            float clockW = gpu.textWidth(clock, 10.5f, GpuContext.MONO);
+            gpu.textMid(clock, stopX - 10 - clockW, cy + .5f, 10.5f, Ui.TEXT_3, GpuContext.MONO);
+            if (!leaving) {
+                // A filled stop square, like the chat composer's.
+                String sid = "live.job.stop." + job.id();
+                ui.region(sid, stopX, cy - 12, 24, 24, Ui.CURSOR_HAND, () -> app.execution.stopJob(job.id()));
+                float stopHover = ui.ease("hover." + sid, ui.hover(sid));
+                Render2D.fillRound(gpu, stopX, cy - 12, 24, 24, 7, Ui.mix(0xff1e1e1e, 0xff2e2e2e, stopHover));
+                Render2D.fillRound(gpu, stopX + 8, cy - 4, 8, 8, 2, Ui.mix(Ui.TEXT_3, Ui.TEXT, stopHover));
+                ui.tooltip(sid, "Stop this job");
+            }
+
+            // Who: the first working agent's icon and the names, or who it waits for.
+            List<String> names = new ArrayList<>();
+            for (String a : job.working()) names.add(nameOf(a));
+            boolean waiting = names.isEmpty();
+            if (waiting) for (String a : job.queued()) names.add(nameOf(a));
+            String who = names.isEmpty() ? "Starting" : waiting ? "Waiting for " + String.join(", ", names) : String.join(", ", names);
+            String firstId = !job.working().isEmpty() ? job.working().getFirst() : !job.queued().isEmpty() ? job.queued().getFirst() : null;
+            float whoRight = stopX - 10 - clockW - 16;
+
+            // What: the request's first line, then its chat.
+            String title = job.title() == null || job.title().isBlank() ? "Request" : job.title();
+            String chat = app.chat.title(key);
+            float titleW = Math.min(gpu.textWidth(title, 11.5f, GpuContext.MEDIUM), Math.max(80, (whoRight - left) * .45f));
+            String shownTitle = gpu.ellipsize(title, titleW, 11.5f, GpuContext.MEDIUM);
+            gpu.textMid(shownTitle, left, cy, 11.5f, Ui.TEXT, GpuContext.MEDIUM);
+            float cx = left + gpu.textWidth(shownTitle, 11.5f, GpuContext.MEDIUM) + 10;
+            float chatW = Math.min(gpu.textWidth(chat, 11, GpuContext.REGULAR), 160);
+            if (cx + chatW < whoRight - 60) {
+                gpu.textMid(gpu.ellipsize(chat, chatW, 11, GpuContext.REGULAR), cx, cy, 11, Ui.TEXT_4, GpuContext.REGULAR);
+                cx += chatW + 16;
+            }
+            float room = whoRight - cx - 19;
+            if (room > 40) {
+                Team.Agent first = firstId == null ? null : app.agent(firstId);
+                float whoW = Math.min(gpu.textWidth(who, 11, GpuContext.REGULAR), room);
+                float wx = whoRight - whoW - 19;
+                if (first != null) app.icons.provider(first.provider(), first.model(), wx, cy - 6.5f, 13, waiting ? 150 : 255);
+                gpu.textMid(gpu.ellipsize(who, whoW, 11, GpuContext.REGULAR), wx + 19, cy, 11, waiting ? Ui.TEXT_4 : Ui.TEXT_3, GpuContext.REGULAR);
+            }
+            if (!leaving) ui.tooltip(rid, title + "\t" + (waiting ? who : "Working: " + who) + "\nIn " + chat + ", running " + clock);
+        }
+        if (jobs.size() > JOBS_SHOWN) {
+            float cy = y + PAD + rows * JOB + JOB / 2;
+            int more = jobs.size() - JOBS_SHOWN;
+            gpu.textMid(more + (more == 1 ? " more job" : " more jobs"), left, cy, 11, Ui.TEXT_3, GpuContext.REGULAR);
+        }
+    }
+
+    private String nameOf(String agentId) {
+        Team.Agent a = app.agent(agentId);
+        return a == null ? agentId : a.name();
     }
 
     /** Opens an activity row's file (relative to the run folder, else the project) in the code view. */

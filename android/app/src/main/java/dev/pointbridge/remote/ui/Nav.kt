@@ -86,6 +86,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     val drafts = mutableStateMapOf<String, String>()
     /** Files waiting in each chat's composer. */
     val pending = mutableStateMapOf<String, SnapshotStateList<Pending>>()
+    /** The last send per chat the PC said waits for a busy agent (REMOTE.md, Jobs). */
+    val queuedSends = mutableStateMapOf<String, dev.pointbridge.remote.net.QueuedSend>()
     var viewer by mutableStateOf<Viewer?>(null)
     var markup by mutableStateOf<Markup?>(null)
     /** The PC's screen is open full screen. */
@@ -119,6 +121,7 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
         folder = ""
         folders.clear()
         drafts.clear()
+        queuedSends.clear()
         pending.values.forEach { list -> list.forEach { it.job?.cancel() } }
         pending.clear()
         viewer = null

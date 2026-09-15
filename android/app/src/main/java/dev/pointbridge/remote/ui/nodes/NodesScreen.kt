@@ -289,6 +289,9 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     val items = ArrayList<MenuItem>()
     items += MenuItem(R.drawable.ic_message_square, "Chat with ${a.name}") { nav.openChat("agent:$id") }
     items += MenuItem(R.drawable.ic_pencil, "Edit agent") { nav.dialog = Dialog.EditAgent(id) }
+    // Stops only the turn it's running; its job carries on, and turns waiting for it go ahead.
+    if (snap.run.concurrent && dev.pointbridge.remote.net.Jobs.working(snap.run.jobs, id))
+        items += MenuItem(R.drawable.ic_square, "Stop ${a.name}'s turn") { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
     if (home != null) {
         val lead = (home.lead ?: home.members.firstOrNull()) == id
         items += MenuItem(
@@ -371,14 +374,18 @@ private fun Chrome(nav: Nav, c: CanvasController, snapshot: Snapshot?) {
         Row(Modifier.weight(1f).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             if (s.run.busy) {
                 val secs = ((now - s.run.startedAt) / 1000).coerceAtLeast(0)
-                val elapsed = if (s.run.startedAt > 0) "  " + secs / 60 + ":" + (secs % 60).toString().padStart(2, '0') else ""
+                // Several jobs keep their own clocks in the Live sheet.
+                val elapsed = if (s.run.startedAt > 0 && s.run.jobs.size <= 1) "  " + secs / 60 + ":" + (secs % 60).toString().padStart(2, '0') else ""
                 Spinner(12.dp, p.text2)
                 Spacer(Modifier.width(7.dp))
-                Txt(s.run.status + elapsed, Size.small, p.text2)
+                // Several jobs: the count reads shorter than the PC's "Running 2 jobs" beside the chips.
+                Txt((if (s.run.jobs.size > 1) "${s.run.jobs.size} jobs" else s.run.status) + elapsed, Size.small, p.text2)
             }
         }
-        if (s.run.busy) Chip(R.drawable.ic_square, "Stop", p.text) { nav.run("/v1/run/stop") }
-        if (s.team.unsaved) Chip(R.drawable.ic_save, "Save", p.amber) { nav.run("/v1/team/save") }
+        // With both showing, their labels would push the last chips off the screen.
+        val crowded = s.run.busy && s.team.unsaved
+        if (s.run.busy) Chip(R.drawable.ic_square, if (crowded) null else "Stop", p.text) { nav.run("/v1/run/stop") }
+        if (s.team.unsaved) Chip(R.drawable.ic_save, if (crowded) null else "Save", p.amber) { nav.run("/v1/team/save") }
         if (s.build != null) Chip(R.drawable.ic_hammer, null, if (s.build.running != null) p.green else p.text2) { nav.buildOpen = true }
         if (s.screen != null) Chip(R.drawable.ic_monitor, null, if (s.screen.live) p.green else p.text2) { nav.screenOpen = true }
         if (s.terminals != null) Chip(R.drawable.ic_square_terminal, null, p.text2) { nav.terminalOpen = true }

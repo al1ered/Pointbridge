@@ -47,11 +47,17 @@ final class LiveDemo implements AutoCloseable {
             throw e;
         }
 
+        long started = System.currentTimeMillis();
         app.execution = new Execution() {
             @Override public boolean busy() { return true; }
             @Override public void sendToBubble(String bubbleId, String text) {}
             @Override public void sendToAgent(String agentId, String text) {}
             @Override public void stop() {}
+            @Override public List<JobInfo> jobs() {
+                return List.of(new JobInfo("j1", "bubble:b1", "Settings page with a provider picker", true, started - 154_000, List.of("ui", "ui-dev", "core-dev"), List.of()),
+                        new JobInfo("j2", "agent:core", "Why does NativeTests fail on CI?", false, started - 38_000, List.of(), List.of("core")));
+            }
+            @Override public boolean agentBusy(String agentId) { return List.of("ui", "ui-dev", "core-dev", "core").contains(agentId); }
         };
         app.busy = true;
         app.runDir = worktree;

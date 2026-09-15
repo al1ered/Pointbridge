@@ -395,6 +395,16 @@ public class RemoteTests {
                 && "".equals(((Map<String, Object>) efforts.getFirst()).get("value")) && efforts.stream().anyMatch(e -> "xhigh".equals(((Map<String, Object>) e).get("value")))
                 && models.stream().anyMatch(m -> "opus".equals(((Map<String, Object>) m).get("value"))), "claude row: " + claudeRow);
         check(providers.stream().map(o -> ((Map<String, Object>) o).get("id")).toList().equals(List.of("claude", "codex", "opencode", "qwen")), "provider order");
+        // opencode's own models arrive after launch; the next snapshot carries them.
+        Providers.setOpencodeModels(List.of("opencode/big-pickle", "opencode/nemotron-3.5-lightning-free"));
+        try {
+            var later = rig.json(rig.get("/v1/state"));
+            var opencodeRow = ((List<Object>) later.get("providers")).stream().map(o -> (Map<String, Object>) o).filter(r -> "opencode".equals(r.get("id"))).findFirst().orElseThrow();
+            check(((List<Object>) opencodeRow.get("models")).stream().anyMatch(m -> "opencode/nemotron-3.5-lightning-free".equals(((Map<String, Object>) m).get("value"))),
+                    "discovered opencode models reach the snapshot: " + opencodeRow);
+        } finally {
+            Providers.setOpencodeModels(List.of());
+        }
         var settings = (Map<String, Object>) state.get("settings");
         check("pointbridge-dark".equals(settings.get("theme")) && "gravity".equals(settings.get("backdrop")) && settings.containsKey("discussionRounds"), "settings: " + settings);
         check(((Map<String, Object>) state.get("run")).get("busy") == Boolean.FALSE && state.containsKey("changes"), "run and changes present");
@@ -442,6 +452,14 @@ public class RemoteTests {
                 && rig.app.agent(id).effort().equals("xhigh") && rig.app.agent(id).args().equals("--add-dir '/tmp/x y'")), "update with effort and args: " + update);
         var keep = rig.json(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"claude\",\"model\":\"opus\",\"role\":\"Reviews code.\"}"));
         check(Boolean.TRUE.equals(keep.get("ok")) && rig.ui(() -> rig.app.agent(id).effort().equals("xhigh") && rig.app.agent(id).args().equals("--add-dir '/tmp/x y'")), "an update without effort/args keeps them");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"claude\",\"model\":\"opus\",\"role\":\"Reviews code.\",\"routes\":true}")).get("ok"))
+                && rig.ui(() -> rig.app.agent(id).routes()), "routes can be switched on");
+        rig.json(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"claude\",\"model\":\"opus\",\"role\":\"Reviews code.\"}"));
+        check(rig.ui(() -> rig.app.agent(id).routes()), "an update without routes keeps it");
+        check(Json.list(rig.json(rig.get("/v1/state")), "team", "agents").stream().anyMatch(a -> id.equals(Json.str(a, "id")) && Json.bool(a, "routes")), "the snapshot shows routes");
+        check(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"claude\",\"routes\":\"yes\"}").statusCode() == 400, "routes must be a boolean");
+        rig.json(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"claude\",\"model\":\"opus\",\"role\":\"Reviews code.\",\"routes\":false}"));
+        check(rig.ui(() -> !rig.app.agent(id).routes()), "and off again");
         rig.json(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"qwen\",\"model\":\"\",\"role\":\"Reviews code.\"}"));
         check(rig.ui(() -> rig.app.agent(id).effort().isEmpty() && rig.app.agent(id).provider().equals("qwen")), "switching to a CLI without that effort clears it");
         check(rig.post("/v1/agent/update", "{\"id\":\"" + id + "\",\"name\":\"Critic\",\"provider\":\"codex\",\"effort\":\"ludicrous\"}").statusCode() == 400, "an effort the CLI lacks: 400");

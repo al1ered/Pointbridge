@@ -412,6 +412,7 @@ final class GpuWorkspace {
             statusBar = new StatusBar(this);
             statusBar.synchronous = smoke;
             execution = new TeamRunner(this);
+            if (!smoke) Providers.discover(() -> post(() -> dirty = true));
             if (smoke) remote = new RemoteServer(this, null, new RemoteServer.Options(false, false, false, "smoke-preview-token-4Vq9", RemoteServer.DEFAULT_PORT,
                     List.of("100.101.102.103", "pointbridge-pc.tail4f2a.ts.net"), null));
             else if (remoteDemo) { remote = RemoteServer.demo(this); startRemoteDemo(); }
@@ -853,6 +854,10 @@ final class GpuWorkspace {
      * members, or into a new bubble beside the main one. Returns the new id, or null when refused (with a toast).
      */
     String addAgent(String bubbleId, String name, String provider, String model, String role, String effort, String args) {
+        return addAgent(bubbleId, name, provider, model, role, effort, args, false);
+    }
+
+    String addAgent(String bubbleId, String name, String provider, String model, String role, String effort, String args, boolean routes) {
         if (!editable()) return null;
         BubbleLayout.Bubble into = bubbleId == null ? null : layout.byId(bubbleId);
         if (bubbleId != null && into == null) { overlays.toast("That bubble no longer exists.", Overlays.WARN); return null; }
@@ -863,7 +868,7 @@ final class GpuWorkspace {
             float extent = TeamPhysics.estimatedExtent(near.members.size());
             at = into != null ? new Point2D.Float(anchor.x + extent + 6, anchor.y) : new Point2D.Float(anchor.x + extent + 110, anchor.y + 40);
         }
-        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), name, provider, model, role, head().id(), effort, args), at, into);
+        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), name, provider, model, role, head().id(), effort, args, routes), at, into);
         if (id != null) overlays.toast("Added " + name, Overlays.OK);
         return id;
     }
@@ -970,7 +975,7 @@ final class GpuWorkspace {
         BubbleLayout.Bubble target = into;
         for (AgentClipboard.Copied c : copies) {
             Team.Agent a = c.agent();
-            Team.Agent fresh = new Team.Agent(UUID.randomUUID().toString(), AgentClipboard.uniqueName(a.name(), taken), a.provider(), a.model(), a.role(), head().id(), a.effort(), a.args());
+            Team.Agent fresh = new Team.Agent(UUID.randomUUID().toString(), AgentClipboard.uniqueName(a.name(), taken), a.provider(), a.model(), a.role(), head().id(), a.effort(), a.args(), a.routes());
             // The first copy starts a new bubble when there's no target; the rest join it.
             String id = insertAgent(fresh, new Point2D.Float(point.x + c.dx(), point.y + c.dy()), target);
             if (id == null) break;
@@ -1972,6 +1977,23 @@ final class GpuWorkspace {
         smokeFrame(6.15);
         written.add(capture("out/gpu-smoke-editor-codex.png"));
         overlays.closeNow();
+        // The main bubble's lead gets the routing switch; turning it on and saving sets routes.
+        String mainLead = layout.lead(layout.root());
+        overlays.agentEditor(mainLead);
+        smokeFrame(6.16);
+        Ui.Hit routeSwitch = ui.hit("editor.routes");
+        if (routeSwitch == null) throw new IllegalStateException("the main lead's editor has no routing switch");
+        routeSwitch.click().run();
+        smokeFrame(6.17);
+        smokeFrame(6.5);
+        written.add(capture("out/gpu-smoke-editor-routing.png"));
+        overlays.submitModal();
+        if (!agent(mainLead).routes()) throw new IllegalStateException("the routing switch didn't save");
+        updateAgent(mainLead, agent(mainLead).name(), agent(mainLead).provider(), agent(mainLead).model(), agent(mainLead).role(), agent(mainLead).effort(), agent(mainLead).args(), false);
+        overlays.agentEditor("ui");
+        smokeFrame(6.51);
+        if (ui.hit("editor.routes") != null) throw new IllegalStateException("a member who isn't the main lead shows the routing switch");
+        overlays.closeNow();
 
         center = Center.CODE; smokeFrame(6.2); smokeFrame(6.4); written.add(capture("out/gpu-smoke-code-empty.png"));
         openFile(Path.of(repo, "src", "Ui.java"), 120);
@@ -2376,7 +2398,7 @@ final class GpuWorkspace {
 
         // A role that names the project, so the dialog offers the placeholder.
         Team.Agent lead = agents.getFirst();
-        agents.set(0, new Team.Agent(lead.id(), lead.name(), lead.provider(), lead.model(), "Turns requests for " + projectName() + " into a plan.", lead.parent(), lead.effort(), lead.args()));
+        agents.set(0, new Team.Agent(lead.id(), lead.name(), lead.provider(), lead.model(), "Turns requests for " + projectName() + " into a plan.", lead.parent(), lead.effort(), lead.args(), lead.routes()));
         overlays.saveTemplate();
         smokeFrame(51.0);
         smokeFrame(51.3);

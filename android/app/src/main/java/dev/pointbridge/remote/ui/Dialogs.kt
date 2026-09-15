@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -198,7 +199,13 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
     var effort by remember { mutableStateOf(agent?.effort ?: "") }
     var role by remember { mutableStateOf(agent?.role ?: "") }
     var args by remember { mutableStateOf(agent?.args ?: "") }
+    var routes by remember { mutableStateOf(agent?.routes ?: false) }
+    var saving by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
+    val jobs = snapshot?.run?.jobs.orEmpty()
+    // The PC refuses edits to an agent that is running a turn or has one waiting (REMOTE.md, Jobs).
+    val occupied = id != null && snapshot?.run?.concurrent == true && (dev.pointbridge.remote.net.Jobs.working(jobs, id) || dev.pointbridge.remote.net.Jobs.queued(jobs, id))
+    val routerSeat = id != null && snapshot?.run?.concurrent == true && team?.routerSeat(id) == true
     val provider = providers.firstOrNull { it.id == providerId } ?: providers.first()
     val problem = argsProblem(args)
     val manager = team?.agent(agent?.parent)
@@ -207,17 +214,38 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
         manager == null -> "Head of management. Receives every request first."
         else -> "Reports to ${manager.name}."
     }
-    Card(if (id == null) "Add agent" else "Agent settings", subtitle, if (id == null) "Add" else "Save", nav, enabled = name.isNotBlank() && problem == null, onSubmit = {
+    Card(if (id == null) "Add agent" else "Agent settings", subtitle, if (id == null) "Add" else "Save", nav, enabled = name.isNotBlank() && problem == null && !occupied, busy = saving, onSubmit = {
         val body = JSONObject().put("name", name.trim()).put("provider", provider.id).put("model", model.trim())
             .put("role", role.trim()).put("effort", effort).put("args", args.trim())
+        if (routerSeat) body.put("routes", routes)
+        saving = true
+        // Close only once the PC took it: a refusal (the agent started working meanwhile) keeps the edits here to try again.
+        val done = { result: dev.pointbridge.remote.net.CommandResult ->
+            saving = false
+            if (result.ok && (nav.dialog is Dialog.EditAgent || nav.dialog is Dialog.AddAgent)) nav.dialog = null
+        }
         if (id == null) {
             if (bubble != null) body.put("bubble", bubble)
-            nav.run("/v1/agent/add", body)
+            nav.run("/v1/agent/add", body, then = done)
         } else {
-            nav.run("/v1/agent/update", body.put("id", id))
+            nav.run("/v1/agent/update", body.put("id", id), then = done)
         }
-        true
+        false
     }) {
+        if (occupied) {
+            val working = dev.pointbridge.remote.net.Jobs.working(jobs, id!!)
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(pal.c(0xff1f1f1f)).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Spinner(13.dp, pal.amber)
+                Spacer(Modifier.width(10.dp))
+                Txt((agent?.name ?: "This agent") + (if (working) " is working" else " has work waiting") + ". You can save once it's free, or stop its turn first.",
+                    Size.small, pal.text2, maxLines = 3, modifier = Modifier.weight(1f))
+                if (working) {
+                    Spacer(Modifier.width(8.dp))
+                    Button("Stop turn", height = 32.dp) { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
         Label("Name")
         Field(name, { name = it }, Modifier.focusRequester(focus), placeholder = "Agent name")
         Spacer(Modifier.height(16.dp))
@@ -249,6 +277,14 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
         Spacer(Modifier.height(16.dp))
         Label("Role")
         Field(role, { role = it }, singleLine = false, minHeight = 104.dp, placeholder = "What this agent is responsible for")
+        if (routerSeat) {
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("Routing", Modifier.weight(1f))
+                Txt("A quick turn picks who takes each request", Size.tiny, pal.text4, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            RoutesSwitch(routes) { routes = it }
+        }
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Txt("Extra arguments", Size.small, if (problem != null) pal.amber else pal.text2, FontWeight.Medium, Modifier.weight(1f).padding(bottom = 8.dp))
@@ -257,6 +293,33 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
         Field(args, { args = it }, placeholder = if (provider.id == "claude") "--dangerously-skip-permissions" else "--flag value", mono = true)
     }
     LaunchedEffect(Unit) { if (id == null) runCatching { focus.requestFocus() } }
+}
+
+/** The editor's Routes requests row: what the main bubble's first member does with each request. */
+@Composable
+private fun RoutesSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
+    val p = pal
+    val knob by androidx.compose.animation.core.animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = .8f, stiffness = 600f), label = "routes")
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.c(0xff1f1f1f)).pressable(pressedScale = .98f) { onChange(!on) }
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Txt("Routes requests", Size.body, p.text)
+            Spacer(Modifier.height(2.dp))
+            Txt(if (on) "small jobs to an agent, big ones to a team" else "plans every request itself", Size.small, p.text3)
+        }
+        Spacer(Modifier.width(10.dp))
+        val track = androidx.compose.ui.graphics.lerp(p.c(0xff333333), p.c(0xffe6e6e6), knob)
+        Box(Modifier.size(width = 38.dp, height = 22.dp).clip(RoundedCornerShape(11.dp)).background(track)) {
+            Box(
+                Modifier.graphicsLayer { translationX = (3.dp + 16.dp * knob).toPx(); translationY = 3.dp.toPx() }
+                    .size(16.dp).clip(RoundedCornerShape(8.dp))
+                    .background(androidx.compose.ui.graphics.lerp(p.c(0xffa1a1a1), p.c(0xff0a0a0a), knob)),
+            )
+        }
+    }
 }
 
 @Composable
