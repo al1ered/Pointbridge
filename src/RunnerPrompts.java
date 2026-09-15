@@ -4,14 +4,28 @@ import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Prompt text for every kind of turn, and the tolerant TASK / END TASK plan parser. */
+/** Prompt text for every kind of turn, the tolerant TASK / END TASK plan parser and the router's answer parser. */
 final class RunnerPrompts {
     static final int TRANSCRIPT = 12, MESSAGE_CLIP = 900;
 
     /** A job target offered to a bubble lead: "bubble:&lt;id&gt;" or "agent:&lt;id&gt;". */
     record Target(String key, String id, String name, boolean bubble) {}
 
-    record Assignment(Target target, String job) {}
+    /** A job for {@code target}; {@code after} are earlier targets of the same plan whose jobs must finish first. */
+    record Assignment(Target target, String job, List<Target> after) {
+        Assignment {
+            after = after == null ? List.of() : List.copyOf(after);
+        }
+
+        Assignment(Target target, String job) { this(target, job, List.of()); }
+    }
+
+    /** The router's choice: how hard the request is, who takes it and why. */
+    record Route(String difficulty, Target target, String why) {
+        static final List<String> DIFFICULTIES = List.of("trivial", "small", "medium", "large");
+
+        boolean large() { return difficulty.equals("large"); }
+    }
 
     /** One entry of a meeting or chat transcript, with a display name. */
     record Line(String author, String text) {}
@@ -184,13 +198,21 @@ final class RunnerPrompts {
 
     static String decide(Context c, RunnerHost.Bubble bubble, Team.Agent self, String job, RunnerHost.Bubble from,
                          List<Line> history, List<Line> meeting, List<Target> targets) {
+        return decide(c, bubble, self, job, from, history, meeting, targets, false);
+    }
+
+    /** {@code meetingOption}: the lead may ask for a meeting (a reply of just MEETING) before splitting the job. */
+    static String decide(Context c, RunnerHost.Bubble bubble, Team.Agent self, String job, RunnerHost.Bubble from,
+                         List<Line> history, List<Line> meeting, List<Target> targets, boolean meetingOption) {
         StringBuilder p = new StringBuilder();
         p.append(folders(c)).append("\n\n").append(roster(c.team(), bubble, self)).append("\n\n").append(under(c.team(), bubble)).append("\n\n");
         if (!history.isEmpty()) p.append("Earlier in this chat:\n").append(transcript(history)).append("\n\n");
         p.append(serves(c.team(), bubble, from));
         p.append("Job for “").append(bubble.name()).append("” from ").append(origin(c.team(), bubble, from)).append(":\n").append(job.strip()).append("\n\n");
         if (!meeting.isEmpty()) p.append("Meeting transcript:\n").append(transcript(meeting)).append("\n\n");
-        p.append("You lead “").append(bubble.name()).append("”. Decide who does what. Do not edit files or start the work yourself in this reply.\n\n");
+        p.append("You lead “").append(bubble.name()).append("”. Decide who does what, quickly. Do not edit files or start the work yourself in this reply, "
+                + "and don't investigate the code to decide: name the files you already know and let the assignee explore.\n\n");
+        if (meetingOption) p.append("Only if the job is big and risky enough that the members should talk it through before you split it, reply with just the word MEETING instead of assignments.\n\n");
         p.append(planFormat(targets));
         return p.toString();
     }
@@ -215,9 +237,9 @@ final class RunnerPrompts {
 
                 Rules:
                 - Each job must stand on its own: the assignee sees only its job, not this conversation. Include the goal, relevant files and how to verify it.
-                - Hand work in a bubble's area to that bubble; give members of your own bubble the rest. You may assign yourself.
-                - At most one job per target; skip targets that aren't needed. Avoid two jobs editing the same files.
-                - Jobs run one after another in the order you list them, so later jobs can build on earlier ones.
+                - Give each job to the most specific target that can do it alone: a small job goes to one owner (you may assign yourself), and a bubble only gets work in its area that needs its team.
+                - At most one job per target; skip targets that aren't needed. Split only into parts that edit different files.
+                - Jobs run at the same time. When a job needs another job's result first, write AFTER and that target on its TASK line, e.g. `TASK agent:x AFTER bubble:y`: it starts when that job finishes and gets its summary. Only jobs listed earlier can be named.
                 - To hand a job files (such as ones attached above), put a line `ATTACH: <path>` for each inside its block.""");
         return p.toString();
     }
@@ -239,6 +261,12 @@ final class RunnerPrompts {
     }
 
     // ── Work ──────────────────────────────────────────────────────────────
+
+    /** A job's text with the summaries of the jobs it waited for (AFTER), so it builds on them without re-discovering them. */
+    static String withEarlier(String job, List<Line> earlier) {
+        if (earlier == null || earlier.isEmpty()) return job;
+        return job.strip() + "\n\nResults of the jobs this one waited for:\n" + transcript(earlier);
+    }
 
     static String work(Context c, RunnerHost.Bubble bubble, Team.Agent self, String job, String assignedBy) {
         StringBuilder p = new StringBuilder();
@@ -262,7 +290,7 @@ final class RunnerPrompts {
         if (bubble != null) p.append(roster(c.team(), bubble, self)).append("\n\n");
         p.append("You are in a direct chat with the user.\n\n");
         if (!history.isEmpty()) p.append("Recent conversation:\n").append(transcript(history)).append("\n\n");
-        p.append("New message from the user:\n").append(message.strip()).append("\n\n");
+        p.append(message.startsWith(MESSAGES) ? message.strip() : "New message from the user:\n" + message.strip()).append("\n\n");
         p.append("""
                 Rules:
                 - Do what the user asks. You may read and edit files in the working folder and run commands to verify.
@@ -271,20 +299,108 @@ final class RunnerPrompts {
         return p.toString();
     }
 
+    static final String MESSAGES = "New messages from the user, oldest first:";
+
+    /** Several messages that waited for one turn, as one block (a single message stays as it is). */
+    static String messages(List<String> texts) {
+        if (texts.size() == 1) return texts.getFirst();
+        StringBuilder b = new StringBuilder(MESSAGES);
+        for (int i = 0; i < texts.size(); i++) b.append("\n\n").append(i + 1).append(". ").append(texts.get(i).strip());
+        return b.toString();
+    }
+
+    // ── Routing ───────────────────────────────────────────────────────────
+
+    /**
+     * The router's turn: pick who takes the user's request from the names and roles alone. {@code options} describes every
+     * target, one line each, keyed like plan targets; the answer is one line of JSON (see {@link #parseRoute}).
+     */
+    static String route(Context c, Team.Agent self, String options, List<Line> history, String request) {
+        StringBuilder p = new StringBuilder();
+        p.append(folders(c)).append("\n\n");
+        p.append("You route requests for this team. You don't do the work and you don't read code or run anything: decide in a few seconds who "
+                + "takes the request below, from what the names and roles say.\n\n");
+        p.append("Who can take it:\n").append(options.strip()).append("\n\n");
+        if (!history.isEmpty()) p.append("Earlier in this chat:\n").append(transcript(history)).append("\n\n");
+        p.append("Request from the user:\n").append(request.strip()).append("\n\n");
+        p.append("""
+                How to choose:
+                - trivial, small or medium: one agent who can do it alone, even when it touches two areas. Pick the agent whose role fits best; a busy agent is fine when it fits clearly better (the request waits for it).
+                - large: work that needs several people at once. Pick the team (bubble) whose area it is, or the main team for work across areas.
+                Answer with only this JSON on one line and nothing else:
+                {"difficulty":"trivial|small|medium|large","target":"<a name exactly as listed>","why":"<under 12 words>"}""");
+        return p.toString();
+    }
+
+    static String routeRetry(String previous) {
+        return "Your previous answer couldn't be used (not the JSON asked for, or a target that isn't listed). It was:\n"
+                + clip(previous == null ? "" : previous.strip(), 600) + "\n\nAnswer again with only the JSON line.";
+    }
+
+    /** Reads the router's JSON answer (tolerating prose or a code fence around it); null when it isn't usable. */
+    static Route parseRoute(String text, List<Target> targets) {
+        if (text == null) return null;
+        for (int start = text.indexOf('{'); start >= 0; start = text.indexOf('{', start + 1)) {
+            int end = closing(text, start);
+            if (end < 0) continue;
+            Map<String, Object> answer = Json.object(text.substring(start, end + 1));
+            if (answer == null) continue;
+            String difficulty = Json.strOr(answer, "", "difficulty").strip().toLowerCase(Locale.ROOT);
+            if (!Route.DIFFICULTIES.contains(difficulty)) continue;
+            Target target = resolve(Json.str(answer, "target"), targets);
+            if (target == null) continue;
+            return new Route(difficulty, target, oneLine(Json.strOr(answer, "", "why"), 120));
+        }
+        return null;
+    }
+
+    /** The index of the brace closing the one at {@code open}, skipping strings; -1 when it never closes. */
+    private static int closing(String text, int open) {
+        int depth = 0;
+        boolean string = false;
+        for (int i = open; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (string) {
+                if (ch == '\\') i++;
+                else if (ch == '"') string = false;
+            } else if (ch == '"') string = true;
+            else if (ch == '{') depth++;
+            else if (ch == '}' && --depth == 0) return i;
+        }
+        return -1;
+    }
+
+    /** A lead's reply asking for a meeting before it plans (just the word, maybe decorated). */
+    static boolean asksForMeeting(String text) {
+        return text != null && text.strip().replaceAll("[*_`#>.!\\s]", "").equalsIgnoreCase("MEETING");
+    }
+
+    /** Whether the user's request asks the team to talk it over first. */
+    static boolean wantsDiscussion(String request) {
+        return request != null && Pattern.compile("\\b(discuss\\w*|meeting|brainstorm\\w*|debate|talk (it|this) over|weigh in)\\b", Pattern.CASE_INSENSITIVE).matcher(request).find();
+    }
+
     // ── Plan parsing ──────────────────────────────────────────────────────
 
     private static final Pattern START = Pattern.compile("^\\s*(?:[-*>#]+\\s*)?(?:\\*\\*|__|`)?\\s*TASK\\b\\s*[:：=\\-–—]?\\s*(.*?)\\s*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern END = Pattern.compile("^\\s*(?:[-*>#]+\\s*)?(?:\\*\\*|__|`)?\\s*END[\\s_-]*TASK\\b.*$", Pattern.CASE_INSENSITIVE);
 
+    private static final Pattern AFTER = Pattern.compile("^(.*?)\\s+AFTER\\s*[:=]?\\s+(.+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern AFTER_LINE = Pattern.compile("^\\s*(?:[-*>]+\\s*)?(?:\\*\\*|__)?\\s*AFTER\\s*[:=]\\s*(.+?)\\s*(?:\\*\\*|__)?\\s*$", Pattern.CASE_INSENSITIVE);
+
     /**
      * Reads TASK &lt;target&gt; … END TASK blocks. Tolerates markdown decoration, case, names instead of
      * ids, missing END lines and prose around the blocks. TASK lines whose target isn't offered
-     * are treated as ordinary text. Several jobs for one target are merged.
+     * are treated as ordinary text. Several jobs for one target are merged. A job waits for the
+     * targets named after AFTER on its TASK line (or on an "AFTER: …" first line in its block);
+     * only targets listed earlier count, so the order can't loop.
      */
     static List<Assignment> parsePlan(String text, List<Target> targets) {
         LinkedHashMap<Target, StringBuilder> jobs = new LinkedHashMap<>();
+        Map<Target, LinkedHashSet<Target>> after = new HashMap<>();
         if (text == null) return List.of();
         Target current = null;
+        boolean opening = false;
         StringBuilder body = new StringBuilder();
         for (String line : text.split("\\R", -1)) {
             if (current != null && END.matcher(line).matches()) {
@@ -293,18 +409,54 @@ final class RunnerPrompts {
                 continue;
             }
             Matcher m = START.matcher(line);
-            Target target = m.matches() ? resolve(m.group(1), targets) : null;
+            Target target = null;
+            List<Target> deps = List.of();
+            if (m.matches()) {
+                Matcher a = AFTER.matcher(m.group(1));
+                if (a.matches() && resolve(a.group(1), targets) != null) {
+                    target = resolve(a.group(1), targets);
+                    deps = resolveAll(a.group(2), targets);
+                } else {
+                    target = resolve(m.group(1), targets);
+                }
+            }
             if (target != null) {
                 if (current != null) add(jobs, current, body);
                 current = target;
+                opening = true;
                 body.setLength(0);
+                after.computeIfAbsent(target, k -> new LinkedHashSet<>()).addAll(deps);
                 continue;
             }
-            if (current != null) body.append(line).append('\n');
+            if (current != null) {
+                Matcher dep = opening ? AFTER_LINE.matcher(line) : null;
+                if (dep != null && dep.matches()) {
+                    after.computeIfAbsent(current, k -> new LinkedHashSet<>()).addAll(resolveAll(dep.group(1), targets));
+                    continue;
+                }
+                if (!line.isBlank()) opening = false;
+                body.append(line).append('\n');
+            }
         }
         if (current != null) add(jobs, current, body);
         List<Assignment> out = new ArrayList<>();
-        jobs.forEach((t, b) -> out.add(new Assignment(t, b.toString().strip())));
+        List<Target> earlier = new ArrayList<>();
+        jobs.forEach((t, b) -> {
+            List<Target> deps = new ArrayList<>();
+            for (Target d : after.getOrDefault(t, new LinkedHashSet<>())) if (!d.equals(t) && earlier.contains(d)) deps.add(d);
+            out.add(new Assignment(t, b.toString().strip(), deps));
+            earlier.add(t);
+        });
+        return out;
+    }
+
+    /** Targets named in "a, b and c". */
+    private static List<Target> resolveAll(String raw, List<Target> targets) {
+        List<Target> out = new ArrayList<>();
+        for (String part : raw.split("\\s*(?:,|;|&|\\band\\b)\\s*")) {
+            Target t = resolve(part, targets);
+            if (t != null && !out.contains(t)) out.add(t);
+        }
         return out;
     }
 

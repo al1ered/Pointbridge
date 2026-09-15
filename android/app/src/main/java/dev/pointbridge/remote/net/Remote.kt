@@ -73,6 +73,15 @@ class Remote(private val context: Context) {
     val events: SharedFlow<RemoteEvent> = _events
 
     private val chats = ConcurrentHashMap<String, MutableStateFlow<ChatHistory>>()
+
+    // Agent turns (REMOTE.md, Agent process): the steps the phone has of each, and the ones running now.
+    private val processes = ConcurrentHashMap<String, MutableStateFlow<ProcessData>>()
+    private val _running = MutableStateFlow<Map<String, ProcessSummary>>(emptyMap())
+    /** Turns running now, by id: the snapshot's list, kept current by `process` events. */
+    val running: StateFlow<Map<String, ProcessSummary>> = _running.asStateFlow()
+    /** Turns whose end arrived, so a snapshot that lags a little doesn't bring them back. */
+    private val ended = ConcurrentHashMap.newKeySet<String>()
+    private val lastProcessEvent = ConcurrentHashMap<String, Long>()
     @Volatile private var liveLoaded = false
     @Volatile private var host: String? = null
     private var instance: String? = null
@@ -157,6 +166,7 @@ class Remote(private val context: Context) {
         _activity.value = emptyList()
         _output.value = emptyList()
         chats.clear()
+        clearProcesses()
         liveLoaded = false
         instance = null
         host = null
@@ -239,6 +249,7 @@ class Remote(private val context: Context) {
                 if ((instance != null && snap.instance != instance) || projectChanged) {
                     // Pointbridge restarted: sequence numbers start over.
                     chats.values.forEach { it.value = ChatHistory() }
+                    clearProcesses()
                     _activity.value = emptyList()
                     _output.value = emptyList()
                     _buildLines.value = emptyList()
@@ -257,6 +268,7 @@ class Remote(private val context: Context) {
                     }
                 }
                 _snapshot.value = snap
+                syncRunning(snap.processes, reload = first)
                 if (lastBusy != null && lastBusy != snap.run.busy) _events.tryEmit(RemoteEvent.RunChanged(snap.run.busy, snap.run.status))
                 lastBusy = snap.run.busy
                 if (first) {
@@ -286,6 +298,7 @@ class Remote(private val context: Context) {
                 chats[key]?.update { h -> if (h.loaded) h.copy(messages = merge(h.messages, messages)) else h }
                 _events.tryEmit(RemoteEvent.Messages(key, messages))
             }
+            "process" -> onProcess(json)
             "activity" -> if (liveLoaded) {
                 val rows = Parse.activityRows(json)
                 _activity.update { old -> (old + rows.filter { r -> old.isEmpty() || r.seq > old.last().seq }).takeLast(1500) }
@@ -311,6 +324,93 @@ class Remote(private val context: Context) {
                 _output.update { old -> (old + lines.filter { l -> old.isEmpty() || l.seq > old.last().seq }).takeLast(3000) }
             }
         }
+    }
+
+    // ── Agent process ─────────────────────────────────────────────────────
+
+    private fun clearProcesses() {
+        processes.clear()
+        _running.value = emptyMap()
+        ended.clear()
+        lastProcessEvent.clear()
+    }
+
+    /**
+     * The snapshot lists the turns running now. A turn it doesn't list stays live only while its own events are fresh
+     * (a start can arrive before the snapshot that lists it); one that ended stays gone. After a reconnect the turns
+     * the phone was showing are read again, since events went by.
+     */
+    private fun syncRunning(listed: List<ProcessSummary>, reload: Boolean) {
+        val now = System.currentTimeMillis()
+        val listedIds = listed.mapTo(HashSet()) { it.id }
+        _running.update { old ->
+            val next = LinkedHashMap<String, ProcessSummary>()
+            for (s in listed) if (s.id !in ended) next[s.id] = old[s.id] ?: s
+            for ((id, s) in old) if (id !in listedIds && id !in ended && now - (lastProcessEvent[id] ?: 0L) < 3000) next[id] = s
+            next
+        }
+        if (ended.size > 2000) ended.clear()
+        if (reload) for (s in listed) if (processes.containsKey(s.id)) scope.launch { loadProcess(s.key, s.id) }
+    }
+
+    private fun onProcess(json: JSONObject) {
+        val summary = ProcessParse.summary(json.optJSONObject("process") ?: return)
+        if (summary.id.isEmpty()) return
+        val steps = ProcessParse.steps(json.optJSONArray("steps"))
+        lastProcessEvent[summary.id] = System.currentTimeMillis()
+        val flow = processes.getOrPut(summary.id) { MutableStateFlow(ProcessData(null)) }
+        // A turn first seen part-way (its earlier steps went by) has fewer steps than its summary counts, so it stays
+        // incomplete and is read in full when shown.
+        flow.update { d -> d.copy(summary = summary, steps = Processes.merge(d.steps, steps)) }
+        if (summary.running) {
+            if (summary.id !in ended) _running.update { it + (summary.id to summary) }
+        } else {
+            ended += summary.id
+            _running.update { it - summary.id }
+        }
+        // Messages that hold the turn show its summary: keep it current (a report row or its end can come later).
+        for (history in chats.values) history.update { h ->
+            if (h.messages.none { m -> m.processes.any { it.id == summary.id } }) h
+            else h.copy(messages = h.messages.map { m -> if (m.processes.none { it.id == summary.id }) m else m.copy(processes = m.processes.map { if (it.id == summary.id) summary else it }) })
+        }
+        if (processes.size > 400) processes.entries.removeIf { (id, f) -> id !in _running.value && f.subscriptionCount.value == 0 }
+    }
+
+    /** One turn's steps; the first call for a turn the phone doesn't have in full reads it from the PC. */
+    fun process(key: String, id: String): StateFlow<ProcessData> {
+        val flow = processes.getOrPut(id) { MutableStateFlow(ProcessData(null)) }
+        val d = flow.value
+        if (!d.complete && !d.loading && d.error == null) scope.launch { loadProcess(key, id) }
+        return flow
+    }
+
+    private suspend fun loadProcess(key: String, id: String) {
+        val flow = processes.getOrPut(id) { MutableStateFlow(ProcessData(null)) }
+        flow.update { it.copy(loading = true, error = null) }
+        try {
+            val json = http()?.get("/v1/chat/process?key=" + Http.q(key) + "&id=" + Http.q(id)) ?: return
+            val summary = ProcessParse.summary(json.optJSONObject("process") ?: JSONObject())
+            val steps = ProcessParse.steps(json.optJSONArray("steps"))
+            flow.update { d ->
+                // Steps that arrived by event while this was read are newer than what the read returned.
+                val later = d.steps.filter { s -> steps.none { it.i >= s.i } }
+                val newer = d.summary?.takeIf { it.steps > summary.steps || (!it.running && summary.running) }
+                ProcessData(newer ?: summary, Processes.merge(steps, later), loading = false)
+            }
+        } catch (e: CancellationException) {
+            flow.update { it.copy(loading = false) }
+            throw e
+        } catch (e: HttpError) {
+            flow.update { it.copy(loading = false, error = if (e.code == 404) "This turn isn't on the PC any more." else describe(e)) }
+        } catch (e: Exception) {
+            flow.update { it.copy(loading = false, error = describe(e)) }
+        }
+    }
+
+    /** Reads a turn again after an error (the timeline's retry). */
+    fun reloadProcess(key: String, id: String) {
+        processes[id]?.update { it.copy(error = null) }
+        scope.launch { loadProcess(key, id) }
     }
 
     private fun merge(old: List<Message>, new: List<Message>): List<Message> {

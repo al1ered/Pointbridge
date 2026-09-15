@@ -13,7 +13,8 @@ import java.util.regex.Pattern;
  * followed by the agents in it, every row a round avatar, a name, the last message and its time.
  * Clicking a row opens the conversation: a header with the avatar and who is typing, message
  * bubbles with tails and timestamps (yours on the right), service notes and date pills in the
- * middle, and the composer box.
+ * middle, and the composer box. What agents did for a message (their thinking, searches, reads, edits and commands) sits
+ * inside it behind a "Worked for …" disclosure, and turns still running show as live rows at the bottom.
  */
 final class ChatPanel {
     private static final float PAD = 12, LIST_HEADER = Ui.HEADER, ROW = 58, LIST_AVATAR = 42, HEADER = Ui.HEADER, HEADER_AVATAR = 22,
@@ -40,6 +41,13 @@ final class ChatPanel {
     private final Map<String, View> views = new HashMap<>();
     private final Map<Conversations.Message, Block> blocks = new HashMap<>();
     private final Set<Conversations.Message> expanded = new HashSet<>();
+    /** Agent turns opened or closed by hand (else the Settings choice decides), the steps opened in each, laid-out steps. */
+    private final Map<String, Boolean> runOpen = new HashMap<>();
+    private final Map<String, Set<Integer>> openSteps = new HashMap<>();
+    private final Map<String, Timeline> timelines = new HashMap<>();
+    private final Set<String> loadTried = new HashSet<>();
+    /** The visible part of the message list this frame, so long timelines only draw what shows. */
+    private float viewTop, viewBottom;
     private float lastWidth, listScroll, listTarget;
     /** The list of chats is showing (no conversation open). */
     private boolean listShown = true;
@@ -52,6 +60,10 @@ final class ChatPanel {
         views.clear();
         blocks.clear();
         expanded.clear();
+        runOpen.clear();
+        openSteps.clear();
+        timelines.clear();
+        loadTried.clear();
         listShown = true;
         listScroll = listTarget = 0;
         if (app.ui != null && app.ui.focus != null && app.ui.focus.startsWith("composer")) app.ui.focus(null);
@@ -116,11 +128,8 @@ final class ChatPanel {
         if (key == null) return;
         Conversations.Thread thread = app.conversations.thread(key);
         TextInput draft = thread.draft;
-        if (draft.isBlank() && thread.pending.isEmpty()) return;
-        if (app.execution == null || app.execution.busy()) {
-            app.overlays.toast("A run is in progress. Stop it or wait for it to finish.", Overlays.INFO);
-            return;
-        }
+        if (draft.isBlank() && thread.pending.isEmpty() || app.execution == null) return;
+        // Never refused while something runs: a busy agent gets the message as soon as its current turn ends.
         String text = draft.value().strip();
         List<Attachments.Attachment> files = List.copyOf(thread.pending);
         draft.set("");
@@ -610,7 +619,7 @@ final class ChatPanel {
 
     // ── Messages ──────────────────────────────────────────────────────────
 
-    private enum Kind { DATE, SERVICE, BUBBLE }
+    private enum Kind { DATE, SERVICE, BUBBLE, LIVE }
 
     /**
      * One laid-out item. Bubbles know their side, whether they start or end a run of messages from
@@ -618,7 +627,8 @@ final class ChatPanel {
      * whether the time fits beside the last line of text or needs a line of its own.
      */
     private record Item(Kind kind, Conversations.Message message, String label, float y, float w, float h,
-                        boolean out, boolean first, boolean last, String header, Block block, boolean timeInline, Media media) {}
+                        boolean out, boolean first, boolean last, String header, Block block, boolean timeInline, Media media,
+                        List<Proc> procs, AgentProcess.Run live) {}
 
     private static boolean isService(Conversations.Message m) {
         return m.kind() == Conversations.Kind.SYSTEM || m.author().equals("system") && m.kind() == Conversations.Kind.TEXT;
@@ -650,7 +660,7 @@ final class ChatPanel {
             if (day(m.at()) != lastDay) {
                 lastDay = day(m.at());
                 if (!items.isEmpty()) cy += 10;
-                items.add(new Item(Kind.DATE, null, dayLabel(m.at()), cy, 0, 22, false, true, true, null, null, false, null));
+                items.add(new Item(Kind.DATE, null, dayLabel(m.at()), cy, 0, 22, false, true, true, null, null, false, null, List.of(), null));
                 cy += 22 + 10;
             }
             if (isService(m)) {
@@ -659,7 +669,9 @@ final class ChatPanel {
                 for (String l : lines) pw = Math.max(pw, gpu.textWidth(l, PILL_SIZE, GpuContext.REGULAR));
                 float ph = lines.size() * 16 + 6;
                 if (prev != null && day(prev.at()) == lastDay) cy += 8;
-                items.add(new Item(Kind.SERVICE, m, String.join("\n", lines), cy, pw + 20, ph, false, true, true, null, null, false, null));
+                List<Proc> procs = procs(key, m, serviceWidth(inner), null, true);
+                if (!procs.isEmpty()) ph += 4 + procsHeight(procs);
+                items.add(new Item(Kind.SERVICE, m, String.join("\n", lines), cy, pw + 20, ph, false, true, true, null, null, false, null, procs, null));
                 cy += ph + 8;
                 continue;
             }
@@ -694,10 +706,26 @@ final class ChatPanel {
                 content = Math.max(content, timeW);
             }
             float mediaH = media == null ? 0 : media.height() + (hasText ? MEDIA_GAP : 0) + (header == null ? 2 : 0);
-            float bh = BY + (header == null ? 0 : NAME_LINE) + mediaH + textH + footer + BY;
+            // What the agent did, behind a disclosure above the text; an open one takes the bubble's full width.
+            List<Proc> procs = procs(key, m, max - BX * 2, m.author(), false);
+            float procH = procs.isEmpty() ? 0 : procsHeight(procs) + 2;
+            for (Proc proc : procs) content = Math.max(content, proc.open() ? max - BX * 2 : Math.min(max - BX * 2, disclosureWidth(proc)));
+            float bh = BY + (header == null ? 0 : NAME_LINE) + procH + mediaH + textH + footer + BY;
             if (!items.isEmpty() && items.getLast().kind() == Kind.BUBBLE) cy += first ? 10 : 3;
-            items.add(new Item(Kind.BUBBLE, m, null, cy, Math.max(40, content + BX * 2), bh, out, first, last, header, b, inline, media));
+            items.add(new Item(Kind.BUBBLE, m, null, cy, Math.max(40, content + BX * 2), bh, out, first, last, header, b, inline, media, procs, null));
             cy += bh;
+        }
+        // Turns still running: a live row each, after the messages.
+        if (app.processView != GpuWorkspace.PROCESS_HIDDEN && !messages.isEmpty()) {
+            for (AgentProcess.Run run : app.processes.live(key, app::chatKey)) {
+                String header = groupChat ? authorName(run.agent) : null;
+                boolean open = runOpen.getOrDefault(run.id, false);
+                float body = open ? timeline(key, run, inMax - BX * 2, null).height() + 4 : Math.min(RECENT, run.steps == null ? 0 : run.steps.size()) * LIVE_ROW;
+                float lh = BY + (header == null ? 0 : NAME_LINE) + LIVE_LINE + body + BY + 2;
+                cy += items.isEmpty() ? 0 : 10;
+                items.add(new Item(Kind.LIVE, null, null, cy, inMax, lh, false, true, true, header, null, false, null, List.of(), run));
+                cy += lh;
+            }
         }
         float content = cy + 12;
 
@@ -715,6 +743,8 @@ final class ChatPanel {
         }
 
         gpu.clip(x, top, w, viewH);
+        viewTop = top;
+        viewBottom = top + viewH;
         // Short conversations sit at the bottom, next to the composer, as in Telegram.
         float origin = top - view.scroll + Math.max(0, viewH - content);
         for (int i = 0; i < items.size(); i++) {
@@ -728,8 +758,9 @@ final class ChatPanel {
             gpu.translate(0, (1 - appear) * 8);
             switch (it.kind()) {
                 case DATE -> pill(it.label(), x + w / 2, iy);
-                case SERVICE -> service(it, x + w / 2, iy);
+                case SERVICE -> service(it, i, key, x + w / 2, iy, serviceWidth(inner));
                 case BUBBLE -> drawBubble(it, i, key, x, iy, w, groupChat, timeW);
+                case LIVE -> drawLive(it, key, x, iy, groupChat);
             }
             gpu.popTransform();
             gpu.popOpacity();
@@ -779,6 +810,7 @@ final class ChatPanel {
             gpu.textMid(gpu.ellipsize(it.header(), bw - BX * 2, 12, GpuContext.MEDIUM), bx + BX, ty + NAME_LINE / 2 - 1, 12, Ui.TEXT_2, GpuContext.MEDIUM);
             ty += NAME_LINE;
         }
+        if (!it.procs().isEmpty()) ty = drawProcs(it.procs(), "chat.proc." + index, key, bx + BX, ty, bw - BX * 2, false) + 2;
         if (it.media() != null) {
             if (it.header() == null) ty += 2;
             drawMedia(it.media(), index, key, bx + BX, ty, out);
@@ -863,11 +895,11 @@ final class ChatPanel {
         gpu.textMid(text, cx - tw / 2, y + 11, PILL_SIZE, Ui.TEXT_2, GpuContext.MEDIUM);
     }
 
-    /** Service message: hand-offs and delegation notes in a centred pill. */
-    private void service(Item it, float cx, float y) {
+    /** Service message: hand-offs and delegation notes in a centred pill, with the turns behind them under it. */
+    private void service(Item it, int index, String key, float cx, float y, float procWidth) {
         GpuContext gpu = app.gpu;
         String[] lines = it.label().split("\n");
-        float pw = it.w(), ph = it.h();
+        float pw = it.w(), ph = lines.length * 16 + 6;
         Render2D.fillRound(gpu, cx - pw / 2, y, pw, ph, lines.length == 1 ? ph / 2 : 11, PILL);
         float ly = y + 3;
         for (String line : lines) {
@@ -875,6 +907,7 @@ final class ChatPanel {
             gpu.textMid(line, cx - lw / 2, ly + 8, PILL_SIZE, Ui.TEXT_2, GpuContext.REGULAR);
             ly += 16;
         }
+        if (!it.procs().isEmpty()) drawProcs(it.procs(), "chat.sproc." + index, key, cx - procWidth / 2, y + ph + 4, procWidth, true);
     }
 
     private void drawEmpty(String key, float x, float top, float w, float h) {
@@ -894,6 +927,359 @@ final class ChatPanel {
         for (String line : lines) {
             gpu.textMid(line, x + (w - gpu.textWidth(line, 12, GpuContext.REGULAR)) / 2, ly + 8, 12, Ui.TEXT_3, GpuContext.REGULAR);
             ly += 17;
+        }
+    }
+
+    // ── What agents did ───────────────────────────────────────────────────
+
+    private static final float DISC = 22, STEP_LINE = 16, MONO_LINE = 15, OUTPUT_LINE = 14, STEP_GAP = 6, STEP_INDENT = 20, TOGGLE = 18,
+            LIVE_LINE = 22, LIVE_ROW = 19, PLATE_PAD = 10;
+    private static final int RECENT = 3;
+
+    /** A turn under a message: whether its steps show, its label, its height here and its laid-out steps when open. */
+    private record Proc(AgentProcess.Run run, boolean open, String label, String count, float height, Timeline timeline, boolean plate) {}
+
+    private record Line(String text, int face, float size, int colour, float height) {}
+
+    /** One step laid out: its icon, its lines, and the toggle under them (more lines, output) when there is one. */
+    private record StepView(AgentProcess.Step step, String icon, int iconColour, List<Line> lines, String toggle, float height) {}
+
+    private record Timeline(float width, int rev, int openKey, boolean loaded, List<StepView> steps, String note, float height) {}
+
+    private static float serviceWidth(float inner) { return Math.min(inner * .9f, 460) - PLATE_PAD * 2; }
+
+    private static int errorColour() { return Ui.mix(Ui.RED, Ui.TEXT, .3f); }
+
+    /** The turns a message holds, as they show in it ({@code plate}: open ones sit on their own plate, under a note). */
+    private List<Proc> procs(String key, Conversations.Message m, float width, String author, boolean plate) {
+        if (m.processes().isEmpty() || app.processView == GpuWorkspace.PROCESS_HIDDEN) return List.of();
+        List<Proc> out = new ArrayList<>();
+        for (AgentProcess.Run run : m.processes()) {
+            if (run.running()) continue;
+            boolean open = runOpen.getOrDefault(run.id, app.processView == GpuWorkspace.PROCESS_EXPANDED);
+            Timeline t = open ? timeline(key, run, width, m.text()) : null;
+            float h = DISC + (t == null ? 0 : plate ? t.height() + PLATE_PAD * 2 + 4 : t.height() + 8);
+            out.add(new Proc(run, open, processLabel(run, author), stepsLabel(run), h, t, plate));
+        }
+        return out;
+    }
+
+    private static float procsHeight(List<Proc> procs) {
+        float h = 0;
+        for (Proc p : procs) h += p.height();
+        return h;
+    }
+
+    private float disclosureWidth(Proc p) {
+        GpuContext gpu = app.gpu;
+        return 18 + gpu.textWidth(p.label(), 11.5f, GpuContext.MEDIUM) + 12 + gpu.textWidth(p.count(), 11.5f, GpuContext.REGULAR);
+    }
+
+    /** "Worked for 1m 12s", or "Planner worked for 40s" when the turn isn't the message author's. */
+    private String processLabel(AgentProcess.Run run, String author) {
+        String time = AgentProcess.duration(run.seconds(System.currentTimeMillis()));
+        String verb = switch (run.status) {
+            case FAILED -> "failed after ";
+            case STOPPED -> "stopped after ";
+            case HANDED_OFF -> "handed off after ";
+            default -> "worked for ";
+        };
+        if (author != null && author.equals(run.agent)) return Character.toUpperCase(verb.charAt(0)) + verb.substring(1) + time;
+        return authorName(run.agent) + " " + verb + time;
+    }
+
+    private static String stepsLabel(AgentProcess.Run run) {
+        int n = run.total();
+        return n == 0 ? "no steps" : n + (n == 1 ? " step" : " steps");
+    }
+
+    /** Opens or closes a turn's steps by id (the smoke render). */
+    void openProcess(String runId, boolean open) { runOpen.put(runId, open); }
+
+    /** Opens one step of a turn (the smoke render). */
+    void openStep(String runId, int step) { openSteps.computeIfAbsent(runId, k -> new HashSet<>()).add(step); }
+
+    private void toggleRun(String key, AgentProcess.Run run, boolean open) {
+        runOpen.put(run.id, !open);
+        view(key).follow = false; // what you're reading stays where it is
+    }
+
+    private void toggleStep(String key, AgentProcess.Run run, int step) {
+        Set<Integer> open = openSteps.computeIfAbsent(run.id, k -> new HashSet<>());
+        if (!open.remove(step)) open.add(step);
+        view(key).follow = false;
+    }
+
+    /** Draws a message's disclosures (and the steps of open ones); returns the y under them. */
+    private float drawProcs(List<Proc> procs, String id, String key, float x, float y, float w, boolean centred) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        for (int i = 0; i < procs.size(); i++) {
+            Proc p = procs.get(i);
+            String rid = id + "." + i;
+            float cw = gpu.textWidth(p.count(), 11.5f, GpuContext.REGULAR);
+            String label = gpu.ellipsize(p.label(), Math.max(40, w - 18 - 12 - cw), 11.5f, GpuContext.MEDIUM);
+            float lw = gpu.textWidth(label, 11.5f, GpuContext.MEDIUM), full = 18 + lw + 12 + cw;
+            float dx = centred ? x + (w - full) / 2 : x;
+            ui.region(rid, dx - 4, y, full + 8, DISC, Ui.CURSOR_HAND, () -> toggleRun(key, p.run(), p.open()));
+            ui.tooltip(rid, p.open() ? "Hide what " + authorName(p.run().agent) + " did" : "Show what " + authorName(p.run().agent) + " did");
+            float hoverT = ui.ease("hover." + rid, ui.hover(rid));
+            int colour = Ui.mix(Ui.TEXT_3, Ui.TEXT_2, hoverT);
+            int labelColour = p.run().status == AgentProcess.Status.FAILED ? Ui.mix(errorColour(), colour, .35f) : colour;
+            app.icons.draw(p.open() ? "ui/chevron-down" : "ui/chevron-right", dx, y + DISC / 2 - 6, 12, colour);
+            gpu.textMid(label, dx + 18, y + DISC / 2, 11.5f, labelColour, GpuContext.MEDIUM);
+            gpu.textMid(p.count(), dx + 18 + lw + 12, y + DISC / 2, 11.5f, Ui.TEXT_3, GpuContext.REGULAR);
+            y += DISC;
+            if (p.open() && p.timeline() != null) {
+                if (p.plate()) {
+                    Render2D.fillRound(gpu, x - PLATE_PAD, y + 2, w + PLATE_PAD * 2, p.timeline().height() + PLATE_PAD * 2, 11, PILL);
+                    drawTimeline(rid, key, p.run(), p.timeline(), x, y + 2 + PLATE_PAD, w);
+                    y += p.timeline().height() + PLATE_PAD * 2 + 4;
+                } else {
+                    drawTimeline(rid, key, p.run(), p.timeline(), x, y + 2, w);
+                    y += p.timeline().height() + 8;
+                }
+            }
+        }
+        return y;
+    }
+
+    /**
+     * A turn's steps laid out for {@code width}, cached until the turn, the opened steps or the width change. A last
+     * message step saying what the message under it says ({@code echo}) is left out.
+     */
+    private Timeline timeline(String key, AgentProcess.Run run, float width, String echo) {
+        Set<Integer> open = openSteps.getOrDefault(run.id, Set.of());
+        int openKey = open.hashCode();
+        Timeline cached = timelines.get(run.id);
+        if (cached != null && cached.rev() == run.rev && cached.openKey() == openKey && cached.loaded() == run.loaded() && Math.abs(cached.width() - width) < .5f) return cached;
+        if (!run.loaded() && loadTried.add(run.id)) app.loadProcessSteps(key, run);
+        float textW = Math.max(40, width - STEP_INDENT);
+        List<StepView> views = new ArrayList<>();
+        float height = 0;
+        int skip = run.loaded() && !run.steps.isEmpty() && echoes(run.steps.getLast(), echo) ? run.steps.size() - 1 : -1;
+        if (run.loaded()) for (AgentProcess.Step step : run.steps) {
+            if (step.index == skip) continue;
+            StepView v = stepView(step, open.contains(step.index), textW);
+            views.add(v);
+            height += v.height();
+        }
+        String note = !run.loaded() ? "The steps of this turn are no longer kept."
+                : run.dropped > 0 ? run.dropped + (run.dropped == 1 ? " more step wasn't kept." : " more steps weren't kept.")
+                : run.steps.isEmpty() ? "No steps were recorded." : null;
+        if (note != null) height += STEP_LINE + 2;
+        if (timelines.size() > 300) timelines.clear();
+        Timeline t = new Timeline(width, run.rev, openKey, run.loaded(), views, note, Math.max(0, height - (note == null && !views.isEmpty() ? STEP_GAP : 0)));
+        timelines.put(run.id, t);
+        return t;
+    }
+
+    /** Whether a message step is the start of {@code message} (the reply the turn ended with). */
+    static boolean echoes(AgentProcess.Step step, String message) {
+        if (message == null || !step.kind.equals("message")) return false;
+        String a = normal(step.text != null ? step.text : step.title), b = normal(message);
+        int n = Math.min(60, Math.min(a.length(), b.length())) - 1;
+        return n >= 12 && a.regionMatches(0, b, 0, n);
+    }
+
+    private static String normal(String text) { return text.replace("**", "").replaceAll("\\s+", " ").strip(); }
+
+    private static String icon(String look) {
+        return switch (look) {
+            case "think" -> "ui/sparkles";
+            case "message" -> "ui/message-square";
+            case "read" -> "ui/file-text";
+            case "search" -> "ui/search";
+            case "web" -> "ui/globe";
+            case "edit" -> "ui/pencil";
+            case "command" -> "ui/square-terminal";
+            case "task" -> "ui/network";
+            case "report" -> "ui/circle-check";
+            case "handoff" -> "ui/refresh-cw";
+            case "error" -> "ui/circle-alert";
+            default -> "ui/activity";
+        };
+    }
+
+    /** Lays out one step: thinking and messages as soft text, commands in mono with their output, errors in red, the rest as one line. */
+    private StepView stepView(AgentProcess.Step s, boolean open, float w) {
+        GpuContext gpu = app.gpu;
+        String look = s.look();
+        List<Line> lines = new ArrayList<>();
+        String toggle = null;
+        int error = errorColour();
+        switch (look) {
+            case "think", "message" -> toggle = clampInto(lines, paragraphs(s.text != null ? s.text : s.title, w, 11.5f, GpuContext.REGULAR,
+                    look.equals("think") ? Ui.TEXT_3 : Ui.TEXT_2, STEP_LINE), open, 3);
+            case "command" -> {
+                List<Line> command = paragraphs(s.text != null ? s.text : s.title, w, 11, GpuContext.MONO, Ui.TEXT_2, MONO_LINE);
+                if (s.output != null) {
+                    lines.addAll(open || command.size() <= 2 ? command : command.subList(0, 2));
+                    toggle = open ? "Hide output" : "Show output";
+                } else {
+                    toggle = clampInto(lines, command, open, 2);
+                }
+                if (s.exit != null && s.exit != 0 && !s.title.contains("(exit ")) lines.add(new Line("exit " + s.exit, GpuContext.MEDIUM, 10.5f, error, 15));
+                if (open && s.output != null) {
+                    lines.add(new Line("", GpuContext.REGULAR, 10.5f, Ui.TEXT_3, 3));
+                    lines.addAll(paragraphs(lastLines(s.output, 60), w, 10.5f, GpuContext.MONO, Ui.TEXT_3, OUTPUT_LINE));
+                }
+            }
+            case "error" -> toggle = clampInto(lines, paragraphs(s.text != null ? s.text : s.title, w, 11.5f, GpuContext.REGULAR, error, STEP_LINE), open, 4);
+            case "task" -> {
+                lines.add(new Line(gpu.ellipsize(s.title, w, 11.5f, GpuContext.REGULAR), GpuContext.REGULAR, 11.5f, Ui.TEXT_2, STEP_LINE));
+                if (s.text != null) {
+                    if (open) lines.addAll(paragraphs(s.text, w, 11.5f, GpuContext.REGULAR, Ui.TEXT_3, STEP_LINE));
+                    toggle = open ? "Hide the brief" : "Show the brief";
+                }
+            }
+            default -> {
+                lines.add(new Line(gpu.ellipsize(s.title, w, 11.5f, GpuContext.REGULAR), GpuContext.REGULAR, 11.5f, Ui.TEXT_2, STEP_LINE));
+                if (s.output != null) {
+                    if (open) lines.addAll(paragraphs(lastLines(s.output, 40), w, 10.5f, GpuContext.MONO, Ui.TEXT_3, OUTPUT_LINE));
+                    toggle = open ? "Hide results" : "Show results";
+                }
+            }
+        }
+        float height = STEP_GAP + (toggle == null ? 0 : TOGGLE);
+        for (Line l : lines) height += l.height();
+        int iconColour = look.equals("error") || s.failed ? error : Ui.TEXT_3;
+        return new StepView(s, icon(look), iconColour, lines, toggle, height);
+    }
+
+    /** Adds {@code all} to {@code into}, only the first {@code keep} lines unless open; returns the toggle's label, or null. */
+    private static String clampInto(List<Line> into, List<Line> all, boolean open, int keep) {
+        if (all.size() <= keep) { into.addAll(all); return null; }
+        into.addAll(open ? all : all.subList(0, keep));
+        int more = all.size() - keep;
+        return open ? "Show less" : "Show " + more + (more == 1 ? " more line" : " more lines");
+    }
+
+    /** Wrapped text: paragraphs keep their breaks, a blank line becomes a small gap, markdown bold markers go. */
+    private List<Line> paragraphs(String text, float w, float size, int face, int colour, float lineH) {
+        List<Line> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String raw : text.strip().split("\n", -1)) {
+            String line = raw.replace("\t", "    ").replace("**", "").stripTrailing();
+            if (line.isBlank()) {
+                if (!out.isEmpty() && !out.getLast().text().isEmpty()) out.add(new Line("", face, size, colour, 6));
+                continue;
+            }
+            for (String part : app.gpu.wrap(line, w, size, face)) out.add(new Line(part, face, size, colour, lineH));
+            if (out.size() > 400) break;
+        }
+        while (!out.isEmpty() && out.getLast().text().isEmpty()) out.removeLast();
+        return out;
+    }
+
+    private static String lastLines(String text, int n) {
+        String[] lines = text.stripTrailing().split("\n", -1);
+        if (lines.length <= n) return text.stripTrailing();
+        return "…\n" + String.join("\n", Arrays.copyOfRange(lines, lines.length - n, lines.length));
+    }
+
+    private void drawTimeline(String id, String key, AgentProcess.Run run, Timeline t, float x, float y, float w) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        float sy = y;
+        for (StepView v : t.steps()) {
+            if (sy > viewBottom + 20) return;
+            if (sy + v.height() < viewTop - 20) { sy += v.height(); continue; }
+            AgentProcess.Step s = v.step();
+            float first = v.lines().isEmpty() ? STEP_LINE : v.lines().getFirst().height();
+            app.icons.draw(v.icon(), x, sy + first / 2 - 6.5f, 13, v.iconColour());
+            String sid = id + ".s" + s.index;
+            boolean file = s.path != null && !s.path.isBlank() && !s.kind.equals("think") && !s.kind.equals("message");
+            float hoverT = 0;
+            if (file) {
+                ui.region(sid, x, sy, w, first, Ui.CURSOR_HAND, () -> app.live.openActivityPath(s.path));
+                ui.tooltip(sid, "Open " + s.path);
+                hoverT = ui.ease("hover." + sid, ui.hover(sid));
+            }
+            float ly = sy;
+            for (int i = 0; i < v.lines().size(); i++) {
+                Line l = v.lines().get(i);
+                if (!l.text().isEmpty()) gpu.textMid(l.text(), x + STEP_INDENT, ly + l.height() / 2, l.size(), i == 0 && file ? Ui.mix(l.colour(), Ui.TEXT, hoverT) : l.colour(), l.face());
+                ly += l.height();
+            }
+            if (v.toggle() != null) {
+                String tid = sid + ".more";
+                float tw = gpu.textWidth(v.toggle(), 11, GpuContext.MEDIUM);
+                ui.region(tid, x + STEP_INDENT - 4, ly, tw + 8, TOGGLE, Ui.CURSOR_HAND, () -> toggleStep(key, run, s.index));
+                float th = ui.ease("hover." + tid, ui.hover(tid));
+                gpu.textMid(v.toggle(), x + STEP_INDENT, ly + TOGGLE / 2, 11, Ui.mix(Ui.TEXT_3, Ui.TEXT_2, th), GpuContext.MEDIUM);
+            }
+            sy += v.height();
+        }
+        if (t.note() != null) gpu.textMid(gpu.ellipsize(t.note(), w - STEP_INDENT, 11, GpuContext.REGULAR), x + STEP_INDENT, sy + STEP_LINE / 2, 11, Ui.TEXT_3, GpuContext.REGULAR);
+    }
+
+    /**
+     * A turn still running: what the agent is doing now in a slow shimmer, how long it has worked, and its latest steps
+     * (all of them once clicked open).
+     */
+    private void drawLive(Item it, String key, float x, float y, boolean groupChat) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        AgentProcess.Run run = it.live();
+        float bx = x + PAD + (groupChat ? AVATAR + 8 : 0) + TAIL, bw = it.w(), bh = it.h();
+        boolean open = runOpen.getOrDefault(run.id, false);
+        String id = "chat.live." + run.id;
+        ui.region(id, bx, y, bw, bh, Ui.CURSOR_HAND, () -> toggleRun(key, run, open));
+        ui.tooltip(id, open ? "Show only the latest steps" : "Show every step so far");
+        float hoverT = ui.ease("hover." + id, ui.hover(id));
+        int plate = GpuContext.lightTheme() ? 0xff161616 : IN;
+        Render2D.fillRound(gpu, bx, y, bw, bh, RADIUS, Ui.mix(plate, GpuContext.lightTheme() ? 0xff1c1c1c : 0xff262626, hoverT * .6f));
+        if (groupChat) avatarFor(run.agent, x + PAD + AVATAR / 2, y + bh - AVATAR / 2, AVATAR);
+
+        float ty = y + BY;
+        if (it.header() != null) {
+            gpu.textMid(gpu.ellipsize(it.header(), bw - BX * 2, 12, GpuContext.MEDIUM), bx + BX, ty + NAME_LINE / 2 - 1, 12, Ui.TEXT_2, GpuContext.MEDIUM);
+            ty += NAME_LINE;
+        }
+        long seconds = run.seconds(System.currentTimeMillis());
+        String elapsed = seconds / 60 + ":" + String.format(Locale.ROOT, "%02d", seconds % 60);
+        float ew = gpu.textWidth(elapsed, TIME_SIZE, GpuContext.REGULAR);
+        String doing = app.doing(run.agent);
+        if (doing == null || doing.isBlank()) doing = run.label.isBlank() ? "Working" : run.label;
+        shimmer(gpu.ellipsize(doing, bw - BX * 2 - ew - 12, 12.5f, GpuContext.REGULAR), bx + BX, ty + LIVE_LINE / 2, 12.5f);
+        gpu.textMid(elapsed, bx + bw - BX - ew, ty + LIVE_LINE / 2, TIME_SIZE, Ui.TEXT_3, GpuContext.REGULAR);
+        ty += LIVE_LINE;
+        if (open) {
+            drawTimeline(id, key, run, timeline(key, run, bw - BX * 2, null), bx + BX, ty + 2, bw - BX * 2);
+        } else if (run.steps != null) {
+            for (int i = Math.max(0, run.steps.size() - RECENT); i < run.steps.size(); i++) {
+                AgentProcess.Step s = run.steps.get(i);
+                String look = s.look();
+                app.icons.draw(icon(look), bx + BX, ty + LIVE_ROW / 2 - 6, 12, look.equals("error") || s.failed ? errorColour() : Ui.TEXT_3);
+                String title = look.equals("think") || look.equals("message") ? oneLine(s.text != null ? s.text : s.title) : s.title;
+                gpu.textMid(gpu.ellipsize(title, bw - BX * 2 - 18, 11.5f, look.equals("command") ? GpuContext.MONO : GpuContext.REGULAR), bx + BX + 18, ty + LIVE_ROW / 2,
+                        look.equals("command") ? 11 : 11.5f, Ui.TEXT_3, look.equals("command") ? GpuContext.MONO : GpuContext.REGULAR);
+                ty += LIVE_ROW;
+            }
+        }
+        // The shimmer and the clock need frames while this shows: a gentle rate, or once a second with reduced motion.
+        ui.wake(ui.instant ? Math.floor(ui.time) + 1 : ui.time + 1 / 24.0);
+    }
+
+    /** Text with a soft highlight sweeping across it; plain with reduced motion. */
+    private void shimmer(String text, float x, float cy, float size) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        if (ui.instant || text.isEmpty()) {
+            gpu.textMid(text, x, cy, size, Ui.TEXT_2, GpuContext.REGULAR);
+            return;
+        }
+        float width = gpu.textWidth(text, size, GpuContext.REGULAR), band = 70, period = 2.2f;
+        float phase = (float) ((ui.time % period) / period) * (width + band * 2) - band;
+        int i = 0;
+        while (i < text.length()) {
+            int next = text.offsetByCodePoints(i, 1);
+            float left = gpu.textWidth(text.substring(0, i), size, GpuContext.REGULAR), right = gpu.textWidth(text.substring(0, next), size, GpuContext.REGULAR);
+            float d = Math.abs((left + right) / 2 - phase) / band, k = Math.max(0, 1 - d);
+            k = k * k * (3 - 2 * k);
+            gpu.textMid(text.substring(i, next), x + left, cy, size, Ui.mix(Ui.TEXT_3, Ui.TEXT, .35f + .65f * k), GpuContext.REGULAR);
+            i = next;
         }
     }
 
@@ -1247,18 +1633,20 @@ final class ChatPanel {
 
         float bs = 28, bx = x + w - bs - 8, by = y + h - bs - 8;
         ui.iconButton("chat.attach", "paperclip", x + 6, by, bs, 16, "Attach a file, a screenshot or a web page", () -> attachMenu(key, x + 6, by));
-        boolean busy = app.execution != null && app.execution.busy();
-        if (busy) {
-            ui.region("chat.stop", bx, by, bs, bs, Ui.CURSOR_HAND, () -> app.execution.stop());
+        // Stop sits beside Send while something works in this chat; sending stays possible (follow-ups wait their turn).
+        if (app.execution != null && app.execution.chatBusy(key)) {
+            float sx = bx - bs - 6;
+            ui.region("chat.stop", sx, by, bs, bs, Ui.CURSOR_HAND, () -> app.execution.stopChat(key));
             float hoverT = ui.ease("hover.chat.stop", ui.hover("chat.stop"));
             float pressT = ui.ease("press.chat.stop", ui.held("chat.stop") ? 1 : 0, 30);
             gpu.pushTransform();
-            gpu.scaleAbout(bx + bs / 2, by + bs / 2, 1 - pressT * .08f);
-            Render2D.fillRound(gpu, bx, by, bs, bs, 8, Ui.mix(0xff2e2e2e, 0xff383838, hoverT));
-            Render2D.fillRound(gpu, bx + bs / 2 - 4.5f, by + bs / 2 - 4.5f, 9, 9, 2, Ui.TEXT);
+            gpu.scaleAbout(sx + bs / 2, by + bs / 2, 1 - pressT * .08f);
+            Render2D.fillRound(gpu, sx, by, bs, bs, 8, Ui.mix(0xff2e2e2e, 0xff383838, hoverT));
+            Render2D.fillRound(gpu, sx + bs / 2 - 4.5f, by + bs / 2 - 4.5f, 9, 9, 2, Ui.TEXT);
             gpu.popTransform();
-            ui.tooltip("chat.stop", "Stop the run");
-        } else {
+            ui.tooltip("chat.stop", "Stop what's running in this chat");
+        }
+        {
             boolean enabled = !thread.draft.isBlank() || !thread.pending.isEmpty();
             ui.region("chat.send", bx, by, bs, bs, enabled ? Ui.CURSOR_HAND : Ui.CURSOR_ARROW, () -> {
                 send();

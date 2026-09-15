@@ -16,6 +16,8 @@ final class ProjectPanel {
     private Path selectedFile;
     private String branch, error;
     private double lastRefresh;
+    /** A row to scroll into view on the next draw (see reveal). */
+    private Path revealing;
 
     ProjectPanel(GpuWorkspace app) { this.app = app; }
 
@@ -71,6 +73,19 @@ final class ProjectPanel {
 
     void scroll(double dy) { target -= (float) dy * ROW * 2.5f; }
 
+    /** Opens the folders down to {@code path} (a file or folder in the project, folders open too), selects its row and scrolls to it. */
+    void reveal(Path path) {
+        if (path == null) return;
+        Path root = Path.of(app.repo).toAbsolutePath().normalize(), target = path.toAbsolutePath().normalize();
+        if (!target.startsWith(root)) return;
+        double now = app.ui == null ? 0 : app.ui.time;
+        for (Path p = Files.isDirectory(target) ? target : target.getParent(); p != null && p.startsWith(root) && !p.equals(root); p = p.getParent())
+            if (expanded.add(p)) expandedAt.put(p, now);
+        selectedFile = target.equals(root) ? null : target;
+        refresh();
+        revealing = target;
+    }
+
     private static String fileIcon(Row row, boolean open) {
         if (row.dir()) return open ? "ui/folder-open" : "ui/folder";
         String name = row.name().toLowerCase(Locale.ROOT);
@@ -118,6 +133,12 @@ final class ProjectPanel {
 
         float viewH = y + h - listY - 6;
         float maxScroll = Math.max(0, rows.size() * ROW - viewH);
+        if (revealing != null) {
+            int index = -1;
+            for (int i = 0; i < rows.size(); i++) if (rows.get(i).path().equals(revealing)) { index = i; break; }
+            target = index < 0 ? 0 : index * ROW - viewH / 2 + ROW / 2;
+            revealing = null;
+        }
         target = Ui.clamp(target, 0, maxScroll);
         float k = ui.instant ? 1 : 1 - (float) Math.exp(-18 * ui.dt);
         scroll += (target - scroll) * k;

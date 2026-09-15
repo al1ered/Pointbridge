@@ -22,7 +22,8 @@ final class Providers {
     static final List<Provider> ALL = List.of(
             new Provider("claude", "Claude Code", "Claude", "claude", "Default (e.g. opus, sonnet)",
                     List.of(DEFAULT, new Choice("Fable", "fable"), new Choice("Opus", "opus"), new Choice("Sonnet", "sonnet"), new Choice("Haiku", "haiku")),
-                    List.of(DEFAULT, new Choice("Low", "low"), new Choice("Medium", "medium"), new Choice("High", "high"), new Choice("XHigh", "xhigh"), new Choice("Max", "max"))),
+                    // "ultracode" isn't in claude --help but --effort accepts it: xhigh plus workflows that fan out to many agents.
+                    List.of(DEFAULT, new Choice("Low", "low"), new Choice("Medium", "medium"), new Choice("High", "high"), new Choice("XHigh", "xhigh"), new Choice("Max", "max"), new Choice("Ultracode", "ultracode"))),
             new Provider("codex", "Codex", "Codex", "openai", "Default model",
                     List.of(DEFAULT, new Choice("GPT-6 Astra", "gpt-6-astra"), new Choice("GPT-5.6 Sol", "gpt-5.6-sol"), new Choice("GPT-5.6 Terra", "gpt-5.6-terra"),
                             new Choice("GPT-5.6 Luna", "gpt-5.6-luna"), new Choice("GPT-5.5", "gpt-5.5")),

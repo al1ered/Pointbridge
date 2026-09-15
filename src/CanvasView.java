@@ -916,6 +916,25 @@ final class CanvasView {
         gpu.fill(cx, by + 8, cx + 1 / gpu.pixelScale(), by + bh - 8, 0xff333333);
         cx += 5;
         ui.iconButton("zoom.fit", "maximize", cx, by + 2, 26, 14, "Fit team\tF", () -> fit(true));
+        drawTemplateHint(by, bh);
+    }
+
+    /** A project still on the starter team, with templates saved: offer to start from one, across from the zoom controls. */
+    private void drawTemplateHint(float by, float bh) {
+        if (app.busy || !TeamTemplates.isStarterTeam(app.agents) || app.templates.list().isEmpty()) return;
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        String label = "Start from a template";
+        float pw = 12 + 14 + 8 + gpu.textWidth(label, 12, GpuContext.MEDIUM) + 14, px = x + 10;
+        if (px + pw > x + w - 180) return; // no room beside the zoom controls
+        String id = "canvas.templates";
+        ui.region(id, px, by, pw, bh, Ui.CURSOR_HAND, app::openTeamTemplates);
+        float hoverT = ui.ease("hover." + id, ui.hover(id));
+        Render2D.fillRound(gpu, px, by, pw, bh, 8, Ui.mix(0xff1b1b1b, 0xff262626, hoverT));
+        int colour = Ui.mix(Ui.TEXT_2, Ui.TEXT, hoverT);
+        app.icons.draw("ui/layout-template", px + 12, by + bh / 2 - 7, 14, colour);
+        gpu.textMid(label, px + 12 + 14 + 8, by + bh / 2, 12, colour, GpuContext.MEDIUM);
+        ui.tooltip(id, "Replace the starter team with a saved layout");
     }
 
     private void updateCursor() {
@@ -1346,8 +1365,13 @@ final class CanvasView {
     }
 
     void addAgentAtCenter() {
-        float cx = w > 0 ? (w / 2 - panX) / zoom : 0, cy = h > 0 ? (h / 2 - panY) / zoom : 0;
-        app.addAgent(new Point2D.Float(cx, cy + 40), null);
+        Point2D.Float c = viewCenter();
+        app.addAgent(new Point2D.Float(c.x, c.y + 40), null);
+    }
+
+    /** The world point in the middle of the view (0, 0 before the first layout). */
+    Point2D.Float viewCenter() {
+        return new Point2D.Float(w > 0 ? (w / 2 - panX) / zoom : 0, h > 0 ? (h / 2 - panY) / zoom : 0);
     }
 
     /** Opens the context menu as if right-clicking the given world point (used by the smoke render). */
@@ -1382,6 +1406,8 @@ final class CanvasView {
             if (!app.selection.contains(agent)) { app.selection.clear(); app.selection.add(agent); }
             items.add(Overlays.Item.of("message-square", "Chat with " + a.name(), () -> app.openChat(Conversations.agentKey(agent))));
             items.add(Overlays.Item.of("pencil", "Edit agent…\tE", () -> app.overlays.agentEditor(agent)));
+            if (app.execution != null && app.execution.agentBusy(agent))
+                items.add(Overlays.Item.of("square", "Stop " + a.name() + "'s turn", () -> app.execution.stopAgent(agent)));
             if (home != null) {
                 String alone = home.members.size() == 1 ? a.name() + " is the only agent in “" + home.name + "”, so it leads it" : null;
                 items.add(Overlays.Item.toggle("crown", "Team lead", () -> agent.equals(layout.lead(home)), () -> app.setTeamLead(agent, !agent.equals(layout.lead(home))), alone));
@@ -1423,6 +1449,9 @@ final class CanvasView {
                 if (clipboardHasAgents()) items.add(Overlays.Item.of("clipboard-paste", "Paste agents here\tCtrl V", () -> app.pasteAgents(m, null)));
                 if (!app.selection.isEmpty()) items.add(Overlays.Item.of("layers", "Group selection into bubble…\tG", app::groupSelection));
                 items.add(Overlays.Item.of("maximize", "Fit team\tF", () -> fit(true)));
+                items.add(Overlays.Item.divider());
+                items.add(Overlays.Item.of("bookmark-plus", "Save layout as template…", app::saveTeamTemplate));
+                items.add(Overlays.Item.of("layout-template", "Templates…", app::openTeamTemplates));
             }
         }
         BubbleLayout.Bubble expand = agent != null ? layout.groupOf(agent) : bubbleAt(m) == null ? null : bubbleAt(m).bubble;

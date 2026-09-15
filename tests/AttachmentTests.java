@@ -327,7 +327,7 @@ public class AttachmentTests {
         AgentBackend.Turn workTurn = backend.turns.stream().filter(t -> t.purpose() == AgentBackend.Purpose.WORK).findFirst().orElseThrow();
         check(workTurn.prompt().contains(store.path(photo).toString()) && workTurn.images().equals(List.of(store.path(photo))), "the worker is given the job's file");
         var up = team.thread("bubble:b1").stream().filter(m -> m.author().equals("bubble:b2")).findFirst().orElseThrow();
-        check(up.text().equals("UI matched it.") && up.attachments().equals(work.attachments()), "the bubble's report passes the same file up (no copy): " + up);
+        check(up.text().equals("Done.") && up.attachments().equals(work.attachments()), "a one-job bubble passes its worker's report and file up as they are (no copy): " + up);
         Attachments.deleteTree(project);
     }
 

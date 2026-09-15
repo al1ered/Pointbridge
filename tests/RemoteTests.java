@@ -34,15 +34,21 @@ public class RemoteTests {
         final List<String> sent = new CopyOnWriteArrayList<>();
         final Thread uiThread;
         final String base;
+        final Set<String> busyAgents = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
         Rig() throws Exception {
             app.overlays = new Overlays(app);
             app.execution = new Execution() {
                 boolean busy;
-                public boolean busy() { return busy; }
+                public boolean busy() { return busy || !busyAgents.isEmpty(); }
                 public void sendToBubble(String bubbleId, String text) { sent.add("bubble:" + bubbleId + "=" + text); app.conversations.post(Conversations.bubbleKey(bubbleId), "user", text, Conversations.Kind.TEXT, 0); }
                 public void sendToAgent(String agentId, String text) { sent.add("agent:" + agentId + "=" + text); app.conversations.post(Conversations.agentKey(agentId), "user", text, Conversations.Kind.TEXT, 0); }
-                public void stop() { busy = false; }
+                public void stop() { busy = false; sent.add("stop"); }
+                public boolean agentBusy(String agentId) { return busyAgents.contains(agentId); }
+                public List<JobInfo> jobs() { return busyAgents.isEmpty() ? List.of() : List.of(new JobInfo("j7", "agent:" + busyAgents.iterator().next(), "Tidy up", false, 5, List.copyOf(busyAgents), List.of())); }
+                public void stopAgent(String agentId) { sent.add("stop agent " + agentId); }
+                public boolean stopJob(String id) { sent.add("stop job " + id); return id.equals("j7"); }
+                public void stopChat(String key) { sent.add("stop chat " + key); }
             };
             server = new RemoteServer(app, null, new RemoteServer.Options(false, true, false, TOKEN, 0, null, null));
             app.remote = server;
@@ -488,11 +494,25 @@ public class RemoteTests {
         check(Boolean.TRUE.equals(send.get("ok")) && rig.sent.contains("bubble:b1=Ship it"), "chat send reaches the runner: " + rig.sent);
         check(Boolean.FALSE.equals(rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:ghost\",\"text\":\"hi\"}")).get("ok")), "missing chat refused");
 
-        // During a run: team edits are refused with the desktop's own warning, and so is sending.
-        rig.ui(() -> { rig.app.busy = true; return null; });
-        var refused = rig.json(rig.post("/v1/bubble/rename", "{\"id\":\"b1\",\"name\":\"Nope\"}"));
-        check(Boolean.FALSE.equals(refused.get("ok")) && String.valueOf(refused.get("error")).startsWith("Wait for the run"), "busy rename refused: " + refused);
-        rig.ui(() -> { rig.app.busy = false; return null; });
+        // While agents work: team edits and sending go on; only a working agent can't be changed, and a message to it waits.
+        rig.ui(() -> { rig.app.busy = true; rig.busyAgents.add("ui"); return null; });
+        var renamed = rig.json(rig.post("/v1/bubble/rename", "{\"id\":\"b1\",\"name\":\"Still Management\"}"));
+        check(Boolean.TRUE.equals(renamed.get("ok")), "renaming during a run: " + renamed);
+        rig.json(rig.post("/v1/bubble/rename", "{\"id\":\"b1\",\"name\":\"Management\"}"));
+        var busyEdit = rig.json(rig.post("/v1/agent/update", "{\"id\":\"ui\",\"name\":\"UI lead\",\"provider\":\"claude\"}"));
+        check(Boolean.FALSE.equals(busyEdit.get("ok")) && String.valueOf(busyEdit.get("error")).contains("is working"), "a working agent can't be edited: " + busyEdit);
+        var waits = rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:ui\",\"text\":\"and this\"}"));
+        check(Boolean.TRUE.equals(waits.get("ok")) && Boolean.TRUE.equals(Json.at(waits, "data", "queued")) && rig.sent.contains("agent:ui=and this"), "a follow-up to a working agent is sent and waits: " + waits);
+        var free = rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:core\",\"text\":\"meanwhile\"}"));
+        check(Boolean.FALSE.equals(Json.at(free, "data", "queued")), "a free agent starts at once: " + free);
+        Map<String, Object> during = rig.json(rig.get("/v1/state"));
+        check("j7".equals(Json.str(during, "run", "jobs", 0, "id")) && "ui".equals(Json.str(during, "run", "jobs", 0, "working", 0)) && "Tidy up".equals(Json.str(during, "run", "jobs", 0, "title")), "the snapshot lists jobs: " + Json.at(during, "run"));
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\"}")).get("ok")) && rig.sent.contains("stop agent ui"), "stop one agent");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\"}")).get("ok")) && rig.sent.contains("stop job j7")
+                && Boolean.FALSE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j9\"}")).get("ok")), "stop one job");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\"}")).get("ok")) && rig.sent.contains("stop chat bubble:b1"), "stop what works in a chat");
+        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{}")).get("ok")) && rig.sent.contains("stop"), "stop everything");
+        rig.ui(() -> { rig.app.busy = false; rig.busyAgents.clear(); return null; });
     }
 
     static void events(Rig rig) throws Exception {

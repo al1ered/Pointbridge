@@ -7,18 +7,26 @@ import java.util.*;
 /**
  * Chat threads: one direct thread per agent ("agent:&lt;id&gt;") and one group chat per bubble
  * ("bubble:&lt;id&gt;"). Authors are "user", "system", an agent id, or "bubble:&lt;id&gt;" for a job
- * handed down from another bubble. Threads persist as JSON lines in the project workspace's chats folder.
+ * handed down from another bubble. Threads persist as JSON lines in the project workspace's chats folder; the steps of
+ * the agent turns messages hold are saved beside them (see {@link AgentProcess}).
  */
 final class Conversations {
     enum Kind { TEXT, TASK, REPORT, SYSTEM }
 
-    /** A chat message; {@code attachments} are files in the attachment store (see {@link Attachments}), usually none. */
-    record Message(String author, String text, Kind kind, long at, double born, List<Attachments.Attachment> attachments) {
+    /**
+     * A chat message; {@code attachments} are files in the attachment store (see {@link Attachments}), usually none.
+     * {@code processes} are the agent turns it came out of (the author's turn for a reply or report; the lead's planning
+     * turns for an assignment note; the failed turn for a failure note), usually one or none.
+     */
+    record Message(String author, String text, Kind kind, long at, double born, List<Attachments.Attachment> attachments, List<AgentProcess.Run> processes) {
         Message {
             attachments = attachments == null ? List.of() : List.copyOf(attachments);
+            processes = processes == null ? List.of() : List.copyOf(processes);
         }
 
-        Message(String author, String text, Kind kind, long at, double born) { this(author, text, kind, at, born, List.of()); }
+        Message(String author, String text, Kind kind, long at, double born, List<Attachments.Attachment> attachments) { this(author, text, kind, at, born, attachments, List.of()); }
+
+        Message(String author, String text, Kind kind, long at, double born) { this(author, text, kind, at, born, List.of(), List.of()); }
     }
 
     static final class Thread {
@@ -57,7 +65,11 @@ final class Conversations {
     Message post(String key, String author, String text, Kind kind, double born) { return post(key, author, text, kind, born, List.of()); }
 
     Message post(String key, String author, String text, Kind kind, double born, List<Attachments.Attachment> attachments) {
-        Message message = new Message(author, text, kind, System.currentTimeMillis(), born, attachments);
+        return post(key, author, text, kind, born, attachments, List.of());
+    }
+
+    Message post(String key, String author, String text, Kind kind, double born, List<Attachments.Attachment> attachments, List<AgentProcess.Run> processes) {
+        Message message = new Message(author, text, kind, System.currentTimeMillis(), born, attachments, processes);
         Thread thread = thread(key);
         thread.messages.add(message);
         while (thread.messages.size() > 2000) thread.messages.removeFirst();
@@ -101,10 +113,12 @@ final class Conversations {
             try (Writer w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
                 for (Message m : thread.messages) {
                     w.write("{\"author\":" + quote(m.author()) + ",\"kind\":" + quote(m.kind().name()) + ",\"at\":" + m.at() + ",\"text\":" + quote(m.text())
-                            + (m.attachments().isEmpty() ? "" : ",\"attachments\":" + attachmentsJson(m.attachments())) + "}\n");
+                            + (m.attachments().isEmpty() ? "" : ",\"attachments\":" + attachmentsJson(m.attachments()))
+                            + (m.processes().isEmpty() ? "" : ",\"processes\":" + processesJson(m.processes())) + "}\n");
                 }
             }
         }
+        AgentProcess.save(dir, threads);
         Files.writeString(dir.resolve("tabs.txt"), String.join("\n", open) + "\n" + (active == null ? "" : "active=" + active));
     }
 
@@ -121,7 +135,9 @@ final class Conversations {
                         long at = Long.parseLong(line.replaceAll(".*\"at\":(\\d+).*", "$1"));
                         // Lines saved before attachments existed have no such field.
                         List<Attachments.Attachment> attached = line.contains("\"attachments\":") ? attachments(Json.list(Json.parse(line), "attachments")) : List.of();
-                        thread.messages.add(new Message(author, text, Kind.valueOf(kind), at, -10, attached));
+                        // Lines saved before agent processes existed have none either.
+                        List<AgentProcess.Run> runs = line.contains("\"processes\":") ? processes(Json.list(Json.parse(line), "processes"), fileName(key)) : List.of();
+                        thread.messages.add(new Message(author, text, Kind.valueOf(kind), at, -10, attached, runs));
                     } catch (RuntimeException ignored) {
                         // Skip a damaged line rather than losing the whole thread.
                     }
@@ -162,6 +178,29 @@ final class Conversations {
             String type = Json.strOr(o, "application/octet-stream", "type");
             out.add(new Attachments.Attachment(id, Attachments.sanitize(Json.strOr(o, "file", "name")), type, Json.strOr(o, Attachments.kindOf(type), "kind"),
                     size == null ? 0 : size.longValue(), w == null ? 0 : w.intValue(), h == null ? 0 : h.intValue()));
+        }
+        return out;
+    }
+
+    /** Process summaries (no steps), as REMOTE.md describes them. */
+    static String processesJson(List<AgentProcess.Run> runs) {
+        StringBuilder b = new StringBuilder("[");
+        for (int i = 0; i < runs.size(); i++) {
+            if (i > 0) b.append(',');
+            runs.get(i).summary(b);
+        }
+        return b.append(']').toString();
+    }
+
+    /** Saved process summaries; their steps stay on disk until opened. */
+    static List<AgentProcess.Run> processes(List<Object> list, String storedIn) {
+        if (list == null) return List.of();
+        List<AgentProcess.Run> out = new ArrayList<>();
+        for (Object o : list) {
+            AgentProcess.Run r = AgentProcess.Run.fromSummary(o);
+            if (r == null) continue;
+            r.storedIn = storedIn;
+            out.add(r);
         }
         return out;
     }

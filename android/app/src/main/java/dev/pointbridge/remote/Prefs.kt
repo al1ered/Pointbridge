@@ -27,6 +27,16 @@ class Prefs(context: Context) {
     private val _wrapCode = MutableStateFlow(sp.getBoolean("wrapCode", false))
     val wrapCode: StateFlow<Boolean> = _wrapCode.asStateFlow()
 
+    /** The terminal's font size in sp (pinch to change). */
+    private val _termSize = MutableStateFlow(sp.getFloat("termSize", 11f))
+    val termSize: StateFlow<Float> = _termSize.asStateFlow()
+
+    /** The screen stream's frame rate and quality preset (REMOTE.md, Screen). */
+    private val _screenFps = MutableStateFlow(sp.getInt("screenFps", 30))
+    val screenFps: StateFlow<Int> = _screenFps.asStateFlow()
+    private val _screenQuality = MutableStateFlow(sp.getString("screenQuality", "medium") ?: "medium")
+    val screenQuality: StateFlow<String> = _screenQuality.asStateFlow()
+
     private val marks = MutableStateFlow(loadMarks())
     val readMarks: StateFlow<Map<String, Long>> = marks.asStateFlow()
 
@@ -35,6 +45,9 @@ class Prefs(context: Context) {
     fun setBackground(on: Boolean) { _background.value = on; sp.edit().putBoolean("background", on).apply() }
     fun setCodeSize(size: Float) { _codeSize.value = size; sp.edit().putFloat("codeSize", size).apply() }
     fun setWrapCode(on: Boolean) { _wrapCode.value = on; sp.edit().putBoolean("wrapCode", on).apply() }
+    fun setTermSize(size: Float) { _termSize.value = size; sp.edit().putFloat("termSize", size).apply() }
+    fun setScreenFps(fps: Int) { _screenFps.value = fps; sp.edit().putInt("screenFps", fps).apply() }
+    fun setScreenQuality(id: String) { _screenQuality.value = id; sp.edit().putString("screenQuality", id).apply() }
 
     /** Marks a chat read up to [seq]. */
     fun markRead(key: String, seq: Long) {

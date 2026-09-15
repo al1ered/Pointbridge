@@ -27,7 +27,7 @@ POST. Everything the phone changes goes through the same code paths as the deskt
 
 - JSON bodies and responses, UTF-8. Timestamps are epoch milliseconds.
 - Commands answer `200 {"ok":true,"message":"…"}` or `200 {"ok":false,"error":"…"}` when Pointbridge
-  refuses (for example, editing the team during a run). `message`/`error` is the toast the desktop
+  refuses (for example, editing an agent that is working). `message`/`error` is the toast the desktop
   showed for that action, if any. Malformed requests get `400 {"ok":false,"error":"…"}`.
 - `instance` is random per desktop launch. When it changes, the phone drops cached messages and
   sequence numbers.
@@ -47,7 +47,8 @@ The snapshot, the same object the `state` event carries:
 {
   "instance": "…",
   "project": {"name": "pointbridge", "path": "/home/…/pointbridge", "branch": "master"},
-  "run": {"busy": false, "status": "Ready", "startedAt": 0, "isolated": true},
+  "run": {"busy": false, "status": "Ready", "startedAt": 0, "isolated": true,
+          "jobs": [{"id": "j3", "key": "agent:ui", "title": "Round the panel corners", "team": false, "startedAt": 0, "working": ["ui"], "queued": []}]},
   "settings": {"theme": "pointbridge-dark", "backdrop": "gravity", "sounds": "normal",
                "reducedMotion": false, "isolateRuns": true, "discussionRounds": 1},
   "providers": [{"id": "claude", "label": "Claude Code", "icon": "claude", "modelHint": "Default (e.g. opus, sonnet)",
@@ -180,12 +181,12 @@ and reloads `/v1/state` on reconnect.
 
 | path | body | does |
 |---|---|---|
-| `/v1/chat/send` | `{"key","text","attachments"?:["id",…]}` | as the desktop composer: a bubble key requests that team; an agent key is a direct chat, or a request to its team when the row has `team` (a one-member bubble's key does the same as its agent's key). `text` may be empty when there are attachments (at most 10, ids from `/v1/attachments`). Refused while a run is active |
+| `/v1/chat/send` | `{"key","text","attachments"?:["id",…]}` | as the desktop composer: a bubble key requests that team; an agent key is a direct chat, or a request to its team when the row has `team` (a one-member bubble's key does the same as its agent's key). `text` may be empty when there are attachments (at most 10, ids from `/v1/attachments`). Never refused because something is running (see [Jobs](#jobs)); answers `data: {"queued"}`, true when the agent that takes it is busy and the message waits for it |
 | `/v1/attachments` | the file's raw bytes | uploads a file for a later send (not JSON: see [Attachments](#attachments)). Answers `data:` the attachment |
 | `/v1/feedback` | `{"key","attachment","marks":[{"x","y","w","h","note"}],"text"?}` | *Send feedback*: draws the numbered marks onto a copy of the image, stores it as a new attachment and sends it to `key` like `/v1/chat/send`, with the notes written out under `text`. Marks are in the image's pixels; at least one, at most 50. Answers `data:` the new attachment |
 | `/v1/capture` | `{"url","width"?,"height"?,"full"?}` | screenshots a web page on the PC with headless Chrome (`width`×`height` CSS pixels, default 1440×900; `full` captures the whole page height) into a new attachment. Only http and https pages (an address without a scheme gets `https://`, or `http://` for localhost and IP addresses). Answers `data:` the attachment, or `ok:false` when the address isn't one, no Chrome is installed or the page fails to load |
 | `/v1/capture/screen` | `{}` | screenshots the PC's screen (`grim` on Wayland) into a new attachment. Answers `data:` the attachment |
-| `/v1/run/stop` | `{}` | stops the run |
+| `/v1/run/stop` | `{"job"?,"agent"?,"key"?}` | with nothing: stops everything. `job`: that job (`ok:false` when it isn't running). `agent`: the turn that agent is running (its job carries on without it; turns waiting for the agent go ahead). `key`: the jobs working in that chat |
 | `/v1/team/save` | `{}` | saves the team and bubbles |
 | `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
 | `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?}` | like the agent editor's Save. Leaving out `effort` or `args` keeps the agent's current value; an effort the new provider doesn't offer is then cleared |
@@ -205,6 +206,32 @@ and reloads `/v1/state` on reconnect.
 `args` must split shell-style (no unclosed quote or trailing backslash), else `400` with the reason.
 
 Remote edits play the same sounds on the desktop as the equivalent clicks.
+
+## Jobs
+
+Several requests run at once. A request to a bubble is its own job; a message to an agent's direct chat is answered in
+that agent's next turn.
+
+- **One turn per agent.** An agent runs one turn at a time; later turns wait in line for it, first come first served.
+  Messages to a direct chat that arrive while its turn waits are answered together in that turn. A message to a busy
+  agent gets a system note in its chat saying it goes out as soon as the agent is free.
+- **In parallel.** Jobs a lead hands out run at the same time unless the plan says one waits for another
+  (`TASK <target> AFTER <target>`); a job that waited gets the earlier jobs' reports. At most 4 CLI processes run at
+  once, 3 per provider. Two agents may edit the same files at the same time when the plan or the user sends them
+  work there; nothing locks files.
+- **Fewer turns.** Members meet only when the request asks for it (discuss, meeting, brainstorm…) or the lead answers
+  `MEETING`, up to `discussionRounds` rounds. A plan with one job passes that job's report up instead of a report turn.
+  Meetings, plans, reports and routing run at most at `medium` effort; `ultracode` only applies to work and chat turns.
+  An agent's next turn in the same job continues its Claude Code or opencode session.
+- **Routing.** When the main bubble's first member has `routes` on, a request to the main chat first gets a short
+  routing turn; the user's message then goes, unchanged and as the user's, to the chosen agent's direct chat (trivial to
+  medium work) or to the chosen team (large work), and the main chat gets a note such as “Sent to BackendDev1 (small:
+  reuses the freeze code).” holding the routing turn. An unusable answer is retried once, then the main bubble plans.
+- **Team edits** go on while jobs run: each job works from the team as it was when it started. Editing or removing an
+  agent that is working or has work waiting is refused, and so is replacing the whole team from a template.
+- `run.busy` is true while any job runs; `run.status` is “Running”, “Running 2 jobs”, or how the last job ended.
+  `run.jobs` lists the jobs, oldest first: `key` is the chat it belongs to, `working` the agents running its turns and
+  `queued` those it waits for.
 
 ## Attachments
 
@@ -236,28 +263,51 @@ The phone can watch the laptop's screen live and drive its mouse and keyboard.
   *Connect phone* dialog; it persists as `screen=true`. While off, every endpoint below answers `403`.
   *Reset pairing* keeps the switch but, like everything else, needs the new token.
 - **Capture.** Pointbridge's own capture, not OBS: the desktop portal's screen cast (PipeWire), the
-  cursor drawn into the picture, encoded with GStreamer (NVENC when there is an NVIDIA GPU, else x264).
+  cursor drawn into the picture, encoded with GStreamer. The cast is read from shared memory when the
+  compositor offers it, else from DMA-BUF buffers imported with OpenGL (niri offers only those; the
+  multi-plane CCS layouts are skipped), scaled on the GPU. The encoder is VA-API on the integrated GPU when
+  present, else NVENC, else x264. Frames go to the encoder at a steady rate, the newest one repeated while the
+  screen is still (such compositors only send a frame when something changes). The helper remembers the
+  source that last worked, and moves one that crashed to the end. It never renders through PRIME offload.
   The portal asks once, at the laptop, when the user clicks *Set up screen sharing* in the same dialog;
   the permission is kept (a restore token in `~/.local/state/pointbridge/`, owner-only, shared by every
   project), so later sessions start unattended. It never touches OBS or its settings.
-- **Indicator.** While a phone watches, the desktop shows a *Phone is watching* pill with *Stop*
-  (*Phone has control* once input has arrived), and posts one desktop notification per session. *Stop*
-  ends every stream and turns the switch off, so a phone can't simply reconnect.
+- **Indicator.** While a phone watches, the desktop shows a *… is watching* pill with *Stop*
+  (*… has control* once input has arrived). *Stop* ends every stream and turns the switch off, so a phone
+  can't simply reconnect.
+- **Notifications.** Phones are told apart by address and named from Tailscale (`tailscale whois`). A phone's
+  session lasts while it has a stream or input open and for 60 s after, so retries and reconnects stay one
+  session. Each session posts one desktop notification, a phone at most one every 30 minutes. The
+  notification and the pill offer *Trust*: a trusted phone never notifies again (the pill still shows it).
+  Trusted phones are kept in `remote.properties` as `trusted.<address>=<name>` and listed in *Connect phone*
+  with *Forget*. *Reset pairing* forgets them all.
 - **Lock screen.** Input works while the laptop is locked, so the phone can unlock it.
 
 ### Snapshot
 The snapshot gains `"screen": {"enabled": false, "ready": false, "live": false, "viewers": 0,
-"control": false, "width": 3840, "height": 2400, "reason": null}`. `enabled` is the switch; `ready` means
+"control": false, "width": 3840, "height": 2400, "pointerSpeed": "normal", "reason": null}`. `enabled` is the switch; `ready` means
 set up and the tools are installed; `live` that a stream is running; `control` that input arrived in the
 last 10 s; `width`/`height` the captured screen in pixels (0 before the first setup); `reason` says why it
-isn't ready (for the phone to show), else `null`.
+isn't ready (for the phone to show), else `null`; `pointerSpeed` is the desktop's *Pointer speed*
+setting (`slow`, `normal` or `fast`).
 
 ### `GET /v1/screen/stream`
 `200 video/h264`, chunked: a raw H.264 Annex-B elementary stream (Baseline or Main, no B-frames), one access
 unit per frame, each starting with an access unit delimiter. Every client's stream begins with SPS, PPS
-and an IDR, whatever point the capture is at. IDRs every second, about 30 fps, longer side at most 1920
-px (`max` from 320 to 1920 asks for a smaller stream while it is the only viewer), about 6 Mbps. Headers
-`X-Screen-Width`/`X-Screen-Height` repeat the captured size. The capture starts with the first viewer
+and an IDR, whatever point the capture is at. IDRs every second. Without parameters: about 30 fps, longer side
+at most 1920 px, about 6 Mbps. Query parameters, all optional:
+
+| parameter | values |
+|---|---|
+| `quality` | `low` (longer side 1280 px, 2 Mb/s), `medium` (1920 px, 5 Mb/s) or `high` (2560 px, 10 Mb/s); never larger than the screen |
+| `fps` | frames a second, 5 to 60 (default 30); a still screen repeats its last frame at this rate |
+| `max` | the longer side in pixels, 320 to 2560; overrides the preset's |
+| `bitrate` | kbit/s, 500 to 20000; overrides the preset's |
+
+The capture is shared: different parameters restart it only while this phone is the only viewer (a second phone
+gets the stream as it is). Headers `X-Screen-Width`/`X-Screen-Height` repeat the captured size, and
+`X-Stream-Max`, `X-Stream-Fps`, `X-Stream-Bitrate` say what this stream actually is. Older PCs ignore the
+parameters and stream their default. The capture starts with the first viewer
 and stops 20 s after the last one leaves. `503 {"ok":false,"error":"…"}` when it can't start (not set up,
 portal refused, GStreamer missing). A slow client whose backlog passes 2 s of video is skipped ahead to
 the next IDR rather than falling behind.
@@ -269,9 +319,9 @@ JSON count as skipped). Events:
 
 | event | does |
 |---|---|
-| `{"t":"stick","x":0.4,"y":-1}` | joystick deflection, each −1..1 (y down). The pointer glides at a speed that grows with the square of the deflection, up to about 2400 px/s, integrated on the laptop at its refresh rate so it moves smoothly whatever the network does. It stops 300 ms after the last `stick` event, so resend it every 100 ms while held; `x:0,y:0` stops at once |
+| `{"t":"stick","x":0.4,"y":-1,"speed":1}` | joystick deflection, each −1..1 (y down). The pointer glides at a speed that grows with the deflection to the power 2.5, up to the *Pointer speed* setting's top speed (Slow 450, Normal 900, Fast 1800 px/s, before the desktop's pointer acceleration), times the optional `speed` factor (0.25–4, default 1, for a slider on the phone). It's integrated on the laptop at its refresh rate, so it moves smoothly whatever the network does. It stops 300 ms after the last `stick` event, so resend it every 100 ms while held; `x:0,y:0` stops at once |
 | `{"t":"move","dx":12.5,"dy":-3}` | relative pointer movement in screen pixels (fractions carry over). Like the stick, it goes through the laptop's pointer acceleration, so distances are approximate |
-| `{"t":"to","x":0.5,"y":0.25}` | puts the pointer at that fraction of the captured screen (tap to place) |
+| `{"t":"to","x":0.5,"y":0.25}` | puts the pointer at that fraction of the captured screen (tap to place). The absolute pointer spans every output; on niri with several outputs Pointbridge moves the fraction into the captured one (the output whose mode is the captured size) |
 | `{"t":"wheel","dx":0,"dy":1.5}` | scrolls by wheel notches, fractions allowed (sent as high-resolution wheel events). `dy>0` scrolls the content down, as rolling a wheel toward you does; `dx>0` scrolls right |
 | `{"t":"button","b":"left","down":true}` | `left`, `right` or `middle`, pressed or released |
 | `{"t":"key","key":"KEY_A","mods":["ctrl"]}` | holds the modifiers (`ctrl`, `shift`, `alt`, `super`), presses and releases the key, releases the modifiers. `key` is a Linux input key name (`KEY_ENTER`, `KEY_ESC`, `KEY_F5`, `KEY_LEFT`, `KEY_SPACE`, …); the character it types follows the laptop's keyboard layout |
@@ -396,3 +446,190 @@ The phone edits project files; saves go through the desktop, which reloads any c
   type) it offers what the file already uses on that receiver. Private members only show inside their
   type. The project index covers `src`, `buildSrc`, subprojects' `src` and the build scripts for Gradle
   and Maven projects, the whole folder otherwise (minus build output), and refreshes in the background.
+
+## Terminal
+
+Shell sessions on the PC, shared by the desktop's Terminal panel (it opens in place of the Live panel) and
+the phone. Pointbridge runs the terminal emulator on the PC; clients get the rendered screen, not raw bytes.
+
+- **Opt-in.** The desktop's own Terminal panel always works. The phone's endpoints below answer `403` until
+  the user turns on *Let the phone use terminals on this laptop* in the desktop's *Connect phone* dialog; it
+  persists as `terminal=true` in `remote.properties`. Turning it off closes every phone stream (sessions
+  keep running for the desktop). *Reset pairing* keeps the switch but needs the new token.
+- **Sessions.** Each session is the user's login shell (the one in the password database, else `$SHELL`, else
+  `/bin/bash`, started with `-l`) in a
+  pseudo-terminal, started in the current project folder unless `cwd` says otherwise, with
+  `TERM=xterm-256color`, `COLORTERM=truecolor` and `POINTBRIDGE_TERMINAL=1`. Sessions belong to the
+  Pointbridge instance, not to a project: switching projects keeps them. A session ends when its shell
+  exits (it then stays listed with `running:false` and `exit` until closed) or when Pointbridge quits
+  (the shell gets `SIGHUP`). At most 8 sessions; 5000 lines of scrollback each.
+- **Emulation.** An xterm subset: UTF-8, C0 controls, CSI cursor movement and erase, insert/delete
+  line and character, scroll regions, SGR (bold, dim, italic, underline, inverse, strikethrough; 16, 256
+  and 24-bit colours), the alternate screen (`?1049`, `?47`, `?1047`), application cursor keys (`?1`),
+  bracketed paste (`?2004`), cursor visibility (`?25`), autowrap (`?7`), DECSTBM, DECSC/DECRC, OSC 0/2
+  titles, OSC 7 working directory, BEL. Unknown sequences are consumed and ignored. Double-width
+  characters take two cells.
+- **Size.** A session has one size, and it follows the client that most recently opened, resized or typed
+  into it (like tmux's `latest`). The other client draws the grid at that size.
+
+### Snapshot
+The snapshot gains `"terminals": {"enabled": false, "sessions": [{"id": "t1", "title": "nilmod: gradle",
+"cwd": "/home/…/nilmod", "cols": 120, "rows": 32, "running": true, "exit": null, "created": 0}]}`.
+`enabled` is the phone switch; `sessions` is empty while it is off. `title` is the last OSC title, else
+the working folder's name and the shell's (`nilmod: fish`). `cwd` comes from OSC 7 when the shell reports it, else
+the shell's current folder, else the folder the session started in. The snapshot is re-sent (at most 4 times a second, as usual) when a
+session opens, closes, exits, resizes or changes title.
+
+### `GET /v1/terminal/stream?id=<id>`
+`text/event-stream` for one session. Events:
+
+| event | data |
+|---|---|
+| `screen` | the whole screen: `{"cols","rows","cursor":{"x","y","visible"},"alt":false,"title":"…","scrollback":1234,"lines":[line,…]}`. Sent on connect and after every resize, `rows` lines top to bottom |
+| `lines` | changes since the last event: `{"cursor":{…},"title":"…","scrollback":1240,"lines":{"3":line,"4":line}}` with the changed rows by index (`title` and `scrollback` only when they changed). Batched at most 30 times a second |
+| `bell` | `{}` |
+| `exit` | `{"code":0}` (`null` when killed by a signal) |
+
+A `line` is an array of runs `["text", fg, bg, flags]`, covering the row's cells left to right; trailing
+blank cells with default colours may be left out.
+- `text` has one character per cell, except a run with the `wide` flag: exactly one double-width
+  character taking two cells.
+- `fg`/`bg`: `-1` is the default colour, `0`–`255` the xterm palette (clients map `0`–`15` to their
+  theme's terminal colours, `16`–`255` to the standard xterm cube and greys), `16777216 + 0xRRGGBB`
+  a 24-bit colour.
+- `flags` is a bit set: `1` bold, `2` dim, `4` italic, `8` underline, `16` inverse (the colours
+  are sent as they are; the client swaps fg and bg when drawing, defaults included), `32` strikethrough, `64` wide, `128` invisible.
+
+Every 15 s the server sends a `: ping` comment. `404` for an unknown session.
+
+### `GET /v1/terminal/scrollback?id=<id>&before=<n>&limit=<n>`
+`{"total":1240,"lines":[line,…]}`: scrollback lines, oldest first, ending just before line `before`
+(scrollback indexes count from 0 at the oldest kept line; `before` defaults to `total`). `limit` at
+most 500 (default 200).
+
+### Commands (`POST`)
+
+| path | body | does |
+|---|---|---|
+| `/v1/terminal/open` | `{"cols","rows","cwd"?,"command"?}` | starts a session `cols`×`rows` (clamped to 10–500 × 4–200). `cwd` is a folder under the home folder (absolute, or relative to the project); default the project folder. `command`, when given, runs as `$SHELL -lc <command>` instead of an interactive shell. Answers `data: {"id"}`. Refused at 8 sessions |
+| `/v1/terminal/input` | `{"id","text"?,"key"?,"mods"?,"paste"?}` | `text`: UTF-8 sent to the shell as typed (control characters included). With `paste:true` it is wrapped in bracketed-paste markers when the program asked for them, and newlines become `\r`. `key`: one of `enter`, `tab`, `backspace`, `escape`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `f1`–`f12`, or a single character, encoded the way xterm would for the session's modes with `mods` (`ctrl`, `alt`, `shift`); e.g. `{"key":"c","mods":["ctrl"]}` sends `0x03`, `up` sends `ESC [ A` or `ESC O A` in application cursor mode. Makes this client the size owner. At most 64 KB of `text` |
+| `/v1/terminal/resize` | `{"id","cols","rows"}` | resizes the session (same clamps) and makes this client the size owner |
+| `/v1/terminal/close` | `{"id"}` | hangs up the shell (`SIGHUP`, then `SIGKILL` after 2 s) and removes the session |
+
+## Templates
+
+Saved team layouts that work in any project: every agent's name, provider, model, effort, extra arguments and
+role, the bubbles with their members (lead first), controllers and main bubble, and where everything sat.
+
+- **Storage.** One JSON file per template in `templates/` at the root of the data folder (see
+  [Projects](#projects)), shared by every project. Files written by other versions load: missing fields take
+  defaults, unknown fields are ignored, an unknown provider becomes `claude` and an effort it doesn't offer
+  is cleared. At most 100 templates; names are 1–60 characters and unique, ignoring case.
+- **Placeholders.** When saving with `placeholders` (the default), the project's folder name in agent
+  names, roles and bubble names (as a whole word, any case) is stored as `{project}`, and applying writes
+  the open project's name there.
+- **Applying.** Agents and bubbles always get new ids. `replace` makes the template the whole team (the
+  current agents' and bubbles' chats are closed, as removing them would). `add` places its bubbles right of
+  the team, its main bubble under the team's main bubble, numbering agent and bubble names that are taken
+  ("Planner 2"). Either is refused while a run is active, and when the team would pass 30 agents. Like any
+  team edit, the team is then unsaved until *Save team*.
+
+### Snapshot
+The snapshot gains `"templates": [{"id": "3f9a1c20b7d4", "name": "Nilmod team", "agents": 12, "bubbles": 6,
+"created": 0}]`, newest first. `created` is when the template was first saved (0 when unknown).
+
+### Commands (`POST`)
+
+| path | body | does |
+|---|---|---|
+| `/v1/template/save` | `{"name","overwrite"?,"placeholders"?}` | saves the current team as a template. When another template has the name (ignoring case) and `overwrite` isn't `true`: `ok:false` with `data: {"exists": true, "id"}`; with `overwrite` that template is replaced and keeps its id. `placeholders` defaults to `true`. Answers `data:` the template's snapshot entry |
+| `/v1/template/apply` | `{"id","mode"}` | `mode` is `replace` or `add` (else `400`). Answers `data: {"agents": [ids], "bubbles": [ids], "main": "<id>"}`: the agents and bubbles it created and the template's main bubble |
+| `/v1/template/rename` | `{"id","name"}` | refused when another template has the name |
+| `/v1/template/delete` | `{"id"}` | deletes the template's file |
+
+A blank or over-long `name` gets `400`. An unknown `id` is refused (`ok:false`).
+
+## Agent process
+
+What an agent did during each turn (its thinking, searches, file reads, edits, commands with their output, errors),
+shown inside the chats: live while the turn runs, then under the message the turn ended in. It is the Live panel's
+Activity for that turn, with the same wording, plus the full text behind each row.
+
+- **Turns.** Every agent turn (a chat reply, a meeting contribution, a plan, a job, a report) is one process. While it
+  runs it belongs to the chat it works for; when it ends it hangs under a message in that chat:
+  - a reply, meeting message or report holds its author's turn;
+  - the note "*Bubble* assigned *n* jobs" (or "No assignments came back…") holds the lead's planning turns (a plan
+    that had to be restated makes two);
+  - "*Name* failed: …", "… hit its usage limit — handing the turn to …" and "… no teammate could take over …" hold the
+    turn that failed or was handed off;
+  - "Stopped by you." holds the turns that were cut short (a note is posted in each chat that had one).
+  Rows that come after a turn but belong to it (the "Assigned … to …" rows after a plan, the report row after a job, a
+  hand-off) are added to that turn, so a message's process can still grow a little after the message appears.
+- **Thinking.** Pointbridge asks each CLI for its thinking where it can: Claude Code with `--thinking-display summarized`
+  (summaries), Codex with `-c model_reasoning_summary="auto"` (short summaries; a value in the agent's extra arguments or
+  `config.toml` wins), opencode with `--thinking`. Qwen Code sends thinking blocks when its model does.
+- **Kept.** At most 400 steps per turn (more are counted as `dropped`), at most 16 000 characters per step's text,
+  4 000 of a command's output (its end) and 64 000 characters of text and output per turn. Each chat keeps the steps of
+  its newest 200 turns; older turns keep their summary (`kept: false`).
+
+### Process object
+A summary, carried by messages and events:
+
+```json
+{"id": "9f2c1d0a7b3e4f55", "agent": "ui", "key": "bubble:b2", "purpose": "work", "label": "Starting on the job",
+ "startedAt": 0, "endedAt": 0, "status": "done", "steps": 14, "dropped": 0, "kept": true,
+ "counts": {"command": 2, "edit": 3, "read": 6, "search": 2, "think": 1}}
+```
+
+- `agent` is the agent id; `key` the chat the turn worked for, as the runner named it (read messages by the key they
+  arrive under). `purpose` is `chat`, `discuss`, `decide`, `work` or `report`; `label` what the agent was told it was
+  doing when the turn started ("Deciding who does what").
+- `status` is `running`, `done`, `failed`, `stopped` or `handedOff`. `endedAt` is `0` while running.
+- `steps` counts the steps kept, `dropped` those that weren't; `counts` counts steps by kind (dropped ones included).
+  `kept` is false when the steps are no longer stored.
+
+### Step object
+
+```json
+{"i": 3, "kind": "command", "at": 0, "title": "./gradlew build", "text": "./gradlew build\n  --info",
+ "path": null, "output": "BUILD SUCCESSFUL in 4s", "exit": 0, "failed": false}
+```
+
+- `i` is the step's index in its turn, from 0; a step sent again (its result arrived) keeps its index: replace it.
+- `kind` is the Live row's kind: `think`, `message`, `read`, `search`, `edit`, `command`, `task`, `report`, `handoff`
+  or `error`. Web searches and page fetches are `search` steps whose `title` starts with `Web search:` or `Fetched `.
+- `title` is the Live row's text (one line, at most 200 characters for thinking and messages, 240 for commands).
+- `text`, when present, is the whole of what the title shortens: the full thinking or message, the full command, a
+  subagent's brief, the full error. Absent when the title says it all.
+- `path` is the file or folder of a read, search or edit, relative to the folder the run worked in when inside it,
+  else absolute (open it the way Activity rows are opened); absent otherwise.
+- `output` is a tool's result text when the CLI reports one (command output, search results; the end of it when long);
+  `exit` a command's exit code when known; `failed` true when the tool reported an error or the exit code isn't 0.
+  Absent fields are `null`/`false`. A step's result may arrive after the step itself (see events).
+
+### Messages
+Message objects (from `/v1/chat` and the `messages` event) gain `"processes": [process, …]` (summaries, no steps) when
+they hold turns, usually one. Absent otherwise.
+
+### Snapshot
+- `settings` gains `"processView": "collapsed"`: how the desktop shows turns under messages (`collapsed`, `expanded`
+  or `hidden`); phones may follow it. Set it with `/v1/settings` `{"processView": "expanded"}` (else `400`).
+- The snapshot gains `"processes": [{"id", "key", "agent", "purpose", "label", "startedAt"}]`: the turns running now,
+  `key` being the chat whose messages they'll end under (a one-agent team's group key is already its agent's). On
+  connect, load each with `/v1/chat/process`, then follow the events.
+
+### `GET /v1/chat/process?key=<key>&id=<id>`
+`{"key": "agent:ui", "process": process, "steps": [step, …]}`: one turn with every kept step, running or finished (a
+finished turn's steps are read from disk). `key` is the chat that holds (or will hold) it and speeds the lookup; `id`
+is required (`400` without). `404` for an unknown turn. `steps` is empty when they're no longer kept.
+
+### Events
+On `/v1/events`:
+
+| event | data |
+|---|---|
+| `process` | `{"key": "agent:ui", "process": process, "steps": [step, …]}` whenever a turn changed since the last event: it started, got steps or results, or ended. `steps` holds only the steps that are new or changed since the previous `process` event for that turn (none when only the summary changed, such as its end). At most 40 steps per event; a burst is split over several events in order. Checked with the other events, at most 4 times a second |
+
+A turn's first event may arrive before or after the snapshot lists it; a phone that missed events (a reconnect) reloads
+running turns with `/v1/chat/process`. When a message holding a turn arrives, the turn stops being live in that chat;
+its later `process` events (a report row, its end) still update the summary under that message.

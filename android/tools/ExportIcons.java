@@ -49,6 +49,9 @@ public final class ExportIcons {
         BufferedImage glyph = glyph(ImageIO.read(root.resolve("desctopicon.png").toFile()));
         ImageIO.write(centered(glyph, 432, 208), "png", nodpi.resolve("ic_launcher_foreground.png").toFile());
         ImageIO.write(centered(glyph, 256, 256), "png", nodpi.resolve("logo.png").toFile());
+        // The desktop's copies: the launcher icon as drawn, and the rail's logo (the glyph alone, tinted at runtime).
+        Files.copy(root.resolve("desctopicon.png"), root.resolve("packaging/pointbridge.png"), StandardCopyOption.REPLACE_EXISTING);
+        ImageIO.write(centered(glyph, 100, 100), "png", root.resolve("logo.png").toFile());
         System.out.println("Exported " + vectors + " vector icons, " + providers + " provider logos and the launcher icon.");
     }
 
@@ -56,6 +59,8 @@ public final class ExportIcons {
      * The white glyph of an icon drawn on a dark plate, cut out: brightness becomes alpha, so the soft glow keeps
      * its gradient and the plate disappears. Cropped to the glyph's bounds.
      */
+    private static final int PLATE_FLOOR = 8;
+
     static BufferedImage glyph(BufferedImage icon) {
         int w = icon.getWidth(), h = icon.getHeight();
         BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
@@ -65,6 +70,8 @@ public final class ExportIcons {
                 int c = icon.getRGB(x, y);
                 int bright = Math.max((c >> 16) & 255, Math.max((c >> 8) & 255, c & 255));
                 int alpha = ((c >>> 24) * bright + 127) / 255;
+                // The plate isn't pure black everywhere (a faint inner shade): drop that floor so no ghost square shows.
+                alpha = Math.max(0, alpha - PLATE_FLOOR) * 255 / (255 - PLATE_FLOOR);
                 out.setRGB(x, y, alpha << 24 | 0xffffff);
                 if (alpha > 8) { minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
             }

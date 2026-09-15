@@ -31,6 +31,13 @@ final class CliAgent implements AgentBackend {
     /** Executable per provider id; missing entries run the provider id itself. */
     private final Map<String, String> executables;
 
+    /**
+     * Claude Code sends empty thinking blocks in stream-json unless asked for summaries with --thinking-display (not in
+     * its --help); a CLI too old to know the flag refuses it, and then it's left off for the rest of the session.
+     */
+    static volatile boolean claudeThinkingDisplay = true;
+    private static volatile Boolean codexSummaryConfigured;
+
     CliAgent() { this(Map.of()); }
 
     /** Executables are overridable so tests can drive the process plumbing with stand-in scripts. */
@@ -42,12 +49,33 @@ final class CliAgent implements AgentBackend {
 
     private static String model(Turn turn) { return turn.agent().model() == null ? "" : turn.agent().model().strip(); }
 
-    /** The agent's effort when its CLI offers it, else blank (a value from another provider is ignored). */
+    /** Effort levels from least to most, as the CLIs name them. */
+    static final List<String> LEVELS = List.of("low", "medium", "high", "xhigh", "max", "ultracode");
+
+    /** The most a coordination turn (meeting, plan, report, routing) thinks: those are short, and max there cost minutes per turn. */
+    static final String COORDINATION_EFFORT = "medium";
+
+    /**
+     * The effort a turn runs at: the agent's when its CLI offers it (a value from another provider is ignored). Coordination
+     * turns run at most at {@link #COORDINATION_EFFORT}, so an agent set to max or ultracode only thinks that hard when it
+     * works; with no effort set they get it too where the CLI takes it for every model (Claude except Haiku, Codex), since
+     * a CLI's own default may be higher. Ultracode's workflows therefore only ever start in work and chat turns.
+     */
     static String effort(Turn turn) {
         String effort = turn.agent().effort().strip();
         Providers.Provider provider = Providers.byId(turn.agent().provider());
-        return provider != null && !effort.isEmpty() && provider.hasEffort(effort) ? effort : "";
+        if (provider == null) return "";
+        String own = !effort.isEmpty() && provider.hasEffort(effort) ? effort : "";
+        if (!turn.purpose().coordination() || provider.efforts().stream().noneMatch(c -> c.value().equals(COORDINATION_EFFORT))) return own;
+        if (own.isEmpty()) {
+            boolean everyModel = "codex".equals(provider.id()) || ("claude".equals(provider.id()) && !model(turn).toLowerCase(Locale.ROOT).contains("haiku"));
+            return everyModel ? COORDINATION_EFFORT : "";
+        }
+        return LEVELS.indexOf(own) > LEVELS.indexOf(COORDINATION_EFFORT) ? COORDINATION_EFFORT : own;
     }
+
+    /** CLIs whose sessions a later turn continues: Claude Code (--resume) and opencode (--session). Codex's `exec resume` takes no --sandbox or -C, so a read-only turn couldn't continue as a writing one. */
+    static boolean resumable(String provider) { return "claude".equals(provider) || "opencode".equals(provider); }
 
     private static boolean hasSystem(Turn turn) { return turn.system() != null && !turn.system().isBlank(); }
 
@@ -60,6 +88,10 @@ final class CliAgent implements AgentBackend {
      */
     static List<String> claudeCommand(Turn turn, List<String> skillRules) {
         List<String> cmd = new ArrayList<>(List.of("claude", "-p", "--output-format", "stream-json", "--verbose"));
+        // Continuing the agent's earlier turn keeps what it already read; flags still apply per turn.
+        if (turn.resume() != null) Collections.addAll(cmd, "--resume", turn.resume());
+        // Thinking summaries for the chats' process view; the agent's own --thinking-display wins.
+        if (claudeThinkingDisplay && !mentions(turn.agent().args(), "--thinking-display")) Collections.addAll(cmd, "--thinking-display", "summarized");
         if (!model(turn).isEmpty()) Collections.addAll(cmd, "--model", model(turn));
         if (!effort(turn).isEmpty()) Collections.addAll(cmd, "--effort", effort(turn));
         if (hasSystem(turn)) Collections.addAll(cmd, "--append-system-prompt", turn.system());
@@ -106,6 +138,8 @@ final class CliAgent implements AgentBackend {
         if (!model(turn).isEmpty()) Collections.addAll(cmd, "-m", model(turn));
         // The value is TOML: quoted, as in ~/.codex/config.toml.
         if (!effort(turn).isEmpty()) Collections.addAll(cmd, "-c", "model_reasoning_effort=\"" + effort(turn) + "\"");
+        // Codex only reports its reasoning when summaries are on; a choice in the agent's arguments or config.toml stands.
+        if (!mentions(turn.agent().args(), "model_reasoning_summary") && !codexSummaryConfigured()) Collections.addAll(cmd, "-c", "model_reasoning_summary=\"auto\"");
         // Both sandboxes read anywhere, so attached files only need images passed in; --image splits its value on commas.
         for (Path image : turn.images()) if (image.toString().indexOf(',') < 0) cmd.add("--image=" + image);
         cmd.addAll(splitArgs(turn.agent().args()));
@@ -115,6 +149,9 @@ final class CliAgent implements AgentBackend {
     /** Read-only turns deny edits and the shell through OPENCODE_CONFIG_CONTENT (see {@link #environment}). */
     static List<String> opencodeCommand(Turn turn) {
         List<String> cmd = new ArrayList<>(List.of("opencode", "run", "--format", "json", "--dir", turn.dir().toString()));
+        if (turn.resume() != null) Collections.addAll(cmd, "--session", turn.resume());
+        // Reasoning parts only come with --thinking.
+        if (!mentions(turn.agent().args(), "--thinking")) cmd.add("--thinking");
         if (!model(turn).isEmpty()) Collections.addAll(cmd, "-m", model(turn));
         if (!effort(turn).isEmpty()) Collections.addAll(cmd, "--variant", effort(turn));
         for (Path image : turn.images()) cmd.add("--file=" + image);
@@ -143,6 +180,32 @@ final class CliAgent implements AgentBackend {
         }
         cmd.addAll(extra);
         return cmd;
+    }
+
+    /** Whether extra arguments contain a word starting with {@code flag} (unreadable arguments count as not). */
+    static boolean mentions(String args, String flag) {
+        try {
+            for (String word : splitArgs(args)) if (word.startsWith(flag) || word.contains(flag + "=")) return true;
+        } catch (IllegalArgumentException ignored) {
+            // run() reports unreadable arguments
+        }
+        return false;
+    }
+
+    /** Whether Codex's config.toml chooses model_reasoning_summary itself (read once). */
+    static boolean codexSummaryConfigured() {
+        Boolean known = codexSummaryConfigured;
+        if (known != null) return known;
+        boolean found = false;
+        try {
+            String home = System.getenv("CODEX_HOME");
+            Path config = (home == null || home.isBlank() ? Path.of(System.getProperty("user.home"), ".codex") : Path.of(home)).resolve("config.toml");
+            if (Files.isReadable(config)) for (String line : Files.readAllLines(config)) if (line.strip().matches("model_reasoning_summary\\s*=.*")) { found = true; break; }
+        } catch (IOException | RuntimeException ignored) {
+            // no readable config: summaries on
+        }
+        codexSummaryConfigured = found;
+        return found;
     }
 
     /** Environment changes for a turn: variables to set (null values are removed). */
@@ -242,6 +305,30 @@ final class CliAgent implements AgentBackend {
 
     @Override
     public String run(Turn turn, Listener listener, Cancel cancel) throws Exception {
+        try {
+            return runWithThinking(turn, listener, cancel);
+        } catch (IOException e) {
+            // A session that can't be continued (gone, or refused) must not cost the turn: start a fresh one.
+            String why = e.getMessage() == null ? "" : e.getMessage();
+            if (turn.resume() == null || cancel.cancelled() || why.startsWith("Timed out") || why.startsWith("Output exceeded")) throw e;
+            listener.output("(couldn't continue the earlier session: " + clip(why, 160) + "; starting a fresh one)\n");
+            return runWithThinking(turn.fresh(), listener, cancel);
+        }
+    }
+
+    private String runWithThinking(Turn turn, Listener listener, Cancel cancel) throws Exception {
+        try {
+            return runOnce(turn, listener, cancel);
+        } catch (IOException e) {
+            boolean refused = e.getMessage() != null && e.getMessage().contains("unknown option") && e.getMessage().contains("--thinking-display");
+            if (!"claude".equals(turn.agent().provider()) || !claudeThinkingDisplay || !refused) throw e;
+            claudeThinkingDisplay = false;
+            listener.output("(this Claude Code doesn't know --thinking-display; running again without thinking summaries)\n");
+            return runOnce(turn, listener, cancel);
+        }
+    }
+
+    private String runOnce(Turn turn, Listener listener, Cancel cancel) throws Exception {
         cancel.check();
         if (executables.isEmpty()) AgentSkills.ensureInstalled(); // real CLIs only: stand-in executables are tests
         String provider = turn.agent().provider();
@@ -322,7 +409,9 @@ final class CliAgent implements AgentBackend {
                 if (cancel.cancelled()) throw new Stopped();
                 if (expired.get()) throw new IOException("Timed out after " + TIMEOUT_SECONDS / 60 + " minutes.");
                 if (overflow) throw new IOException("Output exceeded 2 MB; the turn was stopped.");
-                return stream.finish(code, stderr.text(), lastMessage);
+                String reply = stream.finish(code, stderr.text(), lastMessage);
+                if (stream.sessionId != null && resumable(provider)) listener.session(stream.sessionId);
+                return reply;
             } finally {
                 unregister.run();
                 watchdog.interrupt();
@@ -472,11 +561,11 @@ final class CliAgent implements AgentBackend {
                 }
                 case "user" -> {
                     for (Object block : Json.list(event, "message", "content")) {
-                        if ("tool_result".equals(Json.str(block, "type")) && Json.bool(block, "is_error")) {
-                            Object content = Json.at(block, "content");
-                            String text = content instanceof String s ? s : Json.str(content, 0, "text");
-                            if (text != null && !text.isBlank()) l.activity("error", oneLine(text, 200), null);
-                        }
+                        if (!"tool_result".equals(Json.str(block, "type"))) continue;
+                        String text = resultText(Json.at(block, "content"));
+                        boolean error = Json.bool(block, "is_error");
+                        l.result(Json.str(block, "tool_use_id"), text, null, error);
+                        if (error && text != null && !text.isBlank()) l.step("error", oneLine(text, 200), null, text, null);
                     }
                 }
                 case "result" -> {
@@ -497,55 +586,63 @@ final class CliAgent implements AgentBackend {
                 case "thinking" -> {
                     String text = Json.str(block, "thinking");
                     l.doing("Thinking");
-                    if (text != null && !text.isBlank()) l.activity("think", oneLine(text, 200), null);
+                    if (text != null && !text.isBlank()) l.step("think", oneLine(text, 200), null, text, null);
                 }
                 case "text" -> {
                     String text = Json.str(block, "text");
                     if (text != null && !text.isBlank()) {
                         lastText = text;
                         l.doing("Writing");
-                        l.activity("message", oneLine(text, 200), null);
+                        l.step("message", oneLine(text, 200), null, text, null);
                     }
                 }
-                case "tool_use" -> tool(Json.strOr(block, "", "name"), Json.map(block, "input"), l);
+                case "tool_use" -> tool(Json.strOr(block, "", "name"), Json.map(block, "input"), Json.str(block, "id"), l);
                 default -> { }
             }
         }
 
-        void tool(String name, Map<String, Object> input, Listener l) {
+        void tool(String name, Map<String, Object> input, String call, Listener l) {
             String file = Json.str(input, "file_path");
             if (file == null) file = Json.str(input, "notebook_path");
             String shown = display(dir, file), abs = absolute(dir, file);
             switch (name) {
-                case "Read" -> { l.doing("Reading " + shown); l.activity("read", "Read " + shown, abs); }
+                case "Read" -> { l.doing("Reading " + shown); l.step("read", "Read " + shown, abs, null, call); }
                 case "Grep" -> {
                     String pattern = Json.strOr(input, "", "pattern"), where = display(dir, Json.str(input, "path"));
                     String detail = "Searched for “" + clip(pattern, 80) + "”" + (where.isEmpty() ? "" : " in " + where);
                     l.doing("Searching for “" + clip(pattern, 40) + "”");
-                    l.activity("search", detail, absolute(dir, Json.str(input, "path")));
+                    l.step("search", detail, absolute(dir, Json.str(input, "path")), fuller(detail, pattern), call);
                 }
                 case "Glob", "LS" -> {
                     String pattern = Json.str(input, "pattern");
                     if (pattern == null) pattern = display(dir, Json.str(input, "path"));
                     l.doing("Listing " + clip(pattern, 40));
-                    l.activity("search", "Listed " + clip(pattern, 120), null);
+                    l.step("search", "Listed " + clip(pattern, 120), null, null, call);
                 }
-                case "Edit", "MultiEdit", "NotebookEdit" -> { l.doing("Editing " + shown); l.activity("edit", "Edited " + shown, abs); }
-                case "Write" -> { l.doing("Writing " + shown); l.activity("edit", "Wrote " + shown, abs); }
+                case "Edit", "MultiEdit", "NotebookEdit" -> { l.doing("Editing " + shown); l.step("edit", "Edited " + shown, abs, null, call); }
+                case "Write" -> { l.doing("Writing " + shown); l.step("edit", "Wrote " + shown, abs, null, call); }
                 case "Bash" -> {
-                    String command = oneLine(Json.strOr(input, "", "command"), 240);
+                    String full = Json.strOr(input, "", "command"), command = oneLine(full, 240);
                     l.doing("Running " + clip(command, 60));
-                    l.activity("command", command, null);
+                    l.step("command", command, null, fuller(command, full), call);
                 }
                 case "Task", "Agent" -> {
                     String description = Json.str(input, "description");
                     l.doing("Delegating " + clip(description, 50));
-                    l.activity("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null);
+                    l.step("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null, Json.str(input, "prompt"), call);
                 }
-                case "WebFetch" -> { l.doing("Fetching a page"); l.activity("search", "Fetched " + clip(Json.strOr(input, "", "url"), 160), null); }
-                case "WebSearch" -> { l.doing("Searching the web"); l.activity("search", "Web search: " + clip(Json.strOr(input, "", "query"), 160), null); }
+                case "WebFetch" -> {
+                    String url = Json.strOr(input, "", "url"), detail = "Fetched " + clip(url, 160);
+                    l.doing("Fetching a page");
+                    l.step("search", detail, null, fuller(detail, url), call);
+                }
+                case "WebSearch" -> {
+                    String query = Json.strOr(input, "", "query"), detail = "Web search: " + clip(query, 160);
+                    l.doing("Searching the web");
+                    l.step("search", detail, null, fuller(detail, query), call);
+                }
                 case "TodoWrite" -> l.doing("Planning");
-                default -> { l.doing("Using " + name); l.activity("command", name, null); }
+                default -> { l.doing("Using " + name); l.step("command", name, null, null, call); }
             }
         }
 
@@ -573,40 +670,49 @@ final class CliAgent implements AgentBackend {
         @Override String product() { return "Qwen Code"; }
 
         @Override
-        void tool(String name, Map<String, Object> input, Listener l) {
+        void tool(String name, Map<String, Object> input, String call, Listener l) {
             String file = Json.str(input, "file_path");
             if (file == null) file = Json.str(input, "absolute_path");
             if (file == null) file = Json.str(input, "path");
             String shown = display(dir, file), abs = absolute(dir, file);
             switch (name) {
-                case "read_file", "read_many_files" -> { l.doing("Reading " + shown); l.activity("read", "Read " + shown, abs); }
+                case "read_file", "read_many_files" -> { l.doing("Reading " + shown); l.step("read", "Read " + shown, abs, null, call); }
                 case "grep_search" -> {
                     String pattern = Json.strOr(input, "", "pattern");
+                    String detail = "Searched for “" + clip(pattern, 80) + "”" + (shown.isEmpty() ? "" : " in " + shown);
                     l.doing("Searching for “" + clip(pattern, 40) + "”");
-                    l.activity("search", "Searched for “" + clip(pattern, 80) + "”" + (shown.isEmpty() ? "" : " in " + shown), abs);
+                    l.step("search", detail, abs, fuller(detail, pattern), call);
                 }
                 case "glob", "list_directory" -> {
                     String pattern = Json.str(input, "pattern");
                     if (pattern == null) pattern = shown;
                     l.doing("Listing " + clip(pattern, 40));
-                    l.activity("search", "Listed " + clip(pattern, 120), null);
+                    l.step("search", "Listed " + clip(pattern, 120), null, null, call);
                 }
-                case "edit", "replace", "notebook_edit" -> { l.doing("Editing " + shown); l.activity("edit", "Edited " + shown, abs); }
-                case "write_file" -> { l.doing("Writing " + shown); l.activity("edit", "Wrote " + shown, abs); }
+                case "edit", "replace", "notebook_edit" -> { l.doing("Editing " + shown); l.step("edit", "Edited " + shown, abs, null, call); }
+                case "write_file" -> { l.doing("Writing " + shown); l.step("edit", "Wrote " + shown, abs, null, call); }
                 case "run_shell_command" -> {
-                    String command = oneLine(Json.strOr(input, "", "command"), 240);
+                    String full = Json.strOr(input, "", "command"), command = oneLine(full, 240);
                     l.doing("Running " + clip(command, 60));
-                    l.activity("command", command, null);
+                    l.step("command", command, null, fuller(command, full), call);
                 }
                 case "agent", "task" -> {
                     String description = Json.str(input, "description");
                     l.doing("Delegating " + clip(description, 50));
-                    l.activity("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null);
+                    l.step("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null, Json.str(input, "prompt"), call);
                 }
-                case "web_fetch" -> { l.doing("Fetching a page"); l.activity("search", "Fetched " + clip(Json.strOr(input, "", "url"), 160), null); }
-                case "web_search" -> { l.doing("Searching the web"); l.activity("search", "Web search: " + clip(Json.strOr(input, "", "query"), 160), null); }
+                case "web_fetch" -> {
+                    String url = Json.strOr(input, "", "url"), detail = "Fetched " + clip(url, 160);
+                    l.doing("Fetching a page");
+                    l.step("search", detail, null, fuller(detail, url), call);
+                }
+                case "web_search" -> {
+                    String query = Json.strOr(input, "", "query"), detail = "Web search: " + clip(query, 160);
+                    l.doing("Searching the web");
+                    l.step("search", detail, null, fuller(detail, query), call);
+                }
                 case "todo_write" -> l.doing("Planning");
-                default -> { l.doing("Using " + name); l.activity("command", name, null); }
+                default -> { l.doing("Using " + name); l.step("command", name, null, null, call); }
             }
         }
 
@@ -645,7 +751,7 @@ final class CliAgent implements AgentBackend {
                 case "reasoning" -> {
                     String text = Json.str(part, "text");
                     l.doing("Thinking");
-                    if (text != null && !text.isBlank()) l.activity("think", oneLine(text, 200), null);
+                    if (text != null && !text.isBlank()) l.step("think", oneLine(text, 200), null, text, null);
                 }
                 case "text" -> {
                     String text = Json.str(part, "text");
@@ -655,59 +761,74 @@ final class CliAgent implements AgentBackend {
                     if (!reply.isEmpty()) reply.append("\n\n");
                     reply.append(text);
                     l.doing("Writing");
-                    l.activity("message", oneLine(text, 200), null);
+                    l.step("message", oneLine(text, 200), null, text, null);
                 }
-                case "tool_use" -> tool(Json.strOr(part, "", "tool"), Json.map(part, "state"), l);
+                case "tool_use" -> tool(Json.strOr(part, "", "tool"), Json.map(part, "state"), Json.str(part, "callID"), l);
                 case "error" -> {
                     String message = Json.str(event, "error", "data", "message");
                     if (message == null) message = Json.str(event, "error", "message");
                     if (message == null) message = Json.strOr(event, "unknown error", "error", "name");
                     errors.append(message).append('\n');
-                    l.activity("error", oneLine(message, 200), null);
+                    l.step("error", oneLine(message, 200), null, message, null);
                 }
                 default -> { }
             }
         }
 
-        private void tool(String name, Map<String, Object> state, Listener l) {
+        private void tool(String name, Map<String, Object> state, String call, Listener l) {
             Map<String, Object> input = Json.map(state, "input");
             if ("error".equals(Json.str(state, "status"))) {
                 String error = Json.strOr(state, name + " failed", "error");
-                l.activity("error", oneLine(name + ": " + error, 200), null);
+                l.step("error", oneLine(name + ": " + error, 200), null, name + ": " + error, null);
                 return;
             }
             String file = Json.str(input, "filePath");
             String shown = display(dir, file), abs = absolute(dir, file);
+            // opencode reports a tool once it has finished, so its result follows straight away.
+            String output = Json.str(state, "output");
             switch (name) {
-                case "read" -> { l.doing("Reading " + shown); l.activity("read", "Read " + shown, abs); }
+                case "read" -> { l.doing("Reading " + shown); l.step("read", "Read " + shown, abs, null, call); }
                 case "grep" -> {
                     String pattern = Json.strOr(input, "", "pattern"), where = display(dir, Json.str(input, "path"));
+                    String detail = "Searched for “" + clip(pattern, 80) + "”" + (where.isEmpty() ? "" : " in " + where);
                     l.doing("Searching for “" + clip(pattern, 40) + "”");
-                    l.activity("search", "Searched for “" + clip(pattern, 80) + "”" + (where.isEmpty() ? "" : " in " + where), absolute(dir, Json.str(input, "path")));
+                    l.step("search", detail, absolute(dir, Json.str(input, "path")), fuller(detail, pattern), call);
+                    l.result(call, output, null, false);
                 }
                 case "glob", "list" -> {
                     String pattern = Json.str(input, "pattern");
                     if (pattern == null) pattern = display(dir, Json.str(input, "path"));
                     l.doing("Listing " + clip(pattern, 40));
-                    l.activity("search", "Listed " + clip(pattern, 120), null);
+                    l.step("search", "Listed " + clip(pattern, 120), null, null, call);
+                    l.result(call, output, null, false);
                 }
-                case "edit", "multiedit", "patch" -> { l.doing("Editing " + shown); l.activity("edit", "Edited " + shown, abs); }
-                case "write" -> { l.doing("Writing " + shown); l.activity("edit", "Wrote " + shown, abs); }
+                case "edit", "multiedit", "patch" -> { l.doing("Editing " + shown); l.step("edit", "Edited " + shown, abs, null, call); }
+                case "write" -> { l.doing("Writing " + shown); l.step("edit", "Wrote " + shown, abs, null, call); }
                 case "bash" -> {
-                    String command = oneLine(Json.strOr(input, "", "command"), 240);
+                    String full = Json.strOr(input, "", "command"), command = oneLine(full, 240);
+                    Double exit = Json.num(state, "metadata", "exit");
                     l.doing("Running " + clip(command, 60));
-                    l.activity("command", command, null);
+                    l.step("command", command, null, fuller(command, full), call);
+                    l.result(call, output, exit == null ? null : exit.intValue(), false);
                 }
                 case "task" -> {
                     String description = Json.str(input, "description");
                     l.doing("Delegating " + clip(description, 50));
-                    l.activity("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null);
+                    l.step("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null, Json.str(input, "prompt"), call);
                 }
-                case "webfetch" -> { l.doing("Fetching a page"); l.activity("search", "Fetched " + clip(Json.strOr(input, "", "url"), 160), null); }
-                case "websearch", "codesearch" -> { l.doing("Searching the web"); l.activity("search", "Web search: " + clip(Json.strOr(input, "", "query"), 160), null); }
+                case "webfetch" -> {
+                    String url = Json.strOr(input, "", "url"), detail = "Fetched " + clip(url, 160);
+                    l.doing("Fetching a page");
+                    l.step("search", detail, null, fuller(detail, url), call);
+                }
+                case "websearch", "codesearch" -> {
+                    String query = Json.strOr(input, "", "query"), detail = "Web search: " + clip(query, 160);
+                    l.doing("Searching the web");
+                    l.step("search", detail, null, fuller(detail, query), call);
+                }
                 case "todowrite", "todoread" -> l.doing("Planning");
                 case "invalid" -> { }
-                default -> { l.doing("Using " + name); l.activity("command", name, null); }
+                default -> { l.doing("Using " + name); l.step("command", name, null, null, call); }
             }
         }
 
@@ -748,7 +869,7 @@ final class CliAgent implements AgentBackend {
         private void error(String message, Listener l) {
             if (message == null || message.isBlank()) return;
             errors.append(message).append('\n');
-            l.activity("error", oneLine(message, 200), null);
+            l.step("error", oneLine(message, 200), null, message, null);
         }
 
         private void started(Map<String, Object> item, Listener l) {
@@ -771,13 +892,15 @@ final class CliAgent implements AgentBackend {
                     String text = Json.str(item, "text");
                     if (text != null && !text.isBlank()) {
                         lastMessageText = text;
-                        l.activity("message", oneLine(text, 200), null);
+                        l.step("message", oneLine(text, 200), null, text, null);
                     }
                 }
                 case "command_execution" -> {
-                    String command = oneLine(stripShell(Json.str(item, "command")), 240);
+                    String full = stripShell(Json.str(item, "command")), command = oneLine(full, 240);
                     Double exit = Json.num(item, "exit_code");
-                    l.activity("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null);
+                    String call = Json.str(item, "id");
+                    l.step("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null, fuller(command, full), call);
+                    l.result(call, Json.str(item, "aggregated_output"), exit == null ? null : exit.intValue(), false);
                 }
                 case "file_change" -> {
                     for (Object change : Json.list(item, "changes")) {
@@ -787,19 +910,34 @@ final class CliAgent implements AgentBackend {
                             case "delete" -> "Deleted ";
                             default -> "Edited ";
                         };
-                        l.activity("edit", verb + display(dir, path), absolute(dir, path));
+                        l.step("edit", verb + display(dir, path), absolute(dir, path), null, null);
                     }
                 }
                 case "reasoning" -> {
-                    String text = Json.str(item, "text");
-                    if (text == null) text = Json.str(item, "summary", 0, "text");
-                    if (text == null) text = Json.str(item, "summary", 0);
-                    if (text != null && !text.isBlank()) l.activity("think", oneLine(text, 200), null);
+                    String text = reasoningText(item);
+                    if (text != null && !text.isBlank()) l.step("think", oneLine(text, 200), null, text, null);
                 }
-                case "web_search" -> l.activity("search", "Web search: " + clip(Json.strOr(item, "", "query"), 160), null);
-                case "mcp_tool_call" -> l.activity("command", "Tool " + Json.strOr(item, "", "tool"), null);
+                case "web_search" -> {
+                    String query = Json.strOr(item, "", "query"), detail = "Web search: " + clip(query, 160);
+                    l.step("search", detail, null, fuller(detail, query), null);
+                }
+                case "mcp_tool_call" -> l.step("command", "Tool " + Json.strOr(item, "", "tool"), null, null, null);
                 default -> { }
             }
+        }
+
+        /** A reasoning item's text: its own, else every summary part joined (Codex sends one part per paragraph). */
+        static String reasoningText(Map<String, Object> item) {
+            String text = Json.str(item, "text");
+            if (text != null) return text;
+            StringBuilder b = new StringBuilder();
+            for (Object part : Json.list(item, "summary")) {
+                String t = part instanceof String s ? s : Json.str(part, "text");
+                if (t == null || t.isBlank()) continue;
+                if (!b.isEmpty()) b.append("\n\n");
+                b.append(t.strip());
+            }
+            return b.isEmpty() ? null : b.toString();
         }
 
         @Override
@@ -816,6 +954,25 @@ final class CliAgent implements AgentBackend {
             if (limitWording(detail)) throw new LimitReached(limitLine(detail));
             throw new IOException("Codex failed" + (exitCode != 0 ? " (exit " + exitCode + ")" : "") + ": " + clip(detail.isEmpty() ? "no reply" : lastLines(detail, 3), 400));
         }
+    }
+
+    /** The whole text when the one-line detail shortened it, else null (the detail says it all). */
+    static String fuller(String detail, String whole) {
+        if (whole == null || whole.isBlank()) return null;
+        return detail != null && detail.contains(whole.strip()) ? null : whole;
+    }
+
+    /** A tool result's text: a string, or its text blocks joined. */
+    static String resultText(Object content) {
+        if (content instanceof String s) return s;
+        StringBuilder b = new StringBuilder();
+        for (Object block : content instanceof List<?> list ? list : List.of()) {
+            String t = Json.str(block, "text");
+            if (t == null) continue;
+            if (!b.isEmpty()) b.append('\n');
+            b.append(t);
+        }
+        return b.isEmpty() ? null : b.toString();
     }
 
     static String lastLines(String text, int n) {

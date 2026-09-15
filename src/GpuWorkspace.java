@@ -52,9 +52,13 @@ final class GpuWorkspace {
     final Map<String, String> doing = new HashMap<>();
     final Map<String, Double> statusChanged = new HashMap<>();
     final ConcurrentLinkedQueue<Runnable> pending = new ConcurrentLinkedQueue<>();
+    /** Shell sessions for the Terminal panel and the phone (instance-wide, not per project). */
+    final Terminals terminals = new Terminals(Assets.path("terminal", "pty_host.py"), this::post);
     final List<LogLine> log = new ArrayList<>();
     final List<Activity> activity = new ArrayList<>();
     final Conversations conversations = new Conversations();
+    /** This session's agent turns; the chats show them (see AgentProcess). */
+    final AgentProcess.Book processes = new AgentProcess.Book();
     String selected, repo = Path.of("").toAbsolutePath().toString(), status = "Ready";
     boolean busy, unsaved;
     double runStarted;
@@ -75,6 +79,9 @@ final class GpuWorkspace {
     LivePanel live;
     ChatPanel chat;
     Overlays overlays;
+    /** File, Edit, View… along the top, and the breadcrumbs and caret line along the bottom. */
+    MenuBar menuBar;
+    StatusBar statusBar;
     /** The phone remote (REMOTE.md); null until the window exists. */
     RemoteServer remote;
     /** Files in chats (see {@link Attachments}): the workspace's attachments folder, or a throwaway folder for the smoke render and demos. */
@@ -82,12 +89,16 @@ final class GpuWorkspace {
     /** Builds of the open project (see {@link BuildRunner}); follows {@code repo}. */
     BuildRunner builds;
     BuildPanel buildPanel;
+    TerminalPanel terminalPanel;
     AttachmentImages images;
     AttachmentViewer viewer;
     private double attachmentsCleanedAt;
 
     float zoom = 1;
     boolean reducedMotion;
+    /** How chats show what agents did: {@link #PROCESS_COLLAPSED}, {@link #PROCESS_EXPANDED} or {@link #PROCESS_HIDDEN}. */
+    int processView;
+    static final int PROCESS_COLLAPSED = 0, PROCESS_EXPANDED = 1, PROCESS_HIDDEN = 2;
     /** Team runs work in a fresh git worktree (true) or directly in the project folder. */
     boolean isolateRuns = true;
     /** Discussion rounds per bubble meeting before the lead decides. */
@@ -221,6 +232,7 @@ final class GpuWorkspace {
         }
         agents = layout.syncAgents(agents);
         conversations.clear();
+        processes.clear();
         conversations.load(storage.resolve("chats"));
     }
 
@@ -390,11 +402,15 @@ final class GpuWorkspace {
             project = new ProjectPanel(this);
             live = new LivePanel(this);
             buildPanel = new BuildPanel(this);
+            terminalPanel = new TerminalPanel(this);
             chat = new ChatPanel(this);
             images = new AttachmentImages(this);
             images.synchronous = smoke;
             viewer = new AttachmentViewer(this);
             overlays = new Overlays(this);
+            menuBar = new MenuBar(this);
+            statusBar = new StatusBar(this);
+            statusBar.synchronous = smoke;
             execution = new TeamRunner(this);
             if (smoke) remote = new RemoteServer(this, null, new RemoteServer.Options(false, false, false, "smoke-preview-token-4Vq9", RemoteServer.DEFAULT_PORT,
                     List.of("100.101.102.103", "pointbridge-pc.tail4f2a.ts.net"), null));
@@ -466,6 +482,7 @@ final class GpuWorkspace {
             if (execution != null && execution.busy()) execution.stop();
             if (chatsDirty) saveChats();
             if (remote != null) remote.close();
+            terminals.closeAll();
             if (ui != null) ui.destroyCursors();
             if (icons != null) icons.close();
             if (images != null) images.close();
@@ -496,6 +513,7 @@ final class GpuWorkspace {
             if (ui.pressed != null) {
                 if (ui.pressed.equals("canvas")) canvas.drag();
                 else if (ui.pressed.equals("code")) code.drag();
+                else if (ui.pressed.equals(TerminalPanel.FOCUS)) terminalPanel.drag();
                 else if (ui.pressed.equals("viewer.image")) viewer.drag();
                 else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
             }
@@ -510,9 +528,7 @@ final class GpuWorkspace {
         glfwSetScrollCallback(window, (win, x, y) -> { pacer.input(glfwGetTime()); scroll(y); });
         glfwSetCharCallback(window, (win, codepoint) -> {
             pacer.input(glfwGetTime());
-            if (swallowChar) { swallowChar = false; return; }
-            if ("code".equals(ui.focus) && overlays != null && !overlays.blocking()) { if (code.character(codepoint)) dirty = true; return; }
-            if (ui.character(codepoint)) dirty = true;
+            character(codepoint);
         });
         glfwSetKeyCallback(window, (win, key, scan, action, mods) -> { pacer.input(glfwGetTime()); key(key, action, mods); });
         glfwSetWindowCloseCallback(window, win -> { if (execution.busy()) execution.stop(); });
@@ -594,7 +610,7 @@ final class GpuWorkspace {
 
     private void draw() {
         float w = ui.w, h = ui.h;
-        float rail = 44, top = 26, gap = 6, bottom = h - 6, right = w - 6;
+        float rail = 44, top = MenuBar.HEIGHT, gap = 6, bottom = h - StatusBar.HEIGHT, right = w - 6;
         float chatW = Ui.clamp(w * .28f, 300, 460), chatX = right - chatW;
         float leftX = rail, leftW = Ui.clamp(w * .1f, 150, 230);
         float centerX = leftX + leftW + gap, centerW = chatX - gap - centerX;
@@ -606,8 +622,11 @@ final class GpuWorkspace {
         if (center == Center.TEAM) canvas.draw(centerX, top, centerW, centerH);
         else code.draw(centerX, top, centerW, centerH);
         drawCenterSwitch(centerX, top);
-        live.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
+        if (terminalOpen) terminalPanel.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
+        else live.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
         chat.draw(chatX, top, chatW, bottom - top);
+        menuBar.draw(rail + 4);
+        statusBar.draw(leftX + 13, bottom, right - 13 - (leftX + 13));
         if (center == Center.TEAM) canvas.drawOverlay();
         viewer.draw();
         overlays.draw();
@@ -621,7 +640,7 @@ final class GpuWorkspace {
 
     private void drawRail(float rail, float top, float bottom) {
         float size = 20;
-        if (logo != 0) gpu.image(logo, (rail - size) / 2, 4, size, size, 0xfffefefe); // the logo is white: tint it with the theme's text
+        if (logo != 0) gpu.image(logo, (rail - size) / 2, (top - size) / 2, size, size, 0xfffefefe); // the logo is white: tint it with the theme's text
         float bx = (rail - 30) / 2;
         ui.iconButton("rail.add", "user-plus", bx, top + 2, 30, 16, "Add agent", () -> { center = Center.TEAM; canvas.addAgentAtCenter(); });
         ui.iconButton("rail.group", "layers", bx, top + 36, 30, 16, "New bubble from selection\tG", this::groupSelection);
@@ -650,22 +669,28 @@ final class GpuWorkspace {
                     ui.focus("code");
                     code.press(button, mods);
                 } else {
-                    if (Objects.equals(focusBefore, ui.focus) && (id == null || ui.input(id) == null)) ui.focus(null);
+                    // The menu bar and the status bar leave the keyboard where it was, so Edit rows act on it.
+                    boolean keepsFocus = id != null && (id.startsWith("menubar.") || id.startsWith("status.") || (id.startsWith("menu.") && overlays.barMenuOpen() >= 0));
+                    if (Objects.equals(focusBefore, ui.focus) && !keepsFocus && (id == null || ui.input(id) == null)) ui.focus(null);
                     if ("canvas".equals(id)) canvas.press(button, mods);
+                    if (TerminalPanel.FOCUS.equals(id)) terminalPanel.press(mods);
                 }
             } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
                 Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
                 if (overlays.menuOpen()) overlays.closeMenu();
                 else if (hit != null && hit.id().equals("canvas")) canvas.contextMenu();
                 else if (hit != null && hit.id().equals("code")) code.press(button, mods);
+                else if (hit != null && hit.id().equals(TerminalPanel.FOCUS)) terminalPanel.contextMenu();
             } else if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
                 Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
                 if (hit != null && hit.id().equals("canvas")) { ui.pressed = "canvas"; canvas.press(button, mods); }
                 else if (hit != null && hit.id().startsWith("code")) code.press(button, mods);
+                else if (hit != null && hit.id().equals(TerminalPanel.FOCUS)) terminalPanel.paste();
             }
         } else if (action == GLFW_RELEASE) {
             if ("canvas".equals(ui.pressed)) canvas.release();
             if ("code".equals(ui.pressed)) code.release();
+            if (TerminalPanel.FOCUS.equals(ui.pressed)) terminalPanel.release();
             if ("viewer.image".equals(ui.pressed)) viewer.release();
             if (button == GLFW_MOUSE_BUTTON_LEFT) ui.release();
             else if (button == GLFW_MOUSE_BUTTON_MIDDLE) ui.pressed = null;
@@ -681,13 +706,28 @@ final class GpuWorkspace {
         else if (id.startsWith("code")) code.scroll(dy);
         else if (id.startsWith("tree")) project.scroll(dy);
         else if (id.startsWith("live")) live.scroll(dy);
+        else if (id.startsWith(TerminalPanel.FOCUS)) terminalPanel.scroll(dy);
         else if (id.startsWith("chat")) chat.scroll(dy);
         else if (id.startsWith("parent.")) overlays.scrollChooser(dy);
         else if (id.startsWith("projects.")) overlays.scrollProjects(dy);
+        else if (id.startsWith("templates.")) overlays.scrollTemplates(dy);
         else if (id.startsWith("viewer.")) viewer.scroll(dy);
     }
 
+    /** A key pressed on behalf of a menu row, exactly as if it came from the keyboard. */
+    void pressKey(int key, int mods) { key(key, GLFW_PRESS, mods); }
+
+    /** A typed character (GLFW's character callback), after the key that produced it went through {@link #key}. */
+    private void character(int codepoint) {
+        if (swallowChar) { swallowChar = false; return; }
+        if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus) && overlays != null && !overlays.blocking()) { terminalPanel.character(codepoint); dirty = true; return; }
+        if ("code".equals(ui.focus) && overlays != null && !overlays.blocking()) { if (code.character(codepoint)) dirty = true; return; }
+        if (ui.character(codepoint)) dirty = true;
+    }
+
     private void key(int key, int action, int mods) {
+        // Letting go of Alt hides the menu bar's underlined letters.
+        if (action == GLFW_RELEASE && (key == GLFW_KEY_LEFT_ALT || key == GLFW_KEY_RIGHT_ALT)) dirty = true;
         if (action != GLFW_PRESS && action != GLFW_REPEAT) return;
         dirty = true;
         swallowChar = false;
@@ -695,7 +735,14 @@ final class GpuWorkspace {
         if (ctrl && (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD)) { setZoom(zoom + .1f); return; }
         if (ctrl && (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT)) { setZoom(zoom - .1f); return; }
         if (ctrl && (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0)) { setZoom(1); return; }
-        if (overlays.key(key, mods)) return;
+        boolean menuWasOpen = overlays.menuOpen();
+        if (overlays.key(key, mods)) {
+            if (menuWasOpen) swallowChar = true; // a letter that picked a row isn't typed anywhere
+            return;
+        }
+        // A focused terminal takes every key but its own copy and paste, Alt+F12 and zoom (above).
+        if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus) && !viewer.isOpen() && terminalPanel.key(key, mods)) return;
+        if (menuBar != null && !viewer.isOpen() && menuBar.key(key, mods)) { swallowChar = true; return; }
         if (ctrl && !shift && key == GLFW_KEY_B && !viewer.isOpen()) { buildShortcut(); return; }
         if (viewer.isOpen()) { viewer.key(key, mods); return; }
         if ("code".equals(ui.focus)) {
@@ -755,10 +802,22 @@ final class GpuWorkspace {
 
     // ── Team edits ────────────────────────────────────────────────────────
 
-    boolean editable() {
-        if (!busy) return true;
-        overlays.toast("Wait for the run to finish before editing the team.", Overlays.WARN);
-        return false;
+    /**
+     * Team and bubble edits are fine while jobs run: each job works from a copy of the team taken when it started. Only
+     * agents with a turn running or waiting can't be changed or removed ({@link #editable(Collection)}).
+     */
+    boolean editable() { return true; }
+
+    /** False (with a toast) when one of these agents is working or has work waiting. */
+    boolean editable(Collection<String> agentIds) {
+        if (execution == null) return true;
+        for (String id : agentIds) {
+            if (!execution.agentBusy(id)) continue;
+            Team.Agent a = agent(id);
+            overlays.toast((a == null ? "That agent" : a.name()) + " is working. Stop it or wait for its turn to end before changing it.", Overlays.WARN);
+            return false;
+        }
+        return true;
     }
 
     /** Applies a team or bubble change, re-derives reporting lines and validates, reporting failures as a toast. */
@@ -857,7 +916,7 @@ final class GpuWorkspace {
     void copyAgents(boolean cut) {
         List<Team.Agent> picked = selectedAgents();
         if (picked.isEmpty()) { overlays.toast("Select agents to copy.", Overlays.INFO); return; }
-        if (cut && !editable()) return;
+        if (cut && !editable(picked.stream().map(Team.Agent::id).toList())) return;
         putClipboard(AgentClipboard.encode(picked, layout.positions));
         String what = picked.size() == 1 ? picked.getFirst().name() : picked.size() + " agents";
         if (!cut) { overlays.toast("Copied " + what, Overlays.OK); return; }
@@ -930,7 +989,7 @@ final class GpuWorkspace {
     }
 
     void removeAgent(String id) {
-        if (!editable()) return;
+        if (!editable(List.of(id))) return;
         if (agents.size() <= 1) { overlays.toast("A team needs at least one agent.", Overlays.WARN); return; }
         Team.Agent removed = agent(id);
         agents.removeIf(a -> a.id().equals(id));
@@ -974,16 +1033,18 @@ final class GpuWorkspace {
         return change(() -> layout.setLead(home, next), (nextAgent == null ? "The next member" : nextAgent.name()) + " now leads " + home.name);
     }
 
-    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args) {
+    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args) { updateAgent(id, name, provider, model, role, effort, args, null); }
+
+    /** {@code routes} null keeps the agent's routing choice. */
+    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args, Boolean routes) {
         for (int i = 0; i < agents.size(); i++) {
             Team.Agent old = agents.get(i);
-            if (old.id().equals(id)) agents.set(i, new Team.Agent(id, name, provider, model, role, old.parent(), effort, args));
+            if (old.id().equals(id)) agents.set(i, new Team.Agent(id, name, provider, model, role, old.parent(), effort, args, routes == null ? old.routes() : routes));
         }
         unsaved = true;
     }
 
     void save() {
-        if (busy) { overlays.toast("Saving is disabled while a run is active.", Overlays.WARN); return; }
         if (!persist) return;
         try {
             agents = layout.syncAgents(agents);
@@ -994,6 +1055,103 @@ final class GpuWorkspace {
         } catch (Exception e) {
             overlays.toast(e.getMessage(), Overlays.ERROR);
         }
+    }
+
+    // ── Team templates ────────────────────────────────────────────────────
+
+    private Path demoTemplates;
+
+    /** Saved team layouts, shared by every project: templates/ in the data folder, a throwaway folder in demos and tests. */
+    final TeamTemplates templates = new TeamTemplates(() -> {
+        if (GpuWorkspace.this.persist) return GpuWorkspace.this.store.root.resolve("templates");
+        if (demoTemplates == null) demoTemplates = temporaryStore().resolve("templates");
+        return demoTemplates;
+    });
+
+    /** The open project's folder name, which templates turn into {project}. */
+    String projectName() {
+        Path name = projectPath().getFileName();
+        return name == null ? repo : name.toString();
+    }
+
+    /** Team menu, canvas menu: save the current layout as a template (asks for a name). */
+    void saveTeamTemplate() { overlays.saveTemplate(); }
+
+    /** Team menu, canvas menu, the starter team's hint: the templates manager. */
+    void openTeamTemplates() { templates.reload(); overlays.templates(); }
+
+    /**
+     * Saves the team as template {@code name}. A name another template has is replaced only with {@code overwrite}
+     * (keeping its id); otherwise returns that template without saving. Returns the saved template, or null after an
+     * error toast.
+     */
+    TeamTemplates.Template saveTemplate(String name, boolean placeholders, boolean overwrite) {
+        String problem = TeamTemplates.nameProblem(name);
+        if (problem != null) { overlays.toast(problem, Overlays.WARN); return null; }
+        TeamTemplates.Template existing = templates.byName(name);
+        if (existing != null && !overwrite) return existing;
+        try {
+            agents = layout.syncAgents(agents);
+            TeamTemplates.Template t = TeamTemplates.capture(existing != null ? existing.id() : TeamTemplates.newId(), name,
+                    existing != null ? existing.created() : System.currentTimeMillis(), agents, layout, projectName(), placeholders);
+            TeamTemplates.Template saved = templates.write(t);
+            overlays.toast((existing != null ? "Replaced template “" : "Saved template “") + saved.name() + "”", Overlays.OK);
+            return saved;
+        } catch (IOException | RuntimeException e) {
+            overlays.toast("Couldn't save the template: " + e.getMessage(), Overlays.ERROR);
+            return null;
+        }
+    }
+
+    /**
+     * Applies a template: REPLACE swaps the whole team for it, ADD puts it beside the team under the main bubble. Refused
+     * during a run, like other team edits. Returns what was added, or null when refused (with a toast).
+     */
+    TeamTemplates.Applied applyTemplate(String id, TeamTemplates.Mode mode) {
+        TeamTemplates.Template t = templates.byId(id);
+        if (t == null) { overlays.toast("That template no longer exists.", Overlays.WARN); return null; }
+        if (mode == TeamTemplates.Mode.REPLACE && busy) { overlays.toast("Replacing the team waits until nothing is running.", Overlays.WARN); return null; }
+        BubbleLayout result = new BubbleLayout();
+        TeamTemplates.Applied applied;
+        try {
+            Point2D.Float at = canvas != null && ui != null ? canvas.viewCenter() : new Point2D.Float(0, 0);
+            applied = TeamTemplates.apply(t, mode, agents, layout, result, projectName(), at);
+        } catch (IllegalArgumentException e) {
+            overlays.toast(e.getMessage(), Overlays.WARN);
+            return null;
+        }
+        Set<String> kept = new HashSet<>();
+        applied.agents().forEach(a -> kept.add(a.id()));
+        List<String> gone = new ArrayList<>();
+        agents.forEach(a -> { if (!kept.contains(a.id())) gone.add(Conversations.agentKey(a.id())); });
+        layout.bubbles.forEach(b -> { if (result.byId(b.id) == null) gone.add(Conversations.bubbleKey(b.id)); });
+        String message = mode == TeamTemplates.Mode.REPLACE
+                ? "The team is now “" + t.name() + "”"
+                : "Added “" + t.name() + "”: " + TeamTemplates.summary(applied.agentIds().size(), applied.bubbleIds().size());
+        boolean changed = change(() -> {
+            TeamTemplates.copy(result, layout);
+            agents = new ArrayList<>(applied.agents());
+        }, null);
+        if (!changed) return null;
+        gone.forEach(conversations::close);
+        selection.clear();
+        if (mode == TeamTemplates.Mode.REPLACE) {
+            selected = head().id();
+            selection.add(selected);
+        } else {
+            selection.addAll(applied.agentIds());
+            selected = applied.agentIds().getFirst();
+        }
+        if (canvas != null && ui != null) {
+            if (mode == TeamTemplates.Mode.REPLACE) canvas.projectChanged();
+            applied.agentIds().forEach(canvas::born);
+            for (String b : applied.bubbleIds()) canvas.bubbleBorn(layout.byId(b));
+            canvas.fit(true);
+        }
+        center = Center.TEAM;
+        Sounds.attach();
+        overlays.toast(message, Overlays.OK);
+        return applied;
     }
 
     // ── Navigation hooks used by panels ───────────────────────────────────
@@ -1011,6 +1169,19 @@ final class GpuWorkspace {
     }
 
     Path projectPath() { return Path.of(repo); }
+
+    // ── Terminal (hook shared by the menu bar and the terminal panel) ─────
+
+    /** Whether the Terminal panel is showing in place of the Live panel. */
+    boolean terminalOpen;
+
+    /** View → Terminal, Alt F12 and the terminal icon: swaps the Live panel for the Terminal panel and back. */
+    void toggleTerminal() {
+        terminalOpen = !terminalOpen;
+        // Output only wakes the frame loop while the panel shows it.
+        terminals.desktopWatching = terminalOpen;
+        if (ui != null) ui.focus(terminalOpen ? TerminalPanel.FOCUS : null);
+    }
 
     // ── Builds ────────────────────────────────────────────────────────────
 
@@ -1283,8 +1454,25 @@ final class GpuWorkspace {
     }
 
     Conversations.Message postMessage(String key, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files) {
+        return postMessage(key, author, text, kind, files, List.of());
+    }
+
+    /** The same holding the agent turns it came out of. */
+    Conversations.Message postMessage(String key, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files, List<AgentProcess.Run> runs) {
         chatsDirty = true;
-        return conversations.post(chatKey(key), author, text, kind, ui == null ? 0 : ui.time, files);
+        return conversations.post(chatKey(key), author, text, kind, ui == null ? 0 : ui.time, files, runs);
+    }
+
+    /** A step or result reached a turn a message already holds (a report or hand-off row after the reply): save it too. */
+    void processChanged(String id) {
+        AgentProcess.Run run = processes.get(id);
+        if (run != null && processes.attached(run)) chatsDirty = true;
+    }
+
+    /** Reads a saved turn's steps when someone opens it; false when they aren't kept (or nothing is saved in a demo). */
+    boolean loadProcessSteps(String key, AgentProcess.Run run) {
+        if (run.loaded()) return true;
+        return persist && AgentProcess.loadSteps(storage.resolve("chats"), key, run);
     }
 
     /** Deletes attachments that no message or composer uses once they are a day old; the sweep runs off the UI thread. */
@@ -1334,6 +1522,15 @@ final class GpuWorkspace {
         if (key == null || !key.startsWith("agent:")) return null;
         BubbleLayout.Bubble b = layout.groupOf(Conversations.targetId(key));
         return b != null && b.members.size() == 1 && !layout.children(b).isEmpty() ? b : null;
+    }
+
+    /** The agent who takes a message sent to {@code key} first: the chat's agent, or the lead of the team it asks. */
+    String answeringAgent(String key) {
+        String target = chatKey(key);
+        BubbleLayout.Bubble team = teamOfChat(target);
+        if (team == null && !Conversations.isBubble(target)) return Conversations.targetId(target);
+        BubbleLayout.Bubble b = team != null ? team : layout.byId(Conversations.targetId(target));
+        return b == null ? null : layout.lead(b);
     }
 
     /** Sends a chat message the way the desktop composer does: to a bubble, to the team a lone agent's chat speaks for, or to the agent. */
@@ -1424,6 +1621,20 @@ final class GpuWorkspace {
         saveSettings();
     }
 
+    void setProcessView(int value) {
+        processView = Math.max(PROCESS_COLLAPSED, Math.min(PROCESS_HIDDEN, value));
+        saveSettings();
+    }
+
+    static String processViewName(int value) {
+        return switch (value) { case PROCESS_EXPANDED -> "expanded"; case PROCESS_HIDDEN -> "hidden"; default -> "collapsed"; };
+    }
+
+    /** A saved or sent choice; -1 when it isn't one. */
+    static int processViewValue(String name) {
+        return switch (name == null ? "" : name) { case "collapsed" -> PROCESS_COLLAPSED; case "expanded" -> PROCESS_EXPANDED; case "hidden" -> PROCESS_HIDDEN; default -> -1; };
+    }
+
     void setIsolateRuns(boolean value) {
         isolateRuns = value;
         saveSettings();
@@ -1482,6 +1693,7 @@ final class GpuWorkspace {
             if (file != null && Files.exists(file)) try (Reader r = Files.newBufferedReader(file)) { p.load(r); }
             zoom = Ui.clamp(Float.parseFloat(p.getProperty("zoom", "1")), .7f, 1.6f);
             reducedMotion = Boolean.parseBoolean(p.getProperty("reducedMotion", "false"));
+            processView = Math.max(0, processViewValue(p.getProperty("processView", "collapsed")));
             pacer.cap = frameCap(p.getProperty("frameRate", String.valueOf(FramePacer.DEFAULT_CAP)));
             gpuChoice = GpuChoice.NVIDIA.equals(p.getProperty("gpu")) ? GpuChoice.NVIDIA : GpuChoice.INTEGRATED;
             isolateRuns = Boolean.parseBoolean(p.getProperty("isolateRuns", "true"));
@@ -1518,6 +1730,7 @@ final class GpuWorkspace {
             Properties p = new Properties();
             p.setProperty("zoom", Float.toString(zoom));
             p.setProperty("reducedMotion", Boolean.toString(reducedMotion));
+            p.setProperty("processView", processViewName(processView));
             p.setProperty("frameRate", pacer.cap <= 0 ? "display" : Integer.toString(pacer.cap));
             p.setProperty("gpu", gpuChoice);
             p.setProperty("isolateRuns", Boolean.toString(isolateRuns));
@@ -1580,6 +1793,7 @@ final class GpuWorkspace {
                 if (ui.pressed != null) {
                     if (ui.pressed.equals("canvas")) canvas.drag();
                     else if (ui.pressed.equals("code")) code.drag();
+                    else if (ui.pressed.equals(TerminalPanel.FOCUS)) terminalPanel.drag();
                     else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
                 }
                 dirty = true;
@@ -1609,6 +1823,12 @@ final class GpuWorkspace {
             activity.add(new Activity(a[0], a[1], a[2], a[3].isEmpty() ? null : a[3], System.currentTimeMillis(), -10));
         for (String line : List.of("── UI lead · claude ──", "Reading src/Overlays.java and src/Ui.java", "exec: ./run.sh --gpu-smoke", "GPU smoke PASS"))
             log.add(new LogLine("ui", line, -10));
+        // A real shell for the phone's terminal to attach to (the demo's server has the Terminal switch on).
+        try {
+            terminals.open(Terminals.DESKTOP, 100, 30, projectPath(), null);
+        } catch (IOException e) {
+            System.err.println("Pointbridge: skipped the demo terminal: " + e.getMessage());
+        }
         simulated = new DemoTour.SimulatedRun(this);
         execution = simulated;
     }
@@ -1767,6 +1987,7 @@ final class GpuWorkspace {
         code.smokeFind("anchor"); smokeFrame(10.0); smokeFrame(10.5); written.add(capture("out/gpu-smoke-code-find.png"));
         code.smokeCompletion("\n        float fit = Ui.c"); smokeFrame(10.6); smokeFrame(10.9); written.add(capture("out/gpu-smoke-completion.png"));
         ui.focus(null);
+        smokeChrome(written);
 
         // Live panel: each tab against a throwaway repository with an agent worktree (deleted afterwards).
         center = Center.TEAM;
@@ -1791,6 +2012,7 @@ final class GpuWorkspace {
         }
 
         smokeBuild(written);
+        smokeTerminal(written);
 
         // Canvas interactions: hover cards and orbs, dragging an agent out, dragging a link handle.
         center = Center.TEAM;
@@ -2055,6 +2277,7 @@ final class GpuWorkspace {
         if (agents.size() != before + 4) throw new IllegalStateException("cut failed: " + agents.size());
         smokeFrame(47.2);
         written.addAll(smokeAttachments());
+        written.addAll(smokeTemplates());
         System.out.println("GPU smoke PASS: " + glGetString(GL_RENDERER) + " / " + glGetString(GL_VERSION) + " → " + String.join(", ", written));
     }
 
@@ -2133,6 +2356,79 @@ final class GpuWorkspace {
         thread.pending.clear();
         smokeFrame(50.5);
         System.out.println("smoke: attachments OK (" + thread.messages.stream().mapToInt(m -> m.attachments().size()).sum() + " files in " + key + ")");
+        return written;
+    }
+
+    /**
+     * Team templates on a throwaway folder: the save dialog (with the project-name option), the manager with two
+     * templates, the Team menu's Templates submenu, and the starter team's hint; the team is put back afterwards.
+     */
+    private List<String> smokeTemplates() throws Exception {
+        List<String> written = new ArrayList<>();
+        overlays.closeNow();
+        overlays.closeMenu();
+        center = Center.TEAM;
+        ui.focus(null);
+        ui.mx = -100; ui.my = -100;
+        List<Team.Agent> team = new ArrayList<>(agents);
+        BubbleLayout keep = new BubbleLayout();
+        TeamTemplates.copy(layout, keep);
+
+        // A role that names the project, so the dialog offers the placeholder.
+        Team.Agent lead = agents.getFirst();
+        agents.set(0, new Team.Agent(lead.id(), lead.name(), lead.provider(), lead.model(), "Turns requests for " + projectName() + " into a plan.", lead.parent(), lead.effort(), lead.args()));
+        overlays.saveTemplate();
+        smokeFrame(51.0);
+        smokeFrame(51.3);
+        written.add(capture("out/gpu-smoke-template-save.png"));
+        overlays.closeNow();
+        if (saveTemplate("Pointbridge team", true, false) == null || saveTemplate("Review crew", false, false) == null || templates.list().size() != 2)
+            throw new IllegalStateException("saving templates failed: " + templates.list());
+        if (!templates.byName("pointbridge team").agents().getFirst().role().contains(TeamTemplates.PLACEHOLDER)) throw new IllegalStateException("the placeholder wasn't written");
+
+        openTeamTemplates();
+        smokeFrame(51.5);
+        smokeFrame(51.8);
+        written.add(capture("out/gpu-smoke-templates.png"));
+        Ui.Hit add = ui.hit("templates.add.0");
+        if (add == null) throw new IllegalStateException("no Add button in the templates manager");
+        overlays.closeNow();
+
+        // Team, then Up to its last row (Templates), Right into the list and Right again into a template's actions.
+        menuBar.open(MenuBar.menuForMnemonic('T'), true);
+        smokeFrame(52.0);
+        overlays.key(GLFW_KEY_UP, 0);
+        overlays.key(GLFW_KEY_RIGHT, 0);
+        smokeFrame(52.2);
+        overlays.key(GLFW_KEY_RIGHT, 0);
+        smokeFrame(52.4);
+        smokeFrame(52.8);
+        written.add(capture("out/gpu-smoke-templates-menu.png"));
+        overlays.closeMenu();
+        ui.mx = -100; ui.my = -100;
+
+        // The starter team a new project gets: the canvas offers the templates.
+        agents = Team.defaults();
+        layout.clear();
+        layout.seed(agents);
+        agents = layout.syncAgents(agents);
+        canvas.projectChanged();
+        smokeFrame(53.0);
+        smokeFrame(53.4);
+        written.add(capture("out/gpu-smoke-templates-starter.png"));
+        if (ui.hit("canvas.templates") == null) throw new IllegalStateException("the starter team shows no template hint");
+
+        TeamTemplates.Applied applied = applyTemplate(templates.byName("Pointbridge team").id(), TeamTemplates.Mode.REPLACE);
+        if (applied == null || agents.size() != team.size() || agents.stream().noneMatch(a -> a.role().contains(projectName())))
+            throw new IllegalStateException("applying the template didn't rebuild the team");
+        overlays.closeNow();
+
+        agents = team;
+        TeamTemplates.copy(keep, layout);
+        layout.reconcile(agents);
+        canvas.projectChanged();
+        smokeFrame(53.6);
+        System.out.println("smoke: templates OK (" + templates.list().size() + " in " + templates.folder() + ")");
         return written;
     }
 
@@ -2241,6 +2537,145 @@ final class GpuWorkspace {
         System.out.println("smoke: build OK (" + problems.size() + " problems, " + builds.lines().size() + " output lines)");
     }
 
+    /**
+     * The menu bar and the status bar: the status bar under a two-line selection in a method, File opened from the
+     * keyboard with Recent Projects open, Edit in Light+, and the menu model's keyboard paths checked on the way.
+     */
+    private void smokeChrome(List<String> written) throws Exception {
+        closeCompletionForSmoke();
+        openFile(Path.of(repo, "src", "Ui.java"), 1);
+        code.smokeSelection("void segmented(");
+        ui.focus("code");
+        smokeFrame(10.95);
+        smokeFrame(10.96);
+        written.add(capture("out/gpu-smoke-statusbar.png"));
+        if (code.status() == null || code.status().selectedLines() != 2) throw new IllegalStateException("smoke: the selection should span two lines");
+
+        menuBar.open(0, true);
+        smokeFrame(10.97);
+        overlays.key(GLFW_KEY_DOWN, 0);
+        overlays.key(GLFW_KEY_DOWN, 0);
+        overlays.key(GLFW_KEY_RIGHT, 0); // Recent Projects opens beside its row
+        smokeFrame(10.98);
+        smokeFrame(10.99);
+        written.add(capture("out/gpu-smoke-menubar-file.png"));
+        overlays.key(GLFW_KEY_LEFT, 0);
+        overlays.key(GLFW_KEY_RIGHT, 0);
+        if (overlays.barMenuOpen() != 0) throw new IllegalStateException("smoke: Right on Recent Projects should open its submenu, not the next menu");
+        overlays.key(GLFW_KEY_ESCAPE, 0);
+        overlays.key(GLFW_KEY_UP, 0);
+        overlays.key(GLFW_KEY_RIGHT, 0); // Open Project has no submenu: Right moves on to the Edit menu
+        if (overlays.barMenuOpen() != 1) throw new IllegalStateException("smoke: Right should move to the Edit menu, got " + overlays.barMenuOpen());
+        Palette.apply(Palette.byId("light-plus"));
+        smokeFrame(11.0);
+        smokeFrame(11.01);
+        written.add(capture("out/gpu-smoke-menubar-light.png"));
+        Palette.apply(Palette.THEMES.getFirst());
+        overlays.key(GLFW_KEY_ESCAPE, 0);
+        if (overlays.menuOpen()) throw new IllegalStateException("smoke: Escape should close the menu");
+        center = Center.TEAM;
+        smokeFrame(11.02);
+        written.add(capture("out/gpu-smoke-statusbar-team.png"));
+        center = Center.CODE;
+        ui.focus(null);
+    }
+
+    private void closeCompletionForSmoke() {
+        if (code.completionOpen()) code.key(GLFW_KEY_ESCAPE, 0);
+    }
+
+    /** The Terminal panel in place of Live: two sessions running a scripted build (real shells), a selection, Light+. */
+    private void smokeTerminal(List<String> written) throws Exception {
+        center = Center.TEAM;
+        overlays.closeNow();
+        terminals.shellOverride = List.of("bash", "--norc", "--noprofile", "-i");
+        String prompt = "printf '\\033[1;32m~/Projects/nilmod\\033[0m $ '";
+        // Ten rows: all of it fits the smoke window's panel.
+        String script = String.join("; ",
+                "printf '\\033]0;nilmod: gradle\\007'",
+                prompt, "printf './gradlew build\\n> Task :compileJava\\n> Task :test \\033[2mUP-TO-DATE\\033[0m\\n'",
+                "printf '\\033[1;32mBUILD SUCCESSFUL\\033[0m in 4s\\n7 actionable tasks: \\033[1m5 executed\\033[0m, 2 up-to-date\\n'",
+                prompt, "printf 'git status -s\\n \\033[31mM\\033[0m src/main/java/net/nil/NilMod.java\\n\\033[32mA\\033[0m  src/main/java/net/nil/Glow.java\\n'",
+                "i=16; while [ $i -le 57 ]; do printf \"\\033[48;5;${i}m \"; i=$((i+1)); done; printf '\\033[0m  \\033[1;34mbuild\\033[0m  \\033[1;32mgradlew\\033[0m  settings.gradle\\n'",
+                prompt, "printf 'smoke-ready'", "exec sleep 120");
+        Terminals.Session build = terminals.open(Terminals.DESKTOP, 120, 16, projectPath(), script);
+        Terminals.Session second = terminals.open(Terminals.DESKTOP, 120, 16, projectPath(), "printf '\\033]0;~/Projects/pointbridge\\007second terminal\\n'; exec sleep 120");
+        terminalOpen = true;
+        terminalPanel.smokeActivate(build.id);
+        ui.focus(TerminalPanel.FOCUS);
+        smokeFrame(12.9);
+        long deadline = System.currentTimeMillis() + 8000;
+        int readyRow = -1;
+        while (readyRow < 0 && System.currentTimeMillis() < deadline) {
+            synchronized (build.emu) {
+                for (int r = 0; r < build.emu.rows(); r++) if (build.emu.line(r).text(0, build.emu.cols()).contains("BUILD SUCCESSFUL")) readyRow = r;
+                if (readyRow >= 0 && !build.emu.line(build.emu.cursorY()).text(0, build.emu.cols()).contains("smoke-ready")) readyRow = -1;
+            }
+            Thread.sleep(20);
+        }
+        if (readyRow < 0) {
+            StringBuilder screen = new StringBuilder();
+            synchronized (build.emu) { for (int r = 0; r < build.emu.rows(); r++) screen.append(build.emu.line(r).text(0, build.emu.cols()).stripTrailing()).append('\n'); }
+            throw new IllegalStateException("smoke: the terminal script didn't finish (" + build.cols() + "x" + build.rows() + ", running " + build.running() + "):\n" + screen);
+        }
+        synchronized (build.emu) { build.emu.feed("\u001b[11D\u001b[K"); } // the marker, not part of the picture
+        terminalPanel.smokeSelect(build.id, readyRow, 0, 15);
+        smokeFrame(13.0);
+        smokeFrame(13.05);
+        written.add(capture("out/gpu-smoke-terminal.png"));
+        Palette.apply(Palette.byId("light-plus"));
+        smokeFrame(13.1);
+        smokeFrame(13.15);
+        written.add(capture("out/gpu-smoke-terminal-light.png"));
+        Palette.apply(Palette.THEMES.getFirst());
+        smokeTerminalKeys();
+        terminals.close(build.id);
+        terminals.close(second.id);
+        terminals.shellOverride = null;
+        terminalOpen = false;
+        ui.focus(null);
+        smokeFrame(13.2);
+    }
+
+    /** Keys through the workspace's own routing into a focused interactive shell: letters that are canvas shortcuts, Enter, Ctrl+C. */
+    private void smokeTerminalKeys() throws Exception {
+        Terminals.Session shell = terminals.open(Terminals.DESKTOP, 100, 10, projectPath(), null);
+        terminalPanel.smokeActivate(shell.id);
+        ui.focus(TerminalPanel.FOCUS);
+        smokeFrame(13.16);
+        java.util.function.Consumer<String> type = text -> text.codePoints().forEach(c -> {
+            int glfw = c >= 'a' && c <= 'z' ? GLFW_KEY_A + c - 'a' : c == ' ' ? GLFW_KEY_SPACE : GLFW_KEY_UNKNOWN;
+            key(glfw, GLFW_PRESS, 0);
+            character(c);
+        });
+        // "e", "f" and "g" are canvas shortcuts (agent editor, fit, group): here they must reach the shell.
+        type.accept("sleep 30");
+        key(GLFW_KEY_ENTER, GLFW_PRESS, 0);
+        Thread.sleep(300);
+        key(GLFW_KEY_C, GLFW_PRESS, GLFW_MOD_CONTROL);
+        type.accept("echo feg routed");
+        key(GLFW_KEY_ENTER, GLFW_PRESS, 0);
+        long deadline = System.currentTimeMillis() + 8000;
+        boolean routed = false;
+        while (!routed && System.currentTimeMillis() < deadline) {
+            Runnable task;
+            while ((task = pending.poll()) != null) task.run();
+            synchronized (shell.emu) {
+                for (int r = 0; r < shell.emu.rows(); r++) {
+                    String line = shell.emu.line(r).text(0, shell.emu.cols()).stripTrailing();
+                    if (line.equals("feg routed")) routed = true;
+                }
+            }
+            Thread.sleep(20);
+        }
+        if (!routed || overlays.blocking()) {
+            StringBuilder screen = new StringBuilder();
+            synchronized (shell.emu) { for (int r = 0; r < shell.emu.rows(); r++) screen.append(shell.emu.line(r).text(0, shell.emu.cols()).stripTrailing()).append('\n'); }
+            throw new IllegalStateException("smoke: keys didn't reach the terminal (dialog open: " + overlays.blocking() + "):\n" + screen);
+        }
+        terminals.close(shell.id);
+    }
+
     private void smokeFrame(double time) {
         render(time);
     }
@@ -2281,7 +2716,7 @@ final class GpuWorkspace {
      */
     private void smokeScreen(List<String> written) throws Exception {
         remote.screenBackend = new ScreenShare.Backend() {
-            public ScreenShare.Capture capture(int max, java.util.function.Consumer<Map<String, Object>> events) throws IOException { throw new IOException("preview"); }
+            public ScreenShare.Capture capture(ScreenShare.StreamParams params, java.util.function.Consumer<Map<String, Object>> events) throws IOException { throw new IOException("preview"); }
             public String probe() { return null; }
             public boolean permitted() { return true; }
             public ScreenInput.Device inputDevice() { return ScreenShare.logging(new ArrayList<>()); }
@@ -2291,16 +2726,22 @@ final class GpuWorkspace {
         ScreenShare share = remote.screen();
         share.setSize(3840, 2400);
         for (int i = 0; i < 100 && !share.ready(); i++) Thread.sleep(10);
+        remote.setTerminalEnabled(true); // the terminal switch on beside it
+        remote.notices.load(Map.of("100.101.102.103", "pixel-8"));
         overlays.phone();
         smokeFrame(2.97);
         smokeFrame(2.98);
         written.add(capture("out/gpu-smoke-phone-screen.png"));
+        remote.setTerminalEnabled(false);
         overlays.closeNow();
+        remote.notices.begin("100.126.117.50", true); // a phone in a session that isn't trusted: the pill offers Trust
         share.input().apply(Map.of("t", "move", "dx", 1.0, "dy", 0.0));
         smokeFrame(2.99);
         smokeFrame(2.995);
         written.add(capture("out/gpu-smoke-screen-pill.png"));
         if (!share.session() || !share.control()) throw new IllegalStateException("smoke: input should start a screen session with control");
+        remote.notices.end("100.126.117.50");
+        remote.notices.load(Map.of());
         remote.setScreenEnabled(false);
         smokeFrame(2.996);
     }

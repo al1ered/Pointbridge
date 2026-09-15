@@ -19,7 +19,81 @@ final class ScreenInput {
     }
 
     static final int BTN_LEFT = 0x110, BTN_RIGHT = 0x111, BTN_MIDDLE = 0x112;
-    static final double STICK_MAX_SPEED = 2400, STICK_TIMEOUT = .3, STICK_HZ = 120;
+
+    /**
+     * Where the captured screen sits in the absolute device's range, as fractions {x, y, width, height}. The compositor
+     * spreads an absolute pointer (one that isn't a tablet or touch screen mapped to an output) over the bounding box of
+     * every output, so with several outputs a fraction of the captured one has to be moved into that box.
+     */
+    private volatile double[] region = {0, 0, 1, 1};
+
+    void setRegion(double[] r) {
+        if (r != null && r.length == 4 && r[2] > 0 && r[3] > 0) region = r.clone();
+    }
+
+    double[] region() { return region.clone(); }
+
+    /**
+     * The captured output's place in the bounding box of niri's outputs ({@code niri msg --json outputs}): the one whose
+     * current mode is {@code captureW}×{@code captureH} (turned outputs swap them), or the only output. The whole range
+     * when that can't be told.
+     */
+    @SuppressWarnings("unchecked")
+    static double[] niriRegion(Object outputs, int captureW, int captureH) {
+        double[] whole = {0, 0, 1, 1};
+        if (!(outputs instanceof Map<?, ?> map) || map.isEmpty()) return whole;
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        List<double[]> rects = new ArrayList<>();
+        List<Boolean> matches = new ArrayList<>();
+        for (Object o : map.values()) {
+            if (!(o instanceof Map<?, ?> out) || !(out.get("logical") instanceof Map<?, ?> logical)) continue;
+            Map<String, Object> l = (Map<String, Object>) logical;
+            Double x = Json.num(l, "x"), y = Json.num(l, "y"), w = Json.num(l, "width"), h = Json.num(l, "height");
+            if (x == null || y == null || w == null || h == null || w <= 0 || h <= 0) continue;
+            rects.add(new double[]{x, y, w, h});
+            minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x + w); maxY = Math.max(maxY, y + h);
+            boolean match = false;
+            if (out.get("current_mode") instanceof Number index && out.get("modes") instanceof List<?> modes && index.intValue() >= 0 && index.intValue() < modes.size()
+                    && modes.get(index.intValue()) instanceof Map<?, ?> mode) {
+                Double mw = Json.num((Map<String, Object>) mode, "width"), mh = Json.num((Map<String, Object>) mode, "height");
+                String transform = String.valueOf(l.get("transform"));
+                boolean turned = transform.contains("90") || transform.contains("270");
+                if (mw != null && mh != null) match = turned ? mw == captureH && mh == captureW : mw == captureW && mh == captureH;
+            }
+            matches.add(match);
+        }
+        if (rects.isEmpty() || maxX <= minX || maxY <= minY) return whole;
+        int pick = rects.size() == 1 ? 0 : matches.indexOf(true);
+        if (pick < 0 || matches.stream().filter(m -> m).count() > 1 && rects.size() > 1) return whole;
+        double[] r = rects.get(pick);
+        double bw = maxX - minX, bh = maxY - minY;
+        return new double[]{(r[0] - minX) / bw, (r[1] - minY) / bh, r[2] / bw, r[3] / bh};
+    }
+    static final double STICK_TIMEOUT = .3, STICK_HZ = 120;
+    /** Speed grows with this power of the deflection: slow and precise near the centre, fast only at the rim. */
+    static final double STICK_EXPONENT = 2.5, STICK_FACTOR_MIN = .25, STICK_FACTOR_MAX = 4;
+
+    /**
+     * The Pointer speed setting: the stick's top speed in px/s. The device is a relative pointer, so the desktop's own
+     * pointer acceleration comes on top (with libinput's default about 1.2 to 1.5 times at these speeds).
+     */
+    enum PointerSpeed {
+        SLOW("slow", "Slow", 450), NORMAL("normal", "Normal", 900), FAST("fast", "Fast", 1800);
+
+        final String id, label;
+        final double topSpeed;
+
+        PointerSpeed(String id, String label, double topSpeed) {
+            this.id = id;
+            this.label = label;
+            this.topSpeed = topSpeed;
+        }
+
+        static PointerSpeed parse(String id) {
+            for (PointerSpeed s : values()) if (s.id.equalsIgnoreCase(String.valueOf(id).strip())) return s;
+            return NORMAL;
+        }
+    }
     static final int TEXT_MAX = 1000, ABS_MAX = 65535;
     /** Pause between key events while typing text, so applications see every press. */
     static final long TYPE_GAP_NANOS = 4_000_000L;
@@ -95,6 +169,8 @@ final class ScreenInput {
     /** Keys and buttons this input holds down, in press order. */
     private final LinkedHashSet<Integer> keysHeld = new LinkedHashSet<>(), buttonsHeld = new LinkedHashSet<>();
     private double stickX, stickY, stickAt = Double.NEGATIVE_INFINITY, carryX, carryY, moveCarryX, moveCarryY, wheelCarryV, wheelCarryH;
+    private double stickFactor = 1;
+    private volatile double topSpeed = PointerSpeed.NORMAL.topSpeed;
     private volatile boolean gliding;
     private Thread glider;
     private final Object glideLock = new Object();
@@ -110,6 +186,11 @@ final class ScreenInput {
         this.glide = glide;
     }
 
+    /** The stick's top speed in px/s (the Pointer speed setting). */
+    void setTopSpeed(double pxPerSecond) { topSpeed = Math.max(50, Math.min(10_000, pxPerSecond)); }
+
+    double topSpeed() { return topSpeed; }
+
     /** When an event last arrived (epoch ms), for the snapshot's {@code control}. */
     long lastInputMillis() { return lastInputMillis; }
 
@@ -122,8 +203,10 @@ final class ScreenInput {
         lastInputMillis = System.currentTimeMillis();
         switch (t) {
             case "stick" -> {
-                Double x = Json.num(e, "x"), y = Json.num(e, "y");
+                Double x = Json.num(e, "x"), y = Json.num(e, "y"), speed = Json.num(e, "speed");
                 if (x == null || y == null || !Double.isFinite(x) || !Double.isFinite(y)) return false;
+                double factor = speed == null || !Double.isFinite(speed) ? 1 : clamp(speed, STICK_FACTOR_MIN, STICK_FACTOR_MAX);
+                synchronized (this) { stickFactor = factor; }
                 stick(clamp(x, -1, 1), clamp(y, -1, 1));
                 return true;
             }
@@ -143,7 +226,8 @@ final class ScreenInput {
             case "to" -> {
                 Double x = Json.num(e, "x"), y = Json.num(e, "y");
                 if (x == null || y == null || !Double.isFinite(x) || !Double.isFinite(y)) return false;
-                device.moveTo((int) Math.round(clamp(x, 0, 1) * ABS_MAX), (int) Math.round(clamp(y, 0, 1) * ABS_MAX));
+                double[] r = region;
+                device.moveTo((int) Math.round((r[0] + clamp(x, 0, 1) * r[2]) * ABS_MAX), (int) Math.round((r[1] + clamp(y, 0, 1) * r[3]) * ABS_MAX));
                 return true;
             }
             case "wheel" -> {
@@ -274,11 +358,14 @@ final class ScreenInput {
         }
     }
 
-    /** Pointer velocity in px/s for a deflection: the square of its length times the top speed, along its direction. */
-    static double[] velocity(double x, double y) {
+    /**
+     * Pointer velocity in px/s for a deflection: its length (at most 1) to the power {@link #STICK_EXPONENT} times
+     * {@code top}, along its direction.
+     */
+    static double[] velocity(double x, double y, double top) {
         double length = Math.hypot(x, y);
         if (length < 1e-6) return new double[]{0, 0};
-        double m = Math.min(1, length), speed = STICK_MAX_SPEED * m * m;
+        double m = Math.min(1, length), speed = top * Math.pow(m, STICK_EXPONENT);
         return new double[]{x / length * speed, y / length * speed};
     }
 
@@ -291,7 +378,7 @@ final class ScreenInput {
             carryX = carryY = 0;
             return new int[]{0, 0};
         }
-        double[] v = velocity(stickX, stickY);
+        double[] v = velocity(stickX, stickY, topSpeed * stickFactor);
         carryX += v[0] * dt;
         carryY += v[1] * dt;
         int ix = (int) carryX, iy = (int) carryY;

@@ -62,6 +62,7 @@ import org.json.JSONObject
 
 private val BACKDROPS = listOf("gravity" to "Gravity", "smoke" to "Smoke", "grain" to "Grain", "contours" to "Contours", "plain" to "Plain")
 private val SOUNDS = listOf("off" to "Off", "quiet" to "Quiet", "normal" to "Normal")
+private val PROCESS_VIEWS = listOf("collapsed" to "Collapsed", "expanded" to "Expanded", "hidden" to "Hidden")
 
 @Composable
 fun SettingsScreen(nav: Nav) {
@@ -79,7 +80,8 @@ fun SettingsScreen(nav: Nav) {
     LaunchedEffect(settings) {
         if (settings == null) return@LaunchedEffect
         val current = mapOf("theme" to settings.theme, "backdrop" to settings.backdrop, "sounds" to settings.sounds,
-            "reducedMotion" to settings.reducedMotion, "isolateRuns" to settings.isolateRuns, "discussionRounds" to settings.discussionRounds)
+            "reducedMotion" to settings.reducedMotion, "isolateRuns" to settings.isolateRuns, "discussionRounds" to settings.discussionRounds,
+            "processView" to settings.processView)
         pending.keys.filter { current[it] == pending[it] }.forEach { pending.remove(it) }
     }
     fun set(key: String, value: Any) {
@@ -163,6 +165,13 @@ fun SettingsScreen(nav: Nav) {
                     Setting("Bubble discussions") {
                         val rounds = (pending["discussionRounds"] as? Int) ?: settings.discussionRounds
                         Segmented(listOf("Direct", "1 round", "2 rounds"), rounds.coerceIn(0, 2)) { set("discussionRounds", it) }
+                    }
+                    if (settings.processView != null) {
+                        Hairline(color = p.hairline)
+                        Setting("Agent work in chats", "What agents did during a turn, under their messages") {
+                            val value = (pending["processView"] as? String) ?: settings.processView
+                            Segmented(PROCESS_VIEWS.map { it.second }, PROCESS_VIEWS.indexOfFirst { it.first == value }.coerceAtLeast(0)) { set("processView", PROCESS_VIEWS[it].first) }
+                        }
                     }
                 }
             }

@@ -26,7 +26,7 @@ public class NativeTests {
         rejects(()->Team.validate(List.of(new Team.Agent("x","X","claude","","","","high","--name 'unclosed"))));
         rejects(()->Team.validate(List.of(new Team.Agent("x","X","claude","","","","HIGH!",""))));
         for(var p:Providers.ALL){check(p.efforts().getFirst().value().isEmpty()&&p.models().getFirst().value().isEmpty()&&p.hasEffort("")&&Icons.provider(p.id(),"").equals("providers/"+p.icon()));Team.validate(List.of(new Team.Agent("x","X",p.id(),"","","")));}
-        check(Providers.byId("claude").hasEffort("xhigh")&&!Providers.byId("qwen").hasEffort("high")&&Providers.byId("opencode").hasEffort("max"));
+        check(Providers.byId("claude").hasEffort("xhigh")&&Providers.byId("claude").hasEffort("ultracode")&&!Providers.byId("codex").hasEffort("ultracode")&&!Providers.byId("qwen").hasEffort("high")&&Providers.byId("opencode").hasEffort("max"));
         System.out.println("PASS: hierarchy validation, plan routing, duplicate/missing assignments, team persistence with effort and extra arguments (old files load), providers");
     }
 }

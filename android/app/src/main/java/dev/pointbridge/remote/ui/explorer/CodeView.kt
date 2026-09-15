@@ -183,6 +183,20 @@ fun CodeScreen(nav: Nav, path: String) {
             }
             SelectionBar(nav, path, view, selection, Modifier.align(Alignment.BottomCenter)) { selection = null }
         }
+        val project = nav.remote.snapshot.collectAsState().value?.project?.name.orEmpty()
+        StatusStrip(project, path.substringBeforeLast('/', ""), name, onFolder = { nav.file = null; nav.folder = it }) {
+            if (view != null && !view.binary && !view.image) {
+                StatusText(if (view.eol == "\r\n") "CRLF" else "LF")
+                StatusText("UTF-8")
+            }
+            if (view != null) StatusIcon(R.drawable.ic_lock) {
+                nav.toast(when {
+                    view.image || view.binary -> "Binary files can't be edited from the phone"
+                    view.truncated -> "Too long to edit from the phone"
+                    else -> "The PC doesn't allow editing this file"
+                })
+            }
+        }
     }
 }
 

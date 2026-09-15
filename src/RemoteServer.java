@@ -25,7 +25,7 @@ final class RemoteServer {
     static final int PROTOCOL = 1, DEFAULT_PORT = 47821;
     private static final long TICK_NANOS = 250_000_000L;
     private static final int UI_TIMEOUT_MS = 5000, MAX_BODY = 256_000, QUEUE = 2048;
-    private static final int CHAT_LIMIT = 200, CHAT_MAX = 500, ACTIVITY_LIMIT = 300, OUTPUT_LIMIT = 400, OUTPUT_LINE = 2000;
+    private static final int CHAT_LIMIT = 200, CHAT_MAX = 500, ACTIVITY_LIMIT = 300, OUTPUT_LIMIT = 400, OUTPUT_LINE = 2000, PROCESS_STEPS_PER_EVENT = 40;
     private static final int FILE_LINES = 20_000, FILE_BYTES = 2_000_000, BINARY_PROBE = 8192, RAW_MAX = 8_000_000, DIFF_MAX = 400_000;
     /** Files larger than this get no {@code hash} in /v1/file (they can't be saved from the phone anyway). */
     private static final long HASH_MAX = 64_000_000L;
@@ -117,8 +117,18 @@ final class RemoteServer {
     private volatile boolean enabled, closed, rebindNow;
     /** The Screen switch (REMOTE.md): whether phones may watch and control this laptop. */
     private volatile boolean screenEnabled;
+    /** The Terminal switch (REMOTE.md, Terminal): whether phones may use the laptop's terminals. */
+    private volatile boolean terminalEnabled;
+    /** Open terminal streams, closed when the Terminal switch goes off. */
+    private final Set<HttpExchange> terminalStreams = ConcurrentHashMap.newKeySet();
     /** Created when the Screen switch first goes on. */
     private volatile ScreenShare screen;
+    /** The stick's top speed for every phone (Connect phone, Pointer speed). */
+    private volatile ScreenInput.PointerSpeed pointerSpeed = ScreenInput.PointerSpeed.NORMAL;
+    /** Notifications about phones watching or controlling the laptop, and the phones trusted not to notify. */
+    final PhoneNotices notices = new PhoneNotices(System::currentTimeMillis, this::notifyDesktop);
+    /** Phone names by address, from Tailscale, for notifications and the indicator. */
+    private final Map<String, String> phoneNames = new ConcurrentHashMap<>();
     /** Replaces the real capture and input helpers (tests); set before the Screen switch goes on. */
     volatile ScreenShare.Backend screenBackend;
     private volatile String token = "";
@@ -133,6 +143,8 @@ final class RemoteServer {
     /** Per chat key, how many times its thread was rebuilt; phones reload a chat whose epoch changed. */
     private final Map<String, Integer> epochs = new HashMap<>();
     private final Cursor activityCursor = new Cursor(), logCursor = new Cursor();
+    /** The revision of each agent turn last sent as a process event. */
+    private final Map<String, Integer> processSent = new HashMap<>();
     private boolean baselined, lastBusy;
     /** The newest build output line and the build count phones have been sent. */
     private long buildSeqSeen = -1, buildsSeen;
@@ -157,6 +169,7 @@ final class RemoteServer {
         this.instance = HexFormat.of().formatHex(id);
         if (options.token() != null) token = options.token();
         if (options.persist()) load();
+        notices.changed = () -> app.post(this::save);
         if (token.isEmpty()) token = newToken();
         if (options.hosts() != null) tailscaleHosts = List.copyOf(options.hosts());
         hostname = readHostname();
@@ -174,6 +187,7 @@ final class RemoteServer {
         server.enabled = true;
         // POINTBRIDGE_SCREEN_TEST=1: the Screen switch is on with a test pattern, and input is only logged.
         if (screenTest()) server.screenEnabled = true;
+        server.terminalEnabled = true; // the phone's terminal is testable against the demo's own sessions
         return server;
     }
 
@@ -186,9 +200,16 @@ final class RemoteServer {
             p.load(r);
             enabled = Boolean.parseBoolean(p.getProperty("enabled", "false"));
             screenEnabled = Boolean.parseBoolean(p.getProperty("screen", "false"));
+            terminalEnabled = Boolean.parseBoolean(p.getProperty("terminal", "false"));
             token = p.getProperty("token", "").strip();
             port = Integer.parseInt(p.getProperty("port", Integer.toString(DEFAULT_PORT)).strip());
             if (port <= 0 || port > 65535) port = DEFAULT_PORT;
+            pointerSpeed = ScreenInput.PointerSpeed.parse(p.getProperty("pointerSpeed", "normal"));
+            Map<String, String> trusted = new TreeMap<>();
+            for (String key : p.stringPropertyNames()) {
+                if (key.startsWith(TRUSTED_PREFIX) && key.length() > TRUSTED_PREFIX.length()) trusted.put(key.substring(TRUSTED_PREFIX.length()), p.getProperty(key).strip());
+            }
+            notices.load(trusted);
         } catch (IOException | NumberFormatException e) {
             System.err.println("Pointbridge remote: could not read " + file + ": " + e.getMessage());
         }
@@ -208,8 +229,11 @@ final class RemoteServer {
             Properties p = new Properties();
             p.setProperty("enabled", Boolean.toString(enabled));
             p.setProperty("screen", Boolean.toString(screenEnabled));
+            p.setProperty("terminal", Boolean.toString(terminalEnabled));
             p.setProperty("token", token);
             p.setProperty("port", Integer.toString(port));
+            p.setProperty("pointerSpeed", pointerSpeed.id);
+            notices.trustedPhones().forEach((address, name) -> p.setProperty(TRUSTED_PREFIX + address, name));
             try (Writer w = Files.newBufferedWriter(file)) { p.store(w, "Pointbridge phone remote (keep private: the token controls this PC)"); }
             try {
                 Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
@@ -227,6 +251,9 @@ final class RemoteServer {
         file = next;
         if (!Files.exists(next)) save();
     }
+
+    /** remote.properties keys of trusted phones: {@code trusted.<address>=<name>}. */
+    private static final String TRUSTED_PREFIX = "trusted.";
 
     static String newToken() {
         byte[] bytes = new byte[24];
@@ -289,7 +316,7 @@ final class RemoteServer {
             }
             s = new ScreenShare(backend, () -> app.post(() -> { }));
             if (saved != null) s.setSize(saved[0], saved[1]);
-            s.notifier = RemoteServer::notifyDesktop;
+            s.setPointerSpeed(pointerSpeed);
             screen = s;
             return s;
         }
@@ -298,23 +325,121 @@ final class RemoteServer {
     /** The screen share if it exists (the desktop indicator), without creating it. */
     ScreenShare screenIfStarted() { return screen; }
 
-    /** One desktop notification per session, so a phone watching never goes unnoticed. */
-    private static void notifyDesktop(String text) {
+    // ── Terminal (REMOTE.md, Terminal) ────────────────────────────────────
+
+    boolean terminalEnabled() { return terminalEnabled; }
+
+    /** The Terminal switch: persists it; turning it off ends every phone stream (the sessions keep running). UI thread. */
+    void setTerminalEnabled(boolean on) {
+        if (on == terminalEnabled) return;
+        terminalEnabled = on;
+        save();
+        if (!on) {
+            for (HttpExchange ex : terminalStreams) ex.close();
+            terminalStreams.clear();
+            if (app.terminals != null) for (Terminals.Session s : app.terminals.sessions()) s.poke();
+        }
+    }
+
+    /**
+     * A desktop notification that {@code address} is watching or controlling this laptop, with a Trust this phone
+     * action (see {@link PhoneNotices} for when one is shown). Off the calling thread.
+     */
+    private void notifyDesktop(String address, boolean control, Runnable trust) {
+        if (!options.persist()) return; // demos and tests don't notify the real desktop
         Thread.ofVirtual().start(() -> {
+            String name = phoneName(address);
+            String title = name + (control ? " has control of this laptop" : " is watching this laptop");
+            String body = "Stop it from the pill at the top of Pointbridge, or trust this phone so it doesn't notify you again";
             try {
-                Process p = new ProcessBuilder("notify-send", "-a", "Pointbridge", "-u", "normal", text, "Stop it from the pill at the top of Pointbridge")
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                long started = System.nanoTime();
+                Process p = new ProcessBuilder("notify-send", "-a", "Pointbridge", "-u", "normal", "-A", "trust=Trust this phone", title, body)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
                 p.getOutputStream().close();
-                p.waitFor(5, TimeUnit.SECONDS);
+                // With an action notify-send waits until the notification is closed and prints the action picked.
+                String picked;
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    Thread killer = Thread.ofVirtual().start(() -> {
+                        try { if (!p.waitFor(30, TimeUnit.MINUTES)) p.destroy(); } catch (InterruptedException ignored) { p.destroy(); }
+                    });
+                    picked = r.readLine();
+                    killer.interrupt();
+                }
+                boolean quick = System.nanoTime() - started < 3_000_000_000L;
+                if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() != 0 && picked == null && quick) {
+                    // an older notify-send without actions refuses at once: a plain notification instead
+                    new ProcessBuilder("notify-send", "-a", "Pointbridge", "-u", "normal", title, "Stop it from the pill at the top of Pointbridge")
+                            .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start().waitFor(5, TimeUnit.SECONDS);
+                    return;
+                }
+                if ("trust".equals(picked == null ? null : picked.strip())) {
+                    notices.trust(address, name);
+                    app.post(() -> { if (app.overlays != null) app.overlays.toast("Trusted “" + name + "”: it won't notify you again", Overlays.OK); });
+                }
             } catch (IOException | InterruptedException ignored) {
                 // no notification daemon: the in-app pill still shows
             }
         });
     }
 
+    /** The phone's name from Tailscale (its machine name), else its address; loopback is an emulator. Blocks up to 3 s once per address. */
+    String phoneName(String address) {
+        String known = phoneNames.get(address);
+        if (known != null) return known;
+        String name = address;
+        try {
+            InetAddress ip = InetAddress.getByName(address);
+            if (ip.isLoopbackAddress()) name = "An emulator on this laptop";
+            else {
+                Process p = new ProcessBuilder("tailscale", "whois", "--json", address).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                p.getOutputStream().close();
+                byte[] out = p.getInputStream().readNBytes(256_000);
+                if (p.waitFor(3, TimeUnit.SECONDS)) {
+                    Map<String, Object> who = Json.object(new String(out, StandardCharsets.UTF_8));
+                    String computed = who == null ? "" : Json.strOr(who, "", "Node", "ComputedName");
+                    if (computed.isBlank() && who != null) computed = Json.strOr(who, "", "Node", "Hostinfo", "Hostname");
+                    if (!computed.isBlank()) name = computed.strip();
+                } else p.destroyForcibly();
+            }
+        } catch (IOException | InterruptedException | RuntimeException ignored) {
+            // no Tailscale CLI: the address it is
+        }
+        phoneNames.put(address, name);
+        return name;
+    }
+
+    /** Looks the phone's name up in the background the first time it's seen, for the indicator. */
+    private void learnPhoneName(String address) {
+        if (options.persist() && !phoneNames.containsKey(address)) Thread.ofVirtual().start(() -> phoneName(address));
+    }
+
+    /** The phone's name if already known, else its address (never blocks: the indicator draws with it). */
+    String phoneLabel(String address) { return phoneNames.getOrDefault(address, address); }
+
+    /** A phone in a watching or control session that isn't trusted, or null (the indicator's Trust). */
+    String untrustedPhone() { return notices.untrustedInSession(); }
+
+    void trustPhone(String address) { notices.trust(address, phoneName(address)); }
+
+    void forgetPhone(String address) { notices.forget(address); }
+
+    Map<String, String> trustedPhones() { return notices.trustedPhones(); }
+
+    ScreenInput.PointerSpeed pointerSpeed() { return pointerSpeed; }
+
+    /** The Pointer speed setting: saved and applied to the stick at once. UI thread. */
+    void setPointerSpeed(ScreenInput.PointerSpeed speed) {
+        if (speed == pointerSpeed) return;
+        pointerSpeed = speed;
+        save();
+        ScreenShare s = screen;
+        if (s != null) s.setPointerSpeed(speed);
+    }
+
     /** Issues a new token: every paired phone has to scan the new code. UI thread. */
     void resetPairing() {
         token = newToken();
+        notices.forgetAll();
         save();
         disconnectAll();
     }
@@ -532,6 +657,7 @@ final class RemoteServer {
     void projectChanged() {
         chatCursors.clear();
         epochs.clear();
+        processSent.clear();
         baselined = false;
         lastState = null;
         lastPositions = null;
@@ -567,6 +693,26 @@ final class RemoteServer {
                 events(ex, address);
                 return;
             }
+            if (path.startsWith("/v1/terminal/")) {
+                if (!terminalEnabled) throw new HttpError(403, "Turn on Let the phone use terminals on this laptop in Pointbridge's Connect phone dialog");
+                switch (path) {
+                    case "/v1/terminal/stream" -> {
+                        requireMethod(method, "GET");
+                        stream = true;
+                        terminalStream(ex, query.get("id"));
+                    }
+                    case "/v1/terminal/scrollback" -> {
+                        requireMethod(method, "GET");
+                        send(ex, 200, terminalScrollback(query));
+                    }
+                    case "/v1/terminal/open", "/v1/terminal/input", "/v1/terminal/resize", "/v1/terminal/close" -> {
+                        requireMethod(method, "POST");
+                        send(ex, 200, terminalCommand(path, body(ex, 4 * Terminals.MAX_INPUT + 16_000)));
+                    }
+                    default -> throw new HttpError(404, "Not found");
+                }
+                return;
+            }
             if (path.startsWith("/v1/screen/")) {
                 if (!screenEnabled) throw new HttpError(403, "Turn on Let the phone see and control this laptop in Pointbridge's Connect phone dialog");
                 switch (path) {
@@ -590,7 +736,7 @@ final class RemoteServer {
                 return;
             }
             String body = switch (path) {
-                case "/v1/hello", "/v1/state", "/v1/chat", "/v1/activity", "/v1/output", "/v1/files", "/v1/file", "/v1/diff", "/v1/changes", "/v1/build/output", "/v1/build/problems" -> {
+                case "/v1/hello", "/v1/state", "/v1/chat", "/v1/chat/process", "/v1/activity", "/v1/output", "/v1/files", "/v1/file", "/v1/diff", "/v1/changes", "/v1/build/output", "/v1/build/problems" -> {
                     requireMethod(method, "GET");
                     yield read(path, query);
                 }
@@ -776,15 +922,164 @@ final class RemoteServer {
 
     private static String frame(String event, String data) { return "event: " + event + "\ndata: " + data + "\n\n"; }
 
+    /** GET /v1/terminal/stream: the session's screen, then its changes, at most 30 times a second, until it closes. */
+    private void terminalStream(HttpExchange ex, String id) {
+        Terminals.Session session = app.terminals == null || id == null ? null : app.terminals.get(id);
+        try {
+            if (session == null) {
+                trySend(ex, 404, error("No terminal " + id + " on the laptop"));
+                return;
+            }
+            terminalStreams.add(ex);
+            ex.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+            ex.getResponseHeaders().set("Cache-Control", "no-store");
+            ex.sendResponseHeaders(200, 0);
+            OutputStream out = ex.getResponseBody();
+            out.write(": connected\n\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            Terminals.StreamView view = new Terminals.StreamView();
+            long seen = -1, sentAt = 0;
+            while (!closed && terminalEnabled && !session.closed()) {
+                long now = session.awaitChange(seen, 15_000);
+                if (closed || !terminalEnabled || session.closed()) break;
+                if (now == seen) {
+                    out.write(": ping\n\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    continue;
+                }
+                // Let a burst of output finish: one frame per 33 ms at most.
+                long wait = sentAt + 33 - System.currentTimeMillis();
+                if (wait > 0) Thread.sleep(wait);
+                seen = session.changes();
+                String frames = view.frames(session);
+                if (frames.isEmpty()) continue;
+                out.write(frames.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                sentAt = System.currentTimeMillis();
+            }
+        } catch (IOException | InterruptedException ignored) {
+            // the phone went away, or the switch went off
+        } finally {
+            terminalStreams.remove(ex);
+            ex.close();
+        }
+    }
+
+    /** GET /v1/terminal/scrollback: a page of scrollback lines, oldest first, ending before {@code before}. */
+    private String terminalScrollback(Map<String, String> query) {
+        Terminals.Session session = terminalSession(query.get("id"));
+        int limit = 200;
+        try { if (query.containsKey("limit")) limit = Integer.parseInt(query.get("limit")); } catch (NumberFormatException e) { throw new HttpError(400, "limit must be a number"); }
+        limit = Math.max(1, Math.min(500, limit));
+        StringBuilder b = new StringBuilder();
+        synchronized (session.emu) {
+            int total = session.emu.scrollbackSize(), before = total;
+            try { if (query.containsKey("before")) before = Integer.parseInt(query.get("before")); } catch (NumberFormatException e) { throw new HttpError(400, "before must be a number"); }
+            before = Math.max(0, Math.min(total, before));
+            b.append("{\"total\":").append(total).append(",\"lines\":[");
+            TerminalEmulator.Line[] lines = session.emu.scrollbackRange(Math.max(0, before - limit), before);
+            for (int i = 0; i < lines.length; i++) {
+                if (i > 0) b.append(',');
+                Terminals.lineJson(b, lines[i]);
+            }
+        }
+        return b.append("]}").toString();
+    }
+
+    private Terminals.Session terminalSession(String id) {
+        if (id == null || id.isEmpty()) throw new HttpError(400, "id is required");
+        Terminals.Session s = app.terminals == null ? null : app.terminals.get(id);
+        if (s == null) throw new HttpError(404, "No terminal " + id + " on the laptop");
+        return s;
+    }
+
+    /** The terminal commands (REMOTE.md, Terminal): open, input, resize and close. */
+    private String terminalCommand(String path, Map<String, Object> body) {
+        Terminals terminals = app.terminals;
+        if (terminals == null) throw new HttpError(503, "Terminals aren't available");
+        switch (path) {
+            case "/v1/terminal/open" -> {
+                int cols = Math.round(number(body, "cols")), rows = Math.round(number(body, "rows"));
+                String cwdText = optionalText(body, "cwd", 4096), command = optionalText(body, "command", 4000);
+                Path project = onUi(app::projectPath);
+                Path cwd = project;
+                if (cwdText != null && !cwdText.isBlank()) {
+                    try {
+                        Path asked = Path.of(cwdText.strip());
+                        cwd = (asked.isAbsolute() ? asked : project.resolve(asked)).normalize();
+                    } catch (InvalidPathException e) {
+                        throw new HttpError(400, "cwd isn't a path");
+                    }
+                    String problem = terminalFolderProblem(cwd);
+                    if (problem != null) return error(problem);
+                }
+                try {
+                    Terminals.Session s = terminals.open(Terminals.PHONE, cols, rows, cwd, command == null || command.isBlank() ? null : command);
+                    return new JsonOut().begin().key("ok").value(true).key("message").value((String) null).key("data").begin().key("id").value(s.id).end().end().toString();
+                } catch (IOException e) {
+                    return error("Couldn't start a terminal: " + e.getMessage());
+                }
+            }
+            case "/v1/terminal/input" -> {
+                Terminals.Session s = terminalSession(optionalText(body, "id", 64));
+                String text = optionalText(body, "text", Terminals.MAX_INPUT), key = optionalText(body, "key", 20);
+                if (text == null && key == null) throw new HttpError(400, "text or key is required");
+                boolean ctrl = false, alt = false, shift = false;
+                if (body.get("mods") != null) {
+                    if (!(body.get("mods") instanceof List<?> mods)) throw new HttpError(400, "mods must list ctrl, alt or shift");
+                    for (Object m : mods) {
+                        switch (String.valueOf(m)) {
+                            case "ctrl" -> ctrl = true;
+                            case "alt" -> alt = true;
+                            case "shift" -> shift = true;
+                            default -> throw new HttpError(400, "mods must list ctrl, alt or shift");
+                        }
+                    }
+                }
+                if (!s.running()) return error("The shell in this terminal has exited");
+                if (text != null) {
+                    if (Boolean.TRUE.equals(body.get("paste"))) s.paste(Terminals.PHONE, text); else s.type(Terminals.PHONE, text);
+                }
+                if (key != null && !s.key(Terminals.PHONE, key, ctrl, alt, shift)) throw new HttpError(400, "Unknown key " + key);
+                return new JsonOut().begin().key("ok").value(true).end().toString();
+            }
+            case "/v1/terminal/resize" -> {
+                Terminals.Session s = terminalSession(optionalText(body, "id", 64));
+                s.resize(Terminals.PHONE, Math.round(number(body, "cols")), Math.round(number(body, "rows")));
+                return new JsonOut().begin().key("ok").value(true).end().toString();
+            }
+            case "/v1/terminal/close" -> {
+                Terminals.Session s = terminalSession(optionalText(body, "id", 64));
+                terminals.close(s.id);
+                return new JsonOut().begin().key("ok").value(true).end().toString();
+            }
+            default -> throw new HttpError(404, "Not found");
+        }
+    }
+
+    /** Why a terminal can't start in {@code folder} (REMOTE.md: a folder under the home folder), or null. */
+    private String terminalFolderProblem(Path folder) {
+        try {
+            if (!Files.isDirectory(folder)) return "“" + folder + "” isn't a folder on the laptop.";
+            Path real = folder.toRealPath(), home = app.projects.home().toRealPath();
+            if (!real.startsWith(home)) return "Terminals open in folders under your home folder.";
+            return null;
+        } catch (IOException e) {
+            return "Couldn't open “" + folder + "”: " + e.getMessage();
+        }
+    }
+
     /** GET /v1/screen/stream: the capture as raw H.264, one access unit per chunk, until the phone or the capture goes away. */
     private void screenStream(HttpExchange ex, Map<String, String> query) {
         ScreenShare share = screen();
         ScreenRelay.Viewer viewer = null;
+        String phone = clientAddress(ex);
+        learnPhoneName(phone);
+        notices.begin(phone, false);
         try {
-            int max = ScreenShare.DEFAULT_MAX;
-            try { if (query.containsKey("max")) max = Integer.parseInt(query.get("max")); } catch (NumberFormatException ignored) { }
+            ScreenShare.StreamParams params = ScreenShare.StreamParams.of(query.get("quality"), optionalInt(query, "max"), optionalInt(query, "fps"), optionalInt(query, "bitrate"));
             try {
-                viewer = share.watch(max);
+                viewer = share.watch(params);
             } catch (ScreenShare.Unavailable e) {
                 trySend(ex, 503, error(e.getMessage()));
                 return;
@@ -793,6 +1088,11 @@ final class RemoteServer {
             ex.getResponseHeaders().set("Cache-Control", "no-store");
             ex.getResponseHeaders().set("X-Screen-Width", Integer.toString(share.width()));
             ex.getResponseHeaders().set("X-Screen-Height", Integer.toString(share.height()));
+            // What this phone actually gets: another phone watching keeps the capture as it started it.
+            ScreenShare.StreamParams got = share.params();
+            ex.getResponseHeaders().set("X-Stream-Max", Integer.toString(got.max()));
+            ex.getResponseHeaders().set("X-Stream-Fps", Integer.toString(got.fps()));
+            ex.getResponseHeaders().set("X-Stream-Bitrate", Integer.toString(got.bitrate()));
             ex.sendResponseHeaders(200, 0);
             OutputStream out = ex.getResponseBody();
             while (!closed && screenEnabled && enabled) {
@@ -810,12 +1110,33 @@ final class RemoteServer {
             Thread.currentThread().interrupt();
         } finally {
             if (viewer != null) share.leave(viewer);
+            notices.end(phone);
             ex.close();
         }
     }
 
+    private static Integer optionalInt(Map<String, String> query, String name) {
+        try { return query.containsKey(name) ? Integer.valueOf(query.get(name).strip()) : null; } catch (NumberFormatException e) { return null; }
+    }
+
+    private static String clientAddress(HttpExchange ex) {
+        InetSocketAddress remote = ex.getRemoteAddress();
+        return remote == null || remote.getAddress() == null ? "unknown" : remote.getAddress().getHostAddress();
+    }
+
     /** POST /v1/screen/input: newline-delimited events applied as they arrive; everything held is released at the end. */
     private void screenInput(HttpExchange ex) throws IOException {
+        String phone = clientAddress(ex);
+        learnPhoneName(phone);
+        notices.begin(phone, true);
+        try {
+            screenInput(ex, phone);
+        } finally {
+            notices.end(phone);
+        }
+    }
+
+    private void screenInput(HttpExchange ex, String phone) throws IOException {
         ScreenInput input;
         try {
             input = screen().input();
@@ -864,6 +1185,7 @@ final class RemoteServer {
             conversations.threads.forEach((key, thread) -> chatCursors.computeIfAbsent(key, k -> new Cursor()).baseline(thread, thread.messages));
             activityCursor.baseline(app.activity, app.activity);
             logCursor.baseline(app.log, app.log);
+            for (AgentProcess.Run run : app.processes.all()) processSent.put(run.id, run.rev);
             buildSeqSeen = app.builds.lines().isEmpty() ? -1 : app.builds.lines().getLast().seq();
             buildsSeen = app.builds.finishedCount();
             lastBusy = app.busy;
@@ -887,6 +1209,7 @@ final class RemoteServer {
                 broadcast("messages", out.endArray().end().toString());
             }
         }
+        observeProcesses(emit);
         int first = activityCursor.advance(app.activity, app.activity);
         if (emit && first < app.activity.size()) {
             JsonOut out = new JsonOut().begin().key("rows").beginArray();
@@ -908,6 +1231,34 @@ final class RemoteServer {
         }
     }
 
+    /** Agent turns that changed since the last tick become process events: the summary and the steps that changed. */
+    private void observeProcesses(boolean emit) {
+        Set<String> seen = new HashSet<>();
+        for (AgentProcess.Run run : app.processes.all()) {
+            seen.add(run.id);
+            Integer sent = processSent.get(run.id);
+            if (sent != null && sent == run.rev) continue;
+            int from = sent == null ? -1 : sent;
+            processSent.put(run.id, run.rev);
+            if (!emit) continue;
+            List<AgentProcess.Step> changed = new ArrayList<>();
+            if (run.steps != null) for (AgentProcess.Step step : run.steps) if (step.rev > from) changed.add(step);
+            int start = 0;
+            do {
+                StringBuilder b = new StringBuilder("{\"key\":").append(Conversations.quote(app.chatKey(run.key))).append(",\"process\":");
+                run.summary(b);
+                b.append(",\"steps\":[");
+                for (int i = start; i < Math.min(changed.size(), start + PROCESS_STEPS_PER_EVENT); i++) {
+                    if (i > start) b.append(',');
+                    AgentProcess.Run.step(b, changed.get(i));
+                }
+                broadcast("process", b.append("]}").toString());
+                start += PROCESS_STEPS_PER_EVENT;
+            } while (start < changed.size());
+        }
+        processSent.keySet().retainAll(seen);
+    }
+
     private long runStartMillis() {
         if (app.ui == null) return System.currentTimeMillis();
         return System.currentTimeMillis() - Math.max(0, Math.round((app.ui.time - app.runStarted) * 1000));
@@ -926,6 +1277,7 @@ final class RemoteServer {
                 return out.toString();
             });
             case "/v1/chat" -> chat(query);
+            case "/v1/chat/process" -> process(query);
             case "/v1/activity" -> activityRows(query);
             case "/v1/output" -> outputLines(query);
             case "/v1/files" -> files(query.get("path"));
@@ -1020,7 +1372,37 @@ final class RemoteServer {
         out.begin().key("seq").value(seq).key("author").value(m.author()).key("authorName").value(authorName(m.author()))
                 .key("kind").value(m.kind().name()).key("at").value(m.at()).key("text").value(m.text());
         if (!m.attachments().isEmpty()) out.key("attachments").raw(Conversations.attachmentsJson(m.attachments()));
+        if (!m.processes().isEmpty()) out.key("processes").raw(Conversations.processesJson(m.processes()));
         out.end();
+    }
+
+    /** GET /v1/chat/process: one agent turn with its steps (read from disk for saved turns). */
+    private String process(Map<String, String> query) {
+        String id = query.get("id"), key = query.get("key");
+        if (id == null || id.isBlank()) throw new HttpError(400, "id is required");
+        return onUi(() -> {
+            String resolved = key == null || key.isBlank() ? null : app.chatKey(key);
+            AgentProcess.Run run = app.processes.get(id);
+            String thread = resolved;
+            if (run == null) {
+                for (var entry : app.conversations.threads.entrySet()) {
+                    if (resolved != null && !resolved.equals(entry.getKey())) continue;
+                    for (Conversations.Message m : entry.getValue().messages)
+                        for (AgentProcess.Run r : m.processes()) if (r.id.equals(id)) { run = r; thread = entry.getKey(); }
+                }
+            }
+            if (run == null) throw new HttpError(404, "No such agent turn");
+            if (thread == null) thread = app.chatKey(run.key);
+            boolean kept = app.loadProcessSteps(thread, run);
+            StringBuilder b = new StringBuilder("{\"key\":").append(Conversations.quote(thread)).append(",\"process\":");
+            run.summary(b);
+            b.append(",\"steps\":[");
+            if (kept && run.steps != null) for (int i = 0; i < run.steps.size(); i++) {
+                if (i > 0) b.append(',');
+                AgentProcess.Run.step(b, run.steps.get(i));
+            }
+            return b.append("]}").toString();
+        });
     }
 
     private static void activity(JsonOut out, GpuWorkspace.Activity a, long seq) {
@@ -1062,6 +1444,21 @@ final class RemoteServer {
         return out.end().end().toString();
     }
 
+    /** The snapshot's {@code terminals} object: the switch, and the sessions while it's on. */
+    private void terminalState(JsonOut out) {
+        out.key("terminals").begin().key("enabled").value(terminalEnabled).key("sessions").beginArray();
+        if (terminalEnabled && app.terminals != null) {
+            for (Terminals.Session s : app.terminals.sessions()) {
+                out.begin().key("id").value(s.id).key("title").value(s.title()).key("cwd").value(s.cwd())
+                        .key("cols").value(s.cols()).key("rows").value(s.rows()).key("running").value(s.running());
+                Integer exit = s.running() ? null : s.exit();
+                if (exit == null) out.key("exit").value((String) null); else out.key("exit").value((long) exit);
+                out.key("created").value(s.created).end();
+            }
+        }
+        out.endArray().end();
+    }
+
     /** The snapshot's {@code screen} object. */
     private void screenState(JsonOut out) {
         ScreenShare s = screenEnabled ? screen() : screen;
@@ -1070,7 +1467,7 @@ final class RemoteServer {
         out.key("screen").begin().key("enabled").value(screenEnabled).key("ready").value(on && s.ready())
                 .key("live").value(on && s.live()).key("viewers").value(on ? s.viewers() : 0).key("control").value(on && s.control())
                 .key("width").value(s == null ? 0 : s.width()).key("height").value(s == null ? 0 : s.height())
-                .key("reason").value(reason).end();
+                .key("pointerSpeed").value(pointerSpeed.id).key("reason").value(reason).end();
     }
 
     /** The snapshot REMOTE.md describes; without {@code positions} the x/y fields are left out (for change detection). UI thread. */
@@ -1085,13 +1482,32 @@ final class RemoteServer {
                     .key("current").value(e.path().equals(app.projectPath())).key("opened").value(e.opened()).key("tool").value(e.tool()).end();
         out.endArray();
         out.key("run").begin().key("busy").value(app.busy).key("status").value(app.status)
-                .key("startedAt").value(app.busy ? runStartedAt : 0).key("isolated").value(app.runIsolated).end();
+                .key("startedAt").value(app.busy ? runStartedAt : 0).key("isolated").value(app.runIsolated).key("jobs").beginArray();
+        if (app.execution != null) for (Execution.JobInfo j : app.execution.jobs()) {
+            out.begin().key("id").value(j.id()).key("key").value(app.chatKey(j.key())).key("title").value(j.title()).key("team").value(j.team()).key("startedAt").value(j.startedAt()).key("working").beginArray();
+            for (String a : j.working()) out.value(a);
+            out.endArray().key("queued").beginArray();
+            for (String a : j.queued()) out.value(a);
+            out.endArray().end();
+        }
+        out.endArray().end();
         out.key("settings").begin().key("theme").value(Palette.current().id()).key("backdrop").value(backdropName(app.backdrop))
                 .key("sounds").value(soundsName(app.sounds)).key("reducedMotion").value(app.reducedMotion)
-                .key("isolateRuns").value(app.isolateRuns).key("discussionRounds").value(app.discussionRounds).end();
+                .key("isolateRuns").value(app.isolateRuns).key("discussionRounds").value(app.discussionRounds)
+                .key("processView").value(GpuWorkspace.processViewName(app.processView)).end();
+
+        // Agent turns running now (their steps come from /v1/chat/process and process events).
+        out.key("processes").beginArray();
+        for (AgentProcess.Run run : app.processes.all()) {
+            if (!run.running()) continue;
+            out.begin().key("id").value(run.id).key("key").value(app.chatKey(run.key)).key("agent").value(run.agent).key("purpose").value(run.purpose)
+                    .key("label").value(run.label).key("startedAt").value(run.startedAt).end();
+        }
+        out.endArray();
 
         out.key("providers").raw(PROVIDERS);
         screenState(out);
+        terminalState(out);
 
         BubbleLayout.Bubble root = layout.root();
         out.key("team").begin().key("rootId").value(root == null ? null : root.id).key("unsaved").value(app.unsaved);
@@ -1131,6 +1547,7 @@ final class RemoteServer {
         out.endArray();
 
         out.key("build").raw(buildJson());
+        out.key("templates").raw(templatesJson());
         out.key("changes");
         GitChanges.Snapshot snap = app.live == null ? null : app.live.changes();
         boolean applyable = snap != null && app.runIsolated && app.runDir != null && !app.busy && snap.ready() && !snap.changes().isEmpty();
@@ -1723,7 +2140,7 @@ final class RemoteServer {
             throw new HttpError(400, "Couldn't mark up the image: " + e.getMessage());
         }
         String text = Feedback.text(message, source.name(), marked.marks());
-        return act(() -> sendChat(key, text, List.of(marked.image())), Conversations.attachmentJson(marked.image()));
+        return act(() -> { sendChat(key, text, List.of(marked.image())); return null; }, Conversations.attachmentJson(marked.image()));
     }
 
     /** /v1/capture and /v1/capture/screen: a screenshot stored as a new attachment (not sent). */
@@ -1796,20 +2213,31 @@ final class RemoteServer {
             }, null);
         }
         if (path.startsWith("/v1/build/")) return buildCommand(path, body);
+        if (path.startsWith("/v1/template/")) return templateCommand(path, body);
         if (path.equals("/v1/feedback")) return feedback(body);
+        if (path.equals("/v1/chat/send")) {
+            String key = text(body, "key", 200), message = optionalText(body, "text", 20_000);
+            List<Attachments.Attachment> files = attachmentList(body);
+            if ((message == null || message.isBlank()) && files.isEmpty()) throw new HttpError(400, "text is empty");
+            String text = message == null ? "" : message.strip();
+            boolean[] queued = {false};
+            // Never refused because something runs: when the agent that answers is busy, the message waits for it (queued).
+            return actThen(() -> { queued[0] = sendChat(key, text, files); return null; }, () -> new JsonOut().begin().key("queued").value(queued[0]).end().toString());
+        }
         if (path.equals("/v1/capture") || path.equals("/v1/capture/screen")) return capture(path, body);
         Action action = switch (path) {
-            case "/v1/chat/send" -> {
-                String key = text(body, "key", 200), message = optionalText(body, "text", 20_000);
-                List<Attachments.Attachment> files = attachmentList(body);
-                if ((message == null || message.isBlank()) && files.isEmpty()) throw new HttpError(400, "text is empty");
-                String text = message == null ? "" : message.strip();
-                yield () -> sendChat(key, text, files);
+            case "/v1/run/stop" -> {
+                // Everything, or just one job, one agent's running turn, or what works in one chat.
+                String job = optionalText(body, "job", 40), agent = optionalText(body, "agent", 200), key = optionalText(body, "key", 200);
+                yield () -> {
+                    if (app.execution == null) return null;
+                    if (job != null) { if (!app.execution.stopJob(job)) throw new Refused("That job isn't running."); }
+                    else if (agent != null) { agentOrRefuse(agent); app.execution.stopAgent(agent); }
+                    else if (key != null) app.execution.stopChat(key);
+                    else if (app.execution.busy()) app.execution.stop();
+                    return null;
+                };
             }
-            case "/v1/run/stop" -> () -> {
-                if (app.execution != null && app.execution.busy()) app.execution.stop();
-                return null;
-            };
             case "/v1/team/save" -> () -> { app.save(); return null; };
             case "/v1/agent/add" -> {
                 String bubble = optionalText(body, "bubble", 200), name = text(body, "name", 80), provider = provider(body);
@@ -1825,7 +2253,7 @@ final class RemoteServer {
                 if (name.isBlank()) throw new HttpError(400, "name is empty");
                 yield () -> {
                     Team.Agent old = agentOrRefuse(id);
-                    if (!app.editable()) return null;
+                    if (!app.editable(List.of(id))) return null;
                     // Effort and args left out keep their values (older phones don't send them); an effort the new provider lacks is cleared.
                     String keptEffort = effort != null ? effort : Providers.byId(provider).hasEffort(old.effort()) ? old.effort() : "";
                     app.updateAgent(id, name.strip(), provider, model, role, keptEffort, args != null ? args : old.args());
@@ -1938,7 +2366,10 @@ final class RemoteServer {
      * Runs an action on the UI thread and answers with the toast it caused. {@code data} is raw JSON for the answer's
      * data; when null, an id the action returns becomes {"id"}.
      */
-    private String act(Action action, String data) {
+    private String act(Action action, String data) { return actThen(action, () -> data); }
+
+    /** Like {@link #act(Action, String)}, with the data read on the UI thread after the action ran. */
+    private String actThen(Action action, java.util.function.Supplier<String> after) {
         return onUi(() -> {
             capturing = true;
             captured = null;
@@ -1955,26 +2386,127 @@ final class RemoteServer {
             if (toast != null && toast.kind() >= Overlays.WARN)
                 return new JsonOut().begin().key("ok").value(false).key("error").value(toast.text()).end().toString();
             JsonOut out = new JsonOut().begin().key("ok").value(true).key("message").value(toast == null ? null : toast.text());
+            String data = after.get();
             if (data != null) out.key("data").raw(data);
             else if (id != null) out.key("data").begin().key("id").value(id).end();
             return out.end().toString();
         });
     }
 
-    /** Why a message can't be sent to {@code key} right now, or null. UI thread. */
+    // ── Templates ─────────────────────────────────────────────────────────
+
+    /** The snapshot's {@code templates}: saved team layouts, newest first, with their sizes. UI thread. */
+    private String templatesJson() {
+        JsonOut out = new JsonOut().beginArray();
+        for (TeamTemplates.Template t : app.templates.list()) templateJson(out, t);
+        return out.endArray().toString();
+    }
+
+    private static JsonOut templateJson(JsonOut out, TeamTemplates.Template t) {
+        return out.begin().key("id").value(t.id()).key("name").value(t.name()).key("agents").value(t.agents().size())
+                .key("bubbles").value(t.bubbles().size()).key("created").value(t.created()).end();
+    }
+
+    /** REMOTE.md, Templates: save, apply, rename and delete saved team layouts. */
+    private String templateCommand(String path, Map<String, Object> body) {
+        switch (path) {
+            case "/v1/template/save" -> {
+                String name = text(body, "name", 200).strip();
+                String problem = TeamTemplates.nameProblem(name);
+                if (problem != null) throw new HttpError(400, problem);
+                boolean overwrite = flag(body, "overwrite", false), placeholders = flag(body, "placeholders", true);
+                TeamTemplates.Template existing = onUi(() -> app.templates.byName(name));
+                if (existing != null && !overwrite) {
+                    return new JsonOut().begin().key("ok").value(false).key("error").value("A template named “" + existing.name() + "” already exists.")
+                            .key("data").begin().key("exists").value(true).key("id").value(existing.id()).end().end().toString();
+                }
+                return actWithData(() -> {
+                    TeamTemplates.Template t = app.saveTemplate(name, placeholders, true);
+                    return t == null ? null : templateJson(new JsonOut(), t).toString();
+                });
+            }
+            case "/v1/template/apply" -> {
+                String id = text(body, "id", 80), mode = text(body, "mode", 20);
+                if (!mode.equals("replace") && !mode.equals("add")) throw new HttpError(400, "mode is replace or add");
+                TeamTemplates.Mode m = mode.equals("replace") ? TeamTemplates.Mode.REPLACE : TeamTemplates.Mode.ADD;
+                return actWithData(() -> {
+                    TeamTemplates.Applied applied = app.applyTemplate(id, m);
+                    if (applied == null) return null;
+                    JsonOut out = new JsonOut().begin().key("agents").beginArray();
+                    applied.agentIds().forEach(out::value);
+                    out.endArray().key("bubbles").beginArray();
+                    applied.bubbleIds().forEach(out::value);
+                    return out.endArray().key("main").value(applied.mainBubble()).end().toString();
+                });
+            }
+            case "/v1/template/rename" -> {
+                String id = text(body, "id", 80), name = text(body, "name", 200).strip();
+                String problem = TeamTemplates.nameProblem(name);
+                if (problem != null) throw new HttpError(400, problem);
+                return act(() -> {
+                    try {
+                        TeamTemplates.Template t = app.templates.byId(id);
+                        if (t == null) throw new Refused("That template no longer exists.");
+                        if (t.name().equals(name)) return null;
+                        app.templates.rename(id, name);
+                        app.overlays.toast("Renamed to “" + name + "”", Overlays.OK);
+                        return null;
+                    } catch (IOException e) {
+                        throw new Refused(e.getMessage());
+                    }
+                }, null);
+            }
+            case "/v1/template/delete" -> {
+                String id = text(body, "id", 80);
+                return act(() -> {
+                    TeamTemplates.Template t = app.templates.byId(id);
+                    if (t == null) throw new Refused("That template no longer exists.");
+                    try {
+                        app.templates.delete(id);
+                    } catch (IOException e) {
+                        throw new Refused("Couldn't delete the template: " + e.getMessage());
+                    }
+                    app.overlays.toast("Deleted template “" + t.name() + "”", Overlays.OK);
+                    return null;
+                }, null);
+            }
+            default -> throw new HttpError(404, "Not found");
+        }
+    }
+
+    /** Like {@link #act}, but the action returns the answer's {@code data} as raw JSON (null for none), added when it succeeded. */
+    private String actWithData(java.util.function.Supplier<String> action) {
+        String[] data = new String[1];
+        String answer = act(() -> { data[0] = action.get(); return null; }, null);
+        if (data[0] == null || !Boolean.TRUE.equals(Json.object(answer).get("ok"))) return answer;
+        return answer.substring(0, answer.lastIndexOf('}')) + ",\"data\":" + data[0] + "}";
+    }
+
+    /** An optional true/false field. */
+    private static boolean flag(Map<String, Object> body, String key, boolean fallback) {
+        Object v = body.get(key);
+        if (v == null) return fallback;
+        if (!(v instanceof Boolean b)) throw new HttpError(400, key + " is true or false");
+        return b;
+    }
+
+    /** Why a message can't be sent to {@code key}, or null. UI thread. */
     private String chatRefusal(String key) {
         String id = Conversations.targetId(key);
         boolean valid = Conversations.isBubble(key) ? app.layout.byId(id) != null : key.startsWith("agent:") && app.agent(id) != null;
         if (!valid) return "That chat no longer exists.";
-        if (app.execution == null || app.execution.busy()) return "A run is in progress. Stop it or wait for it to finish.";
+        if (app.execution == null) return "Agents can't run here.";
         return null;
     }
 
-    private String sendChat(String key, String text, List<Attachments.Attachment> files) {
+    /** Sends like the composer; returns whether the message waits for a busy agent. */
+    private boolean sendChat(String key, String text, List<Attachments.Attachment> files) {
         String refused = chatRefusal(key);
         if (refused != null) throw new Refused(refused);
+        String answers = app.answeringAgent(key);
+        boolean queued = answers != null && app.execution.agentBusy(answers);
         app.sendChat(key, text, files);
-        return null;
+        return queued;
     }
 
     /** A canvas drop, as CanvasView.releaseAgents does it, with the agents placed where the phone dropped them. */
@@ -2055,6 +2587,11 @@ final class RemoteServer {
                 case "reducedMotion" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "reducedMotion is true or false");
                     changes.add(() -> app.setReducedMotion(b));
+                }
+                case "processView" -> {
+                    int value = v instanceof String name ? GpuWorkspace.processViewValue(name) : -1;
+                    if (value < 0) throw new HttpError(400, "processView is collapsed, expanded or hidden");
+                    changes.add(() -> app.setProcessView(value));
                 }
                 case "isolateRuns" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "isolateRuns is true or false");

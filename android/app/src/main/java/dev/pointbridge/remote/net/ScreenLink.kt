@@ -112,7 +112,8 @@ data class ScreenStats(val megabits: Float, val fps: Int, val decodeMs: Int)
 class ScreenStream(
     private val remote: Remote,
     private val surface: Surface,
-    private val max: Int?,
+    /** The stream request's query (`quality=medium&fps=30`), or null for the PC's default. */
+    private val query: String?,
     private val onSize: (Int, Int) -> Unit,
     private val onStats: (ScreenStats) -> Unit,
     private val onState: (playing: Boolean, error: String?) -> Unit,
@@ -127,6 +128,11 @@ class ScreenStream(
         running.set(false)
         runCatching { connection?.disconnect() }
         thread.interrupt()
+    }
+
+    /** Waits up to [ms] for a stopped stream's thread to finish. */
+    fun join(ms: Long) {
+        if (thread.isAlive) runCatching { thread.join(ms) }
     }
 
     private fun run() {
@@ -147,7 +153,7 @@ class ScreenStream(
 
     private fun session() {
         val http = remote.connection() ?: throw java.io.IOException("Not paired")
-        val conn = http.open("/v1/screen/stream" + (if (max != null) "?max=$max" else ""), connectTimeout = 5000, readTimeout = 10000)
+        val conn = http.open("/v1/screen/stream" + (if (query != null) "?$query" else ""), connectTimeout = 5000, readTimeout = 10000)
         connection = conn
         var codec: MediaCodec? = null
         var drain: Thread? = null
@@ -161,7 +167,9 @@ class ScreenStream(
             }
             val width = conn.getHeaderField("X-Screen-Width")?.toIntOrNull() ?: 1920
             val height = conn.getHeaderField("X-Screen-Height")?.toIntOrNull() ?: 1080
-            val scale = minOf(1f, (max ?: 1920) / maxOf(width, height).toFloat())
+            // The PC says what it sends; an older one sends its default.
+            val max = conn.getHeaderField("X-Stream-Max")?.toIntOrNull() ?: 1920
+            val scale = minOf(1f, max / maxOf(width, height).toFloat())
             var waitingForIdr = true
             var bytes = 0L
             var frames = 0

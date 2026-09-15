@@ -14,7 +14,33 @@ import java.util.function.Consumer;
  */
 final class ScreenShare {
     static final long IDLE_STOP_MS = 20_000, CONTROL_WINDOW_MS = 10_000, START_TIMEOUT_MS = 25_000, INPUT_IDLE_MS = 5 * 60_000;
-    static final int DEFAULT_MAX = 1920, MIN_MAX = 320;
+    static final int DEFAULT_MAX = 1920, MIN_MAX = 320, MAX_MAX = 2560;
+
+    /**
+     * What a phone asks of the stream: the longest side in pixels, frames a second and the bitrate in kbit/s. The
+     * phone's quality presets set the size and bitrate; explicit values override them (REMOTE.md, Screen).
+     */
+    record StreamParams(int max, int fps, int bitrate) {
+        static final StreamParams DEFAULT = new StreamParams(DEFAULT_MAX, 30, 6000);
+
+        StreamParams {
+            max = Math.max(MIN_MAX, Math.min(MAX_MAX, max <= 0 ? DEFAULT_MAX : max));
+            fps = Math.max(5, Math.min(60, fps <= 0 ? 30 : fps));
+            bitrate = Math.max(500, Math.min(20_000, bitrate <= 0 ? 6000 : bitrate));
+        }
+
+        /** From the stream request's query: {@code quality} (low, medium, high), then {@code max}, {@code fps}, {@code bitrate}. */
+        static StreamParams of(String quality, Integer max, Integer fps, Integer bitrate) {
+            int m = DEFAULT.max, b = DEFAULT.bitrate;
+            switch (quality == null ? "" : quality) {
+                case "low" -> { m = 1280; b = 2000; }
+                case "medium" -> { m = 1920; b = 5000; }
+                case "high" -> { m = 2560; b = 10_000; }
+                default -> { }
+            }
+            return new StreamParams(max != null ? max : m, fps != null ? fps : DEFAULT.fps, bitrate != null ? bitrate : b);
+        }
+    }
     static final String TOKEN_FILE = "screencast-token", SIZE_FILE = "screencast-size";
 
     /** Why a stream or input can't start, in words for the phone. */
@@ -31,7 +57,7 @@ final class ScreenShare {
 
     /** Starts captures and input devices. {@code events} gets the helper's JSON progress lines. */
     interface Backend {
-        Capture capture(int max, Consumer<Map<String, Object>> events) throws IOException;
+        Capture capture(StreamParams params, Consumer<Map<String, Object>> events) throws IOException;
         /** Installed pieces and readiness: null when ready to try, else the reason. Called once, off the UI thread. */
         String probe();
         /** Whether a saved permission exists (the test source needs none). */
@@ -48,7 +74,7 @@ final class ScreenShare {
     private final ScreenRelay relay = new ScreenRelay();
 
     private Capture capture;
-    private int captureMax;
+    private volatile StreamParams captureParams = StreamParams.DEFAULT;
     private volatile boolean live, captureFailed;
     private volatile String lastError, probeResult = "Checking screen sharing…";
     private volatile boolean probed, settingUp;
@@ -57,8 +83,7 @@ final class ScreenShare {
     private ScreenInput input;
     private ScreenInput.Device device;
     private volatile long inputOpenedAt;
-    /** Called once per session with a line for a desktop notification. */
-    Consumer<String> notifier = text -> { };
+    private volatile ScreenInput.PointerSpeed pointerSpeed = ScreenInput.PointerSpeed.NORMAL;
 
     ScreenShare(Backend backend, Runnable changed) {
         this.backend = backend;
@@ -111,20 +136,18 @@ final class ScreenShare {
 
     /**
      * A new viewer of the capture, started if needed; waits until the first picture is there (or the capture fails).
-     * {@code max} only changes a running capture when nobody else is watching.
+     * Different {@code params} only change a running capture when nobody else is watching.
      */
-    ScreenRelay.Viewer watch(int max) throws Unavailable {
-        max = Math.max(MIN_MAX, Math.min(DEFAULT_MAX, max <= 0 ? DEFAULT_MAX : max));
+    ScreenRelay.Viewer watch(int max) throws Unavailable { return watch(new StreamParams(max, StreamParams.DEFAULT.fps(), StreamParams.DEFAULT.bitrate())); }
+
+    ScreenRelay.Viewer watch(StreamParams params) throws Unavailable {
         ScreenRelay.Viewer viewer;
         synchronized (this) {
             if (!probed || probeResult != null || !backend.permitted()) throw new Unavailable(reason() == null ? "Screen sharing isn't ready" : reason());
-            if (capture != null && (!capture.alive() || (relay.viewers() == 0 && max != captureMax))) stopCaptureLocked();
-            if (capture == null) startCaptureLocked(max);
+            if (capture != null && (!capture.alive() || (relay.viewers() == 0 && !params.equals(captureParams)))) stopCaptureLocked();
+            if (capture == null) startCaptureLocked(params);
             viewer = relay.join();
-            if (sessionStarted == 0) {
-                sessionStarted = System.currentTimeMillis();
-                notifier.accept("A phone is watching this laptop");
-            }
+            if (sessionStarted == 0) sessionStarted = System.currentTimeMillis();
         }
         changed.run();
         long until = System.currentTimeMillis() + START_TIMEOUT_MS;
@@ -149,18 +172,21 @@ final class ScreenShare {
         changed.run();
     }
 
-    private void startCaptureLocked(int max) throws Unavailable {
+    /** What the running (or last) capture was started with: the stream a phone actually gets. */
+    StreamParams params() { return captureParams; }
+
+    private void startCaptureLocked(StreamParams params) throws Unavailable {
         captureFailed = false;
         lastError = null;
         Capture started;
         try {
-            started = backend.capture(max, this::onEvent);
+            started = backend.capture(params, this::onEvent);
         } catch (IOException e) {
             lastError = "The capture couldn't start: " + e.getMessage();
             throw new Unavailable(lastError);
         }
         capture = started;
-        captureMax = max;
+        captureParams = params;
         live = true;
         Thread.ofPlatform().daemon().name("pointbridge-screen-frames").start(() -> read(started));
     }
@@ -257,12 +283,34 @@ final class ScreenShare {
             throw new Unavailable("Input can't be injected: " + e.getMessage());
         }
         input = new ScreenInput(device);
+        input.setTopSpeed(pointerSpeed.topSpeed);
+        if (!(backend instanceof Helpers h) || !h.test) input.setRegion(pointerRegion(width, height));
         inputOpenedAt = System.currentTimeMillis();
-        if (sessionStarted == 0) {
-            sessionStarted = System.currentTimeMillis();
-            notifier.accept("A phone has control of this laptop");
-        }
+        if (sessionStarted == 0) sessionStarted = System.currentTimeMillis();
         return input;
+    }
+
+    /** Where the captured output sits for the absolute pointer, on niri; the whole range elsewhere or when unsure. */
+    static double[] pointerRegion(int captureW, int captureH) {
+        if (System.getenv("NIRI_SOCKET") == null) return new double[]{0, 0, 1, 1};
+        try {
+            Process p = new ProcessBuilder("niri", "msg", "--json", "outputs").redirectErrorStream(true).start();
+            String text = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!p.waitFor(2, TimeUnit.SECONDS) || p.exitValue() != 0) return new double[]{0, 0, 1, 1};
+            return ScreenInput.niriRegion(Json.parse(text), captureW, captureH);
+        } catch (IOException | RuntimeException e) {
+            return new double[]{0, 0, 1, 1};
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new double[]{0, 0, 1, 1};
+        }
+    }
+
+    /** The Pointer speed setting, applied to the stick at once. */
+    void setPointerSpeed(ScreenInput.PointerSpeed speed) {
+        pointerSpeed = speed;
+        ScreenInput in = input;
+        if (in != null) in.setTopSpeed(speed.topSpeed);
     }
 
     private void closeInputLocked() {
@@ -360,12 +408,17 @@ final class ScreenShare {
             }
         }
 
-        public Capture capture(int max, Consumer<Map<String, Object>> events) throws IOException {
+        public Capture capture(StreamParams params, Consumer<Map<String, Object>> events) throws IOException {
             Files.createDirectories(state);
             List<String> command = new ArrayList<>(List.of("python3", scripts.resolve("capture.py").toString(), "stream",
-                    "--state", state.toString(), "--max", Integer.toString(max)));
+                    "--state", state.toString(), "--max", Integer.toString(params.max()), "--fps", Integer.toString(params.fps()),
+                    "--bitrate", Integer.toString(params.bitrate())));
             if (test) command.add("--test");
-            Process p = new ProcessBuilder(command).start();
+            ProcessBuilder builder = new ProcessBuilder(command);
+            // PRIME offload (Graphics: NVIDIA) would make the helper's OpenGL NVIDIA's, which can't import the
+            // compositor's buffers from the integrated GPU; capture.py drops these too.
+            builder.environment().keySet().removeAll(GpuChoice.OFFLOAD_VARIABLES);
+            Process p = builder.start();
             Thread.ofVirtual().start(() -> lines(p.getErrorStream(), events));
             return new Capture() {
                 public InputStream frames() { return p.getInputStream(); }

@@ -8,7 +8,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +22,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -136,45 +134,34 @@ private fun Folders(nav: Nav) {
             }
             IconButton(R.drawable.ic_refresh_cw, tint = p.text3, iconSize = 17.dp) { reload++ }
         }
-        Crumbs(nav, snap.project.name, folder)
         Hairline(color = p.hairline)
         val list = entries
-        when {
-            list == null && error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner(22.dp) }
-            list == null -> Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) { Txt(error ?: "", Size.secondary, p.text3, maxLines = 4) }
-            list.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Pill("Empty folder") }
-            else -> LazyColumn(Modifier.fillMaxSize()) {
-                items(list, key = { it.name }) { entry ->
-                    val path = if (folder.isEmpty()) entry.name else "$folder/${entry.name}"
-                    EntryRow(entry, changed[path], entry.dir && path in changedDirs) {
-                        if (entry.dir) nav.folder = path else nav.file = path
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when {
+                list == null && error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner(22.dp) }
+                list == null -> Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) { Txt(error ?: "", Size.secondary, p.text3, maxLines = 4) }
+                list.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Pill("Empty folder") }
+                else -> LazyColumn(Modifier.fillMaxSize()) {
+                    items(list, key = { it.name }) { entry ->
+                        val path = if (folder.isEmpty()) entry.name else "$folder/${entry.name}"
+                        EntryRow(entry, changed[path], entry.dir && path in changedDirs) {
+                            if (entry.dir) nav.folder = path else nav.file = path
+                        }
                     }
+                    item { Spacer(Modifier.height(16.dp)) }
                 }
-                item { Spacer(Modifier.height(16.dp)) }
             }
         }
-    }
-}
-
-@Composable
-private fun Crumbs(nav: Nav, project: String, folder: String) {
-    val p = pal
-    val parts = if (folder.isEmpty()) emptyList() else folder.split('/')
-    val scroll = rememberScrollState()
-    LaunchedEffect(folder) { scroll.animateScrollTo(scroll.maxValue) }
-    Row(Modifier.fillMaxWidth().horizontalScroll(scroll).padding(horizontal = 12.dp).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-        Crumb(project, parts.isEmpty()) { nav.folder = "" }
-        parts.forEachIndexed { i, part ->
-            Icon(R.drawable.ic_chevron_right, p.text4, 14.dp)
-            Crumb(part, i == parts.lastIndex) { nav.folder = parts.take(i + 1).joinToString("/") }
+        StatusStrip(snap.project.name, folder, null, onFolder = { nav.folder = it }) {
+            list?.let { l ->
+                val dirs = l.count { it.dir }
+                val files = l.size - dirs
+                StatusText(listOfNotNull(
+                    if (dirs > 0) "$dirs " + if (dirs == 1) "folder" else "folders" else null,
+                    if (files > 0) "$files " + if (files == 1) "file" else "files" else null,
+                ).joinToString("   ").ifEmpty { "Empty" })
+            }
         }
-    }
-}
-
-@Composable
-private fun Crumb(label: String, current: Boolean, onClick: () -> Unit) {
-    Box(Modifier.clip(RoundedCornerShape(8.dp)).pressable(!current, onClick = onClick).padding(horizontal = 6.dp, vertical = 6.dp)) {
-        Txt(label, Size.secondary, if (current) pal.text else pal.text3, if (current) FontWeight.Medium else FontWeight.Normal)
     }
 }
 

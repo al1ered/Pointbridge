@@ -7,22 +7,34 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * drives the real Claude Code / Codex CLIs; tests substitute a scripted fake.
  */
 interface AgentBackend {
-    enum Purpose { CHAT, DISCUSS, DECIDE, WORK, REPORT }
+    /** ROUTE is the router's short turn that picks who takes a request (see TeamRunner). */
+    enum Purpose { CHAT, DISCUSS, DECIDE, WORK, REPORT, ROUTE;
+
+        /** Turns that coordinate rather than change code: meetings, plans, reports and routing. */
+        boolean coordination() { return this == DISCUSS || this == DECIDE || this == REPORT || this == ROUTE; }
+    }
 
     /**
      * @param system  role and rules (Claude: appended system prompt; Codex: prepended to the prompt)
      * @param canEdit false for read-only turns (discussion, planning, reports)
      * @param readDir a folder outside {@code dir} the CLI must be allowed to read (the attachment store), or null
      * @param images  image files attached to what this turn is about, for CLIs that take images on the command line
+     * @param resume  the CLI session this agent's previous turn in the same job left, to continue it warm (null: a fresh one)
      */
-    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images) {
+    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume) {
         public Turn {
             images = images == null ? List.of() : List.copyOf(images);
         }
 
-        public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit) {
-            this(agent, purpose, system, prompt, dir, canEdit, null, List.of());
+        public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images) {
+            this(agent, purpose, system, prompt, dir, canEdit, readDir, images, null);
         }
+
+        public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit) {
+            this(agent, purpose, system, prompt, dir, canEdit, null, List.of(), null);
+        }
+
+        Turn fresh() { return new Turn(agent, purpose, system, prompt, dir, canEdit, readDir, images, null); }
     }
 
     /** Receives what the agent does while it works. Called on the backend's worker thread. */
@@ -30,11 +42,24 @@ interface AgentBackend {
         /** kind ∈ message, think, read, search, edit, command, task, report, handoff, error. */
         void activity(String kind, String detail, String path);
 
+        /**
+         * A Live row ({@code kind}, {@code detail}, {@code path}) with what the chats' process view shows on top of it:
+         * {@code text}, the whole thinking, message, command or error when the one-line detail is shortened (else null),
+         * and {@code call}, which ties a tool call to its {@link #result} (else null).
+         */
+        default void step(String kind, String detail, String path, String text, String call) { activity(kind, detail, path); }
+
+        /** The result of the tool call {@code call}: its output, the command's exit code when known, and whether it failed. */
+        default void result(String call, String output, Integer exit, boolean failed) { }
+
         /** Short present-tense description, e.g. "Editing src/Ui.java". */
         void doing(String text);
 
         /** Raw CLI output (complete lines, newline-terminated). */
         void output(String chunk);
+
+        /** The CLI session the turn ran in, when the CLI can continue it ({@link Turn#resume}). */
+        default void session(String id) { }
     }
 
     /** Returns the agent's final reply. */

@@ -255,6 +255,10 @@ final class LivePanel {
     private float drawActions(float x, float y, float w) {
         Ui ui = app.ui;
         float right = x + w - 10, cy = y + HEADER / 2;
+        // The terminal opens in this panel's place.
+        right -= 24;
+        ui.iconButton("live.terminal", "square-terminal", right, cy - 12, 24, 15, "Terminal\tAlt+F12", app::toggleTerminal);
+        right -= 8;
         switch (tab) {
             case BUILD -> right = app.buildPanel.drawActions(right, cy);
             case OUTPUT -> {
@@ -635,7 +639,8 @@ final class LivePanel {
         }
     }
 
-    private void openActivityPath(String path) {
+    /** Opens an activity row's file (relative to the run folder, else the project) in the code view. */
+    void openActivityPath(String path) {
         Path base = app.runDir != null ? app.runDir : app.projectPath();
         Path file = resolve(path, base);
         if (file != null && !Files.exists(file) && app.runDir != null) {

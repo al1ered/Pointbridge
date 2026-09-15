@@ -135,4 +135,79 @@ final class Palette {
         int br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
         return Math.round(ar + (br - ar) * t) << 16 | Math.round(ag + (bg - ag) * t) << 8 | Math.round(ab + (bb - ab) * t);
     }
+
+    // ── Terminal colours ──────────────────────────────────────────────────
+
+    /**
+     * The 16 ANSI colours (black, red, green, yellow, blue, magenta, cyan, white, then the bright ones) per theme: each
+     * theme's own terminal palette where it publishes one, Pointbridge Dark's built from its accents. Light themes keep
+     * white readable on their light ground.
+     */
+    private static final java.util.Map<String, int[]> TERMINAL = java.util.Map.ofEntries(
+            java.util.Map.entry("pointbridge-dark", new int[]{0x2e2e2e, 0xf87171, 0x4ade80, 0xfbbf24, 0x7ab8ff, 0xc0a3dc, 0x86c1b9, 0xd4d4d4,
+                    0x6f6f6f, 0xfca5a5, 0x86efac, 0xfcd34d, 0xa8d0ff, 0xd8c3ec, 0xa9d8d0, 0xffffff}),
+            java.util.Map.entry("dark-plus", new int[]{0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
+                    0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5}),
+            java.util.Map.entry("light-plus", new int[]{0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
+                    0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5}),
+            java.util.Map.entry("one-dark", new int[]{0x3f4451, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd7dae0,
+                    0x5c6370, 0xef7b84, 0xa8d38a, 0xf0ca8b, 0x74baf2, 0xd38ae6, 0x6cc4cf, 0xffffff}),
+            java.util.Map.entry("dracula", new int[]{0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
+                    0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff}),
+            java.util.Map.entry("catppuccin-mocha", new int[]{0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                    0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8}),
+            java.util.Map.entry("catppuccin-macchiato", new int[]{0x494d64, 0xed8796, 0xa6da95, 0xeed49f, 0x8aadf4, 0xf5bde6, 0x8bd5ca, 0xb8c0e0,
+                    0x5b6078, 0xed8796, 0xa6da95, 0xeed49f, 0x8aadf4, 0xf5bde6, 0x8bd5ca, 0xa5adcb}),
+            java.util.Map.entry("catppuccin-frappe", new int[]{0x51576d, 0xe78284, 0xa6d189, 0xe5c890, 0x8caaee, 0xf4b8e4, 0x81c8be, 0xb5bfe2,
+                    0x626880, 0xe78284, 0xa6d189, 0xe5c890, 0x8caaee, 0xf4b8e4, 0x81c8be, 0xa5adce}),
+            java.util.Map.entry("catppuccin-latte", new int[]{0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0x9ca0b0,
+                    0x6c6f85, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0x7c7f93}),
+            java.util.Map.entry("nord", new int[]{0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
+                    0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4}),
+            java.util.Map.entry("gruvbox-dark", new int[]{0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
+                    0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2}),
+            java.util.Map.entry("solarized-dark", new int[]{0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
+                    0x586e75, 0xcb4b16, 0x859900, 0xb58900, 0x268bd2, 0x6c71c4, 0x2aa198, 0xfdf6e3}),
+            java.util.Map.entry("solarized-light", new int[]{0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0x93a1a1,
+                    0x586e75, 0xcb4b16, 0x859900, 0xb58900, 0x268bd2, 0x6c71c4, 0x2aa198, 0x839496}),
+            java.util.Map.entry("monokai", new int[]{0x272822, 0xf92672, 0xa6e22e, 0xf4bf75, 0x66d9ef, 0xae81ff, 0xa1efe4, 0xf8f8f2,
+                    0x75715e, 0xf92672, 0xa6e22e, 0xf4bf75, 0x66d9ef, 0xae81ff, 0xa1efe4, 0xf9f8f5}),
+            java.util.Map.entry("github-dark", new int[]{0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4,
+                    0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xffffff}),
+            java.util.Map.entry("github-light", new int[]{0x24292f, 0xcf222e, 0x116329, 0x4d2d00, 0x0550ae, 0x8250df, 0x1b7c83, 0x6e7781,
+                    0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x0969da, 0x8250df, 0x3192aa, 0x8c959f}),
+            java.util.Map.entry("tokyo-night", new int[]{0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+                    0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5}),
+            java.util.Map.entry("rose-pine", new int[]{0x26233a, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
+                    0x6e6a86, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4}));
+
+    /** {@code theme}'s 16 ANSI colours as 0xRRGGBB; a theme without its own palette gets one from its accents. */
+    static int[] terminal(Theme theme) {
+        int[] own = TERMINAL.get(theme.id());
+        if (own != null) return own;
+        int text = theme.text(), ground = theme.canvas();
+        int black = mix(ground, text, .15f), white = mix(ground, text, .8f);
+        int magenta = theme.syntax().length > 0 ? theme.syntax()[0] : theme.blue(), cyan = mix(theme.blue(), theme.green(), .5f);
+        int[] base = {black, theme.red(), theme.green(), theme.amber(), theme.blue(), magenta, cyan, white};
+        int[] out = new int[16];
+        int toward = theme.light() ? 0x000000 : 0xffffff;
+        for (int i = 0; i < 8; i++) {
+            out[i] = base[i];
+            out[i + 8] = mix(base[i], toward, i == 0 ? .3f : .2f);
+        }
+        return out;
+    }
+
+    /** An xterm 256-colour index as 0xRRGGBB (16–231 the colour cube, 232–255 the greys); 0–15 come from {@link #terminal}. */
+    static int xterm256(int index, int[] ansi) {
+        if (index < 16) return ansi[Math.max(0, index)];
+        if (index < 232) {
+            int i = index - 16, r = i / 36, g = i / 6 % 6, b = i % 6;
+            return cube(r) << 16 | cube(g) << 8 | cube(b);
+        }
+        int v = 8 + (Math.min(255, index) - 232) * 10;
+        return v << 16 | v << 8 | v;
+    }
+
+    private static int cube(int level) { return level == 0 ? 0 : 55 + level * 40; }
 }

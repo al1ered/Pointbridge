@@ -65,6 +65,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -222,6 +224,8 @@ private sealed interface Item {
     data class Date(val label: String, override val key: String) : Item
     data class Service(val message: Message, override val key: String) : Item
     data class Bubble(val message: Message, val out: Boolean, val first: Boolean, val last: Boolean, val header: String?, override val key: String) : Item
+    /** An agent turn still running for this chat, under the newest message. */
+    data class Live(val run: dev.pointbridge.remote.net.ProcessSummary, override val key: String) : Item
 }
 
 private fun joins(a: Message?, b: Message?): Boolean =
@@ -277,10 +281,22 @@ private fun Conversation(nav: Nav, key: String) {
     val newest = history.messages.lastOrNull()?.seq ?: -1
     LaunchedEffect(newest, summary?.lastSeq, summary?.epoch) { nav.app.prefs.markRead(summary?.markKey ?: key, maxOf(newest, summary?.lastSeq ?: -1)) }
 
-    val list = remember(history.messages, group) { items(history.messages, group, if (group) null else id).asReversed() }
+    val running by nav.remote.running.collectAsState()
+    val view = snap.settings.processView ?: "collapsed"
+    val showProcesses = view != "hidden"
+    val expandedView by androidx.compose.runtime.rememberUpdatedState(view == "expanded")
+    val open = remember(key) { ProcessOpen(mutableStateMapOf()) { expandedView } }
+    val held = remember(history.messages) { history.messages.flatMapTo(HashSet()) { m -> m.processes.map { it.id } } }
+    val live = if (showProcesses && history.loaded) dev.pointbridge.remote.net.Processes.live(running.values, key, held) else emptyList()
+    val messageItems = remember(history.messages, group) { items(history.messages, group, if (group) null else id).asReversed() }
+    val list = remember(messageItems, live) { live.asReversed().map { Item.Live(it, "live:" + it.id) } + messageItems }
     val state = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val expanded = remember(key) { mutableStateMapOf<Long, Boolean>() }
+    // Opening a turn's steps grows its message; keep the row that was tapped where it is instead of pushing it up.
+    var anchor by remember(key) { mutableStateOf<String?>(null) }
+    val heights = remember(key) { HashMap<String, Int>() }
+    LaunchedEffect(anchor) { if (anchor != null) { kotlinx.coroutines.delay(1500); anchor = null } }
 
     LaunchedEffect(list.firstOrNull()?.key) { if (state.firstVisibleItemIndex <= 1) state.animateScrollToItem(0) }
     LaunchedEffect(state, key) {
@@ -309,13 +325,30 @@ private fun Conversation(nav: Nav, key: String) {
                             item is Item.Bubble && older is Item.Bubble -> if (item.first) 10.dp else 3.dp
                             else -> 10.dp
                         }
-                        Box(Modifier.padding(top = gap).animateItem(fadeInSpec = tween(220), placementSpec = null, fadeOutSpec = null)) {
+                        Box(Modifier.padding(top = gap).animateItem(fadeInSpec = tween(220), placementSpec = null, fadeOutSpec = null)
+                            .onSizeChanged { size ->
+                                val before = heights.put(item.key, size.height)
+                                if (anchor == item.key && before != null && before != size.height && index > 0) {
+                                    // The list is reversed: a grown row pushes its top up; scrolling toward older rows moves it back down.
+                                    val delta = (size.height - before).toFloat()
+                                    scope.launch { state.scrollBy(delta) }
+                                }
+                            }) {
+                            val toggled = { anchor = item.key }
                             when (item) {
                                 is Item.Date -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Pill(item.label) }
-                                is Item.Service -> Box(Modifier.fillMaxWidth().padding(horizontal = 40.dp), contentAlignment = Alignment.Center) { Pill(oneLine(item.message.text), maxLines = 6) }
-                                is Item.Bubble -> MessageBubble(nav, key, item, group, team, if (item.out) outMax else inMax, expanded[item.message.seq] == true) {
+                                is Item.Service -> Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Box(Modifier.padding(horizontal = 16.dp)) { Pill(oneLine(item.message.text), maxLines = 6) }
+                                    if (showProcesses && item.message.processes.isNotEmpty()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        MessageProcesses(nav, key, item.message, team, open, centered = true, onToggle = toggled)
+                                    }
+                                }
+                                is Item.Bubble -> MessageBubble(nav, key, item, group, team, if (item.out) outMax else inMax, expanded[item.message.seq] == true,
+                                    if (showProcesses) open else null, toggled) {
                                     expanded[item.message.seq] = expanded[item.message.seq] != true
                                 }
+                                is Item.Live -> LiveTurn(nav, key, item.run, group, team, inMax, open)
                             }
                         }
                     }
@@ -426,7 +459,7 @@ private fun bubbleShape(out: Boolean, first: Boolean, last: Boolean, density: Fl
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(nav: Nav, key: String, item: Item.Bubble, group: Boolean, team: Team, max: Dp, expanded: Boolean, onToggle: () -> Unit) {
+private fun MessageBubble(nav: Nav, key: String, item: Item.Bubble, group: Boolean, team: Team, max: Dp, expanded: Boolean, open: ProcessOpen?, onProcessToggle: () -> Unit, onToggle: () -> Unit) {
     val p = pal
     val m = item.message
     val density = LocalDensity.current.density
@@ -459,6 +492,10 @@ private fun MessageBubble(nav: Nav, key: String, item: Item.Bubble, group: Boole
             Column {
                 item.header?.let {
                     Txt(it, Size.secondary, p.text2, FontWeight.Medium)
+                    Spacer(Modifier.height(3.dp))
+                }
+                if (open != null && m.processes.any { !it.running }) {
+                    MessageProcesses(nav, key, m, team, open, centered = false, onToggle = onProcessToggle)
                     Spacer(Modifier.height(3.dp))
                 }
                 if (m.attachments.isNotEmpty()) {

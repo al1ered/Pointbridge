@@ -11,8 +11,8 @@ android {
         applicationId = "dev.pointbridge.remote"
         minSdk = 29
         targetSdk = 37
-        versionCode = 8
-        versionName = "0.8"
+        versionCode = 10
+        versionName = "0.9.1"
     }
 
     buildTypes {
@@ -56,4 +56,6 @@ dependencies {
     implementation("com.google.zxing:core:3.5.4")
 
     testImplementation("junit:junit:4.13.2")
+    // The real org.json for unit tests: android.jar only has stubs that throw.
+    testImplementation("org.json:json:20231013")
 }

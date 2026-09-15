@@ -42,6 +42,8 @@ data class Team(val rootId: String, val unsaved: Boolean, val agents: List<Agent
 data class Message(
     val seq: Long, val author: String, val authorName: String, val kind: String, val at: Long, val text: String,
     val attachments: List<Attachment> = emptyList(),
+    /** The agent turns this message holds (REMOTE.md, Agent process), usually none or one. */
+    val processes: List<ProcessSummary> = emptyList(),
 ) {
     val service: Boolean get() = kind == "SYSTEM" || (author == "system" && kind == "TEXT")
 }
@@ -71,6 +73,8 @@ data class Run(val busy: Boolean, val status: String, val startedAt: Long, val i
 data class Settings(
     val theme: String, val backdrop: String, val sounds: String, val reducedMotion: Boolean,
     val isolateRuns: Boolean, val discussionRounds: Int,
+    /** How turns show under messages: collapsed, expanded or hidden. Null from desktops without it. */
+    val processView: String? = null,
 )
 
 data class ChangeFile(val code: String, val badge: String, val path: String, val from: String?, val adds: Int, val dels: Int, val binary: Boolean)
@@ -91,12 +95,18 @@ data class Snapshot(
     val instance: String, val project: Project, val run: Run, val settings: Settings, val team: Team,
     val chats: List<ChatSummary>, val changes: Changes?, val providers: List<Provider> = emptyList(),
     val screen: ScreenState? = null, val build: BuildState? = null, val projects: List<ProjectEntry> = emptyList(),
+    /** Shell sessions on the PC (REMOTE.md, Terminal). Null from desktops without them. */
+    val terminals: TerminalsState? = null,
+    /** Agent turns running now, as running summaries (REMOTE.md, Agent process). */
+    val processes: List<ProcessSummary> = emptyList(),
 )
 
 /** Watching and driving the PC's screen (REMOTE.md, Screen). Null from desktops without it. */
 data class ScreenState(
     val enabled: Boolean, val ready: Boolean, val live: Boolean, val viewers: Int, val control: Boolean,
     val width: Int, val height: Int, val reason: String?,
+    /** The desktop's Pointer speed: slow, normal or fast. */
+    val pointerSpeed: String = "normal",
 )
 
 data class BuildConfig(val id: String, val name: String, val command: String, val custom: Boolean = false)
@@ -189,6 +199,7 @@ object Parse {
             settings = Settings(
                 settings.s("theme", "pointbridge-dark"), settings.s("backdrop", "gravity"), settings.s("sounds", "normal"),
                 settings.optBoolean("reducedMotion"), settings.optBoolean("isolateRuns", true), settings.optInt("discussionRounds", 1),
+                settings.str("processView"),
             ),
             team = Team(
                 team.s("rootId"), team.optBoolean("unsaved"),
@@ -203,10 +214,12 @@ object Parse {
             },
             screen = o.optJSONObject("screen")?.let {
                 ScreenState(it.optBoolean("enabled"), it.optBoolean("ready"), it.optBoolean("live"), it.optInt("viewers"), it.optBoolean("control"),
-                    it.optInt("width"), it.optInt("height"), it.str("reason"))
+                    it.optInt("width"), it.optInt("height"), it.str("reason"), it.s("pointerSpeed", "normal"))
             },
             build = o.optJSONObject("build")?.let(::build),
             projects = o.optJSONArray("projects").objects { ProjectEntry(it.str("id"), it.s("path"), it.s("name", it.s("path").substringAfterLast('/')), it.optBoolean("current"), it.optLong("opened"), it.str("tool")) },
+            terminals = o.optJSONObject("terminals")?.let(TermParse::terminals),
+            processes = ProcessParse.running(o.optJSONArray("processes")),
         )
     }
 
@@ -239,7 +252,7 @@ object Parse {
     }
 
     fun message(o: JSONObject) = Message(o.optLong("seq"), o.s("author"), o.s("authorName"), o.s("kind", "TEXT"), o.optLong("at"), o.s("text"),
-        o.optJSONArray("attachments").objects(::attachment))
+        o.optJSONArray("attachments").objects(::attachment), ProcessParse.summaries(o.optJSONArray("processes")))
 
     fun attachment(o: JSONObject) = Attachment(o.s("id"), o.s("name", "file"), o.s("type", "application/octet-stream"), o.s("kind", "file"),
         o.optLong("size"), o.optInt("w"), o.optInt("h"))

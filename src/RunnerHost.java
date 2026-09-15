@@ -81,8 +81,11 @@ interface RunnerHost {
 
     Snapshot snapshot();
 
-    /** The last {@code count} messages of a thread (UI thread). */
+    /** The last {@code count} messages of a thread (any thread: hosts that keep them on the UI thread hand the read to it). */
     List<Conversations.Message> recent(String threadKey, int count);
+
+    /** The chat a key's messages live in (a one-agent team's chat is its agent's). */
+    default String chatKey(String key) { return key; }
 
     void message(String threadKey, String author, String text, Conversations.Kind kind);
 
@@ -101,6 +104,23 @@ interface RunnerHost {
     void clearStates();
 
     void activity(String agentId, String kind, String detail, String path);
+
+    // ── Agent processes (see AgentProcess) ─────────────────────────────────
+
+    /** A turn started: {@code id} is new, {@code threadKey} the chat it works for, {@code label} what it's doing ("Deciding who does what"). */
+    default void processStart(String id, String threadKey, String agentId, String purpose, String label) { }
+
+    /** A step of turn {@code id}: the Live row it also got, with the full text behind it (see {@link AgentBackend.Listener#step}). */
+    default void processStep(String id, String kind, String detail, String path, String text, String call) { }
+
+    default void processResult(String id, String call, String output, Integer exit, boolean failed) { }
+
+    default void processEnd(String id, AgentProcess.Status status) { }
+
+    /** A message holding the turns it came out of ({@code processes}: ids from {@link #processStart}). */
+    default void message(String threadKey, String author, String text, Conversations.Kind kind, List<Attachments.Attachment> files, List<String> processes) {
+        message(threadKey, author, text, kind, files);
+    }
 
     void output(String agentId, String chunk);
 

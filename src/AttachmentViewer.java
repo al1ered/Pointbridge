@@ -288,11 +288,7 @@ final class AttachmentViewer {
     // ── Sending ───────────────────────────────────────────────────────────
 
     void sendFeedback() {
-        if (current == null || marks.isEmpty() || sending) return;
-        if (app.execution == null || app.execution.busy()) {
-            app.overlays.toast("A run is in progress. Stop it or wait for it to finish.", Overlays.INFO);
-            return;
-        }
+        if (current == null || marks.isEmpty() || sending || app.execution == null) return;
         List<Feedback.Mark> list = new ArrayList<>();
         for (Draft d : marks) {
             float[] b = d.box();
@@ -306,10 +302,6 @@ final class AttachmentViewer {
                 Feedback.Marked marked = Feedback.markUp(app.attachments, source, list);
                 app.post(() -> {
                     sending = false;
-                    if (app.execution != null && app.execution.busy()) {
-                        app.overlays.toast("A run started meanwhile. Send the feedback when it finishes.", Overlays.WARN);
-                        return;
-                    }
                     app.sendChat(key, Feedback.text(text, source.name(), marked.marks()), List.of(marked.image()));
                     if (current == source) close();
                     app.chat.open(key);

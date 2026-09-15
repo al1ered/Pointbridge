@@ -92,6 +92,9 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     var screenOpen by mutableStateOf(false)
     /** The build sheet is open. */
     var buildOpen by mutableStateOf(false)
+    /** The terminal is open full screen, showing session [terminalId] (null: the first one). */
+    var terminalOpen by mutableStateOf(false)
+    var terminalId by mutableStateOf<String?>(null)
     var pickers: Pickers? = null
     /** The chat the open system picker attaches to. */
     var pickFor: String? = null
@@ -218,6 +221,7 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     /** Handles the system back gesture; false when there is nothing to go back from. */
     fun back(): Boolean {
         when {
+            terminalOpen -> terminalOpen = false
             buildOpen -> buildOpen = false
             markup != null -> markup = null
             viewer != null -> viewer = null

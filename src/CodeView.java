@@ -18,7 +18,7 @@ import static org.lwjgl.glfw.GLFW.*;
  * show up live (clean buffers reload in place; dirty ones get a banner).
  */
 final class CodeView {
-    private static final float FONT = 12.5f, LINE = 19, HEADER = 44, CRUMBS = 28, BANNER = 34, TOP_PAD = 4;
+    private static final float FONT = 12.5f, LINE = 19, HEADER = 44, BANNER = 34, TOP_PAD = 4;
     private static final int SELECTION = 0xff2c3a4c, SELECTION_BLUR = 0xff282b30, CURRENT_LINE = 0xff1c1c1c, CARET = 0xffe4e4e4;
     private static final int ADDED = 0xff4f9a66, MODIFIED = 0xff5a86b4, DELETED = 0xffb45c5c;
     private static final int BG = Ui.CANVAS, GUTTER_TEXT = 0xff4a4a4a, GUTTER_ACTIVE = 0xff9a9a9a;
@@ -42,6 +42,8 @@ final class CodeView {
         double editedAt = -10, flashAt = -10, closeArmedAt = -10, toastAt = -10;
         int flashFrom, flashTo, seenVersion;
         CodeDocument.Loaded conflict;
+        /** Locked from the status bar: edits are refused for the session, the file itself is untouched. */
+        boolean locked;
 
         Tab(CodeDocument doc) {
             this.doc = doc;
@@ -332,9 +334,7 @@ final class CodeView {
             tab.editedAt = now();
             if (tab.doc.dirty()) tab.preview = false;
         }
-        float top = y + HEADER;
-        drawCrumbs(tab, x, top, w);
-        top += CRUMBS;
+        float top = y + HEADER + 6;
         String banner = bannerText(tab);
         if (banner != null) {
             drawBanner(tab, banner, x + 10, top, w - 20);
@@ -426,7 +426,7 @@ final class CodeView {
 
     private double lastTabClick = -10;
 
-    private static String fileIcon(String name) {
+    static String fileIcon(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
         int dot = lower.lastIndexOf('.');
         String ext = dot < 0 ? "" : lower.substring(dot + 1);
@@ -456,62 +456,6 @@ final class CodeView {
     private boolean inWorktree(Path path) {
         Path run = app.runDir == null ? null : app.runDir.toAbsolutePath().normalize();
         return run != null && path.startsWith(run) && !run.equals(app.projectPath().toAbsolutePath().normalize());
-    }
-
-    private void drawCrumbs(Tab tab, float x, float y, float w) {
-        GpuContext gpu = app.gpu;
-        float cy = y + CRUMBS / 2 + 1;
-        float cx = x + 16;
-
-        CodeDocument doc = tab.doc;
-        StringBuilder status = new StringBuilder("Ln " + (doc.line + 1) + ", Col " + (CodeDocument.visualColumn(doc.line(doc.line), doc.col) + 1));
-        if (doc.hasSelection()) {
-            int lines = doc.lastSelectedLine() - doc.startLine() + 1, chars = doc.endCol() - doc.startCol();
-            status.append(doc.startLine() == doc.endLine() ? " (" + chars + (chars == 1 ? " char)" : " chars)") : " (" + lines + " lines)");
-        }
-        String[] parts = {status.toString(), Syntax.displayName(tab.lang), doc.lineEnding.equals("\r\n") ? "CRLF" : "LF",
-                doc.indentUnit.equals("\t") ? "Tabs" : "Spaces: " + doc.indentUnit.length()};
-        float right = x + w - 16;
-        for (int i = parts.length - 1; i >= 0; i--) {
-            float pw = gpu.textWidth(parts[i], 11, GpuContext.REGULAR);
-            if (right - pw < x + w * .45f) continue;
-            right -= pw;
-            gpu.textMid(parts[i], right, cy, 11, i == 0 ? Ui.TEXT_2 : Ui.TEXT_3, GpuContext.REGULAR);
-            right -= 16;
-        }
-
-        float limit = right - 10;
-        if (inWorktree(tab.path)) {
-            String badge = "Worktree";
-            float bw = gpu.textWidth(badge, 11.5f, GpuContext.REGULAR);
-            gpu.textMid(badge, cx, cy, 11.5f, Ui.TEXT_2, GpuContext.REGULAR);
-            app.ui.tooltip("code.worktree", "This file lives in the team run's worktree\t" + app.runDir);
-            app.ui.region("code.worktree", cx, cy - 9, bw, 18, Ui.CURSOR_ARROW, null);
-            cx += bw + 14;
-        }
-        String[] segments = relative(tab.path).split("/");
-        float chevron = 14;
-        float needed = 0;
-        for (int i = 0; i < segments.length; i++) needed += gpu.textWidth(segments[i], 11.5f, i == segments.length - 1 ? GpuContext.MEDIUM : GpuContext.REGULAR) + (i > 0 ? chevron : 0);
-        int first = 0;
-        while (first < segments.length - 1 && cx + needed > limit) {
-            needed -= gpu.textWidth(segments[first], 11.5f, GpuContext.REGULAR) + chevron;
-            first++;
-        }
-        if (first > 0) {
-            gpu.textMid("…", cx, cy, 11.5f, Ui.TEXT_3, GpuContext.REGULAR);
-            cx += gpu.textWidth("…", 11.5f, GpuContext.REGULAR);
-        }
-        for (int i = first; i < segments.length; i++) {
-            if (i > 0) {
-                app.icons.draw("ui/chevron-right", cx + 1, cy - 6, 12, Ui.TEXT_4);
-                cx += chevron;
-            }
-            boolean last = i == segments.length - 1;
-            String label = last ? gpu.ellipsize(segments[i], Math.max(20, limit - cx), 11.5f, GpuContext.MEDIUM) : segments[i];
-            gpu.textMid(label, cx, cy, 11.5f, last ? Ui.TEXT_2 : Ui.TEXT_3, last ? GpuContext.MEDIUM : GpuContext.REGULAR);
-            cx += gpu.textWidth(label, 11.5f, last ? GpuContext.MEDIUM : GpuContext.REGULAR);
-        }
     }
 
     private String bannerText(Tab tab) {
@@ -1178,7 +1122,7 @@ final class CodeView {
         }));
         items.add(Overlays.Item.divider());
         items.add(Overlays.Item.of("", "Copy\tCtrl C", () -> copy(tab, false)));
-        if (!doc.readOnly) {
+        if (editable(tab)) {
             items.add(Overlays.Item.of("", "Cut\tCtrl X", () -> copy(tab, true)));
             items.add(Overlays.Item.of("", "Paste\tCtrl V", () -> paste(tab)));
         }
@@ -1186,6 +1130,13 @@ final class CodeView {
     }
 
     private void askMenu(float mx, float my, String message) {
+        List<Overlays.Item> items = askItems(message);
+        if (items.isEmpty()) { app.overlays.toast("Add an agent to the team first.", Overlays.INFO); return; }
+        app.overlays.menu(mx, my, items);
+    }
+
+    /** "Ask …" rows for every bubble's group chat and every agent, each putting {@code message} in that chat's composer. */
+    private List<Overlays.Item> askItems(String message) {
         List<Overlays.Item> items = new ArrayList<>();
         int room = Math.max(4, (int) ((app.ui.h - 40) / 30) - 1);
         for (var bubble : app.layout.bubbles) {
@@ -1199,8 +1150,7 @@ final class CodeView {
             String key = Conversations.agentKey(agent.id());
             items.add(Overlays.Item.of("bot", "Ask " + agent.name() + "\t" + Icons.providerLabel(agent.provider()), () -> app.prefillChat(key, message)));
         }
-        if (items.isEmpty()) { app.overlays.toast("Add an agent to the team first.", Overlays.INFO); return; }
-        app.overlays.menu(mx, my, items);
+        return items;
     }
 
     private String reference(Tab tab) {
@@ -1215,11 +1165,11 @@ final class CodeView {
         if (doc.hasSelection()) {
             window = doc.selectedText();
             lineClipboard = null;
-            if (cut && !doc.readOnly) doc.deleteSelection("cut");
+            if (cut && editable(tab)) doc.deleteSelection("cut");
         } else {
             window = doc.line(doc.line) + "\n";
             lineClipboard = window;
-            if (cut && !doc.readOnly) doc.deleteLines();
+            if (cut && editable(tab)) doc.deleteLines();
         }
         glfwSetClipboardString(app.ui.window, window);
     }
@@ -1227,7 +1177,7 @@ final class CodeView {
     private void paste(Tab tab) {
         String clip = glfwGetClipboardString(app.ui.window);
         if (clip == null || clip.isEmpty()) return;
-        if (tab.doc.readOnly) { readOnlyToast(tab); return; }
+        if (!editable(tab)) { readOnlyToast(tab); return; }
         if (!tab.doc.hasSelection() && clip.equals(lineClipboard)) tab.doc.insertLinesAbove(clip);
         else tab.doc.insert(clip);
     }
@@ -1235,7 +1185,15 @@ final class CodeView {
     private void readOnlyToast(Tab tab) {
         if (now() - tab.toastAt < 2) return;
         tab.toastAt = now();
-        app.overlays.toast(tab.doc.notice != null ? tab.doc.notice : "This file is read-only", Overlays.WARN);
+        app.overlays.toast(readOnlyReason(tab), Overlays.WARN);
+    }
+
+    /** Edits go through: the file can be written and isn't locked. */
+    private static boolean editable(Tab tab) { return !tab.doc.readOnly && !tab.locked; }
+
+    private static String readOnlyReason(Tab tab) {
+        if (tab.doc.readOnly) return tab.doc.notice != null ? tab.doc.notice : "This file is read-only";
+        return tab.name() + " is locked. Unlock it in the status bar to edit";
     }
 
     private void goToLine(Tab tab) {
@@ -1267,7 +1225,7 @@ final class CodeView {
         if (completionKey(tab, key, ctrl, shift, alt)) return true;
         int version = doc.version;
         int page = Math.max(1, (int) (eh / Math.max(1, lineH)) - 1);
-        boolean edits = !doc.readOnly;
+        boolean edits = editable(tab);
         switch (key) {
             case GLFW_KEY_ESCAPE -> {
                 if (findOpen) closeFind();
@@ -1364,7 +1322,7 @@ final class CodeView {
             return true;
         }
         if (codepoint == ' ' && completionSwallowSpace) { completionSwallowSpace = false; return true; }
-        if (tab.doc.readOnly) { readOnlyToast(tab); return true; }
+        if (!editable(tab)) { readOnlyToast(tab); return true; }
         tab.doc.type(new String(Character.toChars(codepoint)));
         tab.preview = false;
         touched = now();
@@ -1414,7 +1372,7 @@ final class CodeView {
      */
     private void requestCompletion(Tab tab, boolean explicit) {
         CodeDocument doc = tab.doc;
-        if (doc.readOnly || doc.hasSelection()) { closeCompletion(); return; }
+        if (!editable(tab) || doc.hasSelection()) { closeCompletion(); return; }
         String text = doc.line(doc.line);
         int start = doc.col;
         while (start > 0 && Completion.isIdent(text.charAt(start - 1))) start--;
@@ -1822,6 +1780,138 @@ final class CodeView {
         find.set(query);
         searchFromSelection(tab);
         nextMatch(tab, 1);
+    }
+
+    // ── The status bar and the menu bar ───────────────────────────────────
+
+    /**
+     * What the status bar shows for the open file: where it is ({@code root} is the project or run worktree it's in, null
+     * outside both; {@code segments} its path from there), the caret (0-based line and column, the column also with tabs
+     * expanded), the selection's size, and how the file is stored.
+     */
+    record Status(long uid, int version, Path path, Path root, boolean worktree, List<String> segments, int line, int col, int visualCol,
+                  int selectedChars, int selectedLines, String lineEnding, boolean bom, String indentUnit, boolean readOnly, String notice, boolean locked) {}
+
+    /** The open file's status, or null when no file is open. */
+    Status status() {
+        Tab tab = active;
+        if (tab == null) return null;
+        CodeDocument doc = tab.doc;
+        int chars = 0, lines = 0;
+        if (doc.hasSelection()) {
+            int from = doc.startLine(), to = doc.endLine();
+            if (from == to) chars = doc.endCol() - doc.startCol();
+            else {
+                chars = doc.line(from).length() - doc.startCol() + 1 + doc.endCol();
+                for (int i = from + 1; i < to && i - from < 200_000; i++) chars += doc.line(i).length() + 1;
+            }
+            lines = doc.lastSelectedLine() - from + 1;
+        }
+        Path root = rootOf(tab.path);
+        return new Status(tab.uid, doc.version, tab.path, root, inWorktree(tab.path), List.of(relative(tab.path).split("/")), doc.line, doc.col,
+                CodeDocument.visualColumn(doc.line(doc.line), doc.col), chars, lines, doc.lineEnding, doc.bom, doc.indentUnit, doc.readOnly, doc.notice, tab.locked);
+    }
+
+    boolean hasFile() { return active != null; }
+    int tabCount() { return tabs.size(); }
+    Path activePath() { return active == null ? null : active.path; }
+
+    /** The open file's text with \n line breaks (offsets match {@link StatusBar.Outline}), or null. */
+    String activeText() { return active == null ? null : active.doc.text(); }
+
+    boolean canUndo() { return active != null && active.doc.canUndo(); }
+    boolean canRedo() { return active != null && active.doc.canRedo(); }
+    boolean canComment() { return active != null && Syntax.lineComment(active.lang) != null; }
+
+    /** Why the open file can't be edited (read-only or locked), or null. */
+    String whyReadOnly() { return active == null || editable(active) ? null : readOnlyReason(active); }
+
+    /** The status bar's lock: refuses or allows edits to the open file for this session. */
+    void toggleLock() {
+        Tab tab = active;
+        if (tab == null || tab.doc.readOnly) return;
+        tab.locked = !tab.locked;
+        if (tab.locked) closeCompletion();
+    }
+
+    /** Gives the editor the keyboard again (after a menu or a status bar click). */
+    void focusEditor() {
+        if (active == null) return;
+        app.center = GpuWorkspace.Center.CODE;
+        refocus = true;
+    }
+
+    /** Moves the caret to a 0-based line and column of the open file and centres it. */
+    void goTo(int line, int col) {
+        Tab tab = active;
+        if (tab == null) return;
+        int target = Math.max(0, Math.min(tab.doc.lineCount() - 1, line));
+        tab.doc.setCaret(target, Math.max(0, Math.min(tab.doc.line(target).length(), col)), false);
+        tab.centerCaret = true;
+        tab.preview = false;
+        focusEditor();
+    }
+
+    /** Go to line… for the open file. */
+    void goToLine() { if (active != null) goToLine(active); }
+
+    /** Reload from Disk: the open file as it is on disk now (a tab with unsaved edits gets the conflict banner). */
+    void reloadActive() {
+        if (active == null) return;
+        reloadFromDisk(active.path);
+        if (active.conflict == null) app.overlays.toast("Reloaded " + active.name(), Overlays.INFO);
+    }
+
+    /** The Ask an Agent submenu for the open file's selection or caret line. */
+    List<Overlays.Item> askItems() {
+        Tab tab = active;
+        if (tab == null) return List.of();
+        return askItems(CodeDocument.askMessage(reference(tab), Syntax.fence(tab.lang), tab.doc.referenceCode(200)));
+    }
+
+    /** Copies "path:line" (or a line range) of the open file. */
+    void copyReference() {
+        if (active == null) return;
+        String reference = reference(active);
+        glfwSetClipboardString(app.ui.window, reference);
+        app.overlays.toast("Copied " + reference, Overlays.OK);
+    }
+
+    /** Save All: every tab with unsaved edits that can be written. Returns how many were saved (one toast for all). */
+    int saveAll() {
+        int saved = 0;
+        List<String> failed = new ArrayList<>();
+        for (Tab tab : tabs) {
+            if (!tab.doc.dirty() || tab.doc.readOnly) continue;
+            try {
+                tab.doc.save();
+                tab.conflict = null;
+                tab.preview = false;
+                watched.put(tab.path, new long[]{tab.doc.stamp, tab.doc.size});
+                fetchBase(tab);
+                saved++;
+            } catch (IOException e) {
+                failed.add(tab.name());
+            }
+        }
+        if (!failed.isEmpty()) app.overlays.toast("Couldn't save " + String.join(", ", failed), Overlays.ERROR);
+        else if (saved > 0) app.overlays.toast(saved == 1 ? "Saved 1 file" : "Saved " + saved + " files", Overlays.OK);
+        return saved;
+    }
+
+    /** The smoke render: a two-line selection inside a method of the open file, for the status bar. */
+    void smokeSelection(String inside) {
+        Tab tab = active;
+        if (tab == null) return;
+        for (int i = 0; i < tab.doc.lineCount(); i++) {
+            if (!tab.doc.line(i).contains(inside)) continue;
+            int from = Math.min(tab.doc.lineCount() - 1, i + 2);
+            int to = Math.min(tab.doc.lineCount() - 1, from + 1);
+            tab.doc.setCaret(from, CodeDocument.indentLength(tab.doc.line(from)), false);
+            tab.doc.setCaret(to, tab.doc.line(to).length(), true);
+            tab.centerCaret = true;
+            return;
+        }
     }
 
     private void switchTab(int direction) {

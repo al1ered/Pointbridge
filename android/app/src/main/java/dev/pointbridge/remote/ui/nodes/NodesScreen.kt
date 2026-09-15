@@ -381,6 +381,7 @@ private fun Chrome(nav: Nav, c: CanvasController, snapshot: Snapshot?) {
         if (s.team.unsaved) Chip(R.drawable.ic_save, "Save", p.amber) { nav.run("/v1/team/save") }
         if (s.build != null) Chip(R.drawable.ic_hammer, null, if (s.build.running != null) p.green else p.text2) { nav.buildOpen = true }
         if (s.screen != null) Chip(R.drawable.ic_monitor, null, if (s.screen.live) p.green else p.text2) { nav.screenOpen = true }
+        if (s.terminals != null) Chip(R.drawable.ic_square_terminal, null, p.text2) { nav.terminalOpen = true }
         Chip(R.drawable.ic_maximize, null, p.text2) { c.fit(true) }
     }
 }

@@ -240,6 +240,9 @@ final class BubbleLayout {
         reconcile(agents);
     }
 
+    /** The bubbles' controllers are already set (a copy or a template), so reconciling mustn't infer them from reporting lines. */
+    void markHierarchyLoaded() { hierarchyLoaded = true; }
+
     /**
      * Groups agents into a new bubble. Taking every member of a bubble replaces it (keeping its place
      * in the tree); taking part of the main bubble creates a sub-team; otherwise a sibling team.

@@ -85,6 +85,10 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
     var canRedo by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf<IntRange?>(null) }
+    var caret by remember(file) { mutableStateOf(0 to 0) }
+    var locked by remember(path) { mutableStateOf(false) }
+    val indent = remember(file) { Indentation.detect(file.lines) }
+    val snapshot by nav.remote.snapshot.collectAsState()
     val dirty = savedVersion >= 0 && version != savedVersion
     val editor = remember(file) {
         createEditor(context, path, nav.remote, p, codeSize, wrap).apply {
@@ -99,6 +103,7 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
             subscribeEvent(SelectionChangeEvent::class.java) { e, _ ->
                 val c = e.editor.cursor
                 selection = if (c.isSelected) c.leftLine..c.rightLine else null
+                caret = c.rightLine to c.rightColumn
             }
         }
     }
@@ -109,6 +114,10 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
     }
     LaunchedEffect(codeSize) { editor.setTextSize(codeSize) }
     LaunchedEffect(wrap) { editor.isWordwrap = wrap }
+    LaunchedEffect(locked) {
+        editor.isEditable = !locked
+        if (locked) editor.hideSoftInput()
+    }
 
     fun save(force: Boolean) {
         if (saving) return
@@ -143,6 +152,12 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
     }
     BackHandler(enabled = dirty && nav.dialog == null) { leave() }
 
+    /** A breadcrumb tapped: back to the Explorer at that folder. */
+    fun openFolder(folder: String) {
+        val go = { nav.file = null; nav.folder = folder }
+        if (!dirty) go() else nav.dialog = Dialog.Confirm("Discard changes?", "Your edits to ${path.substringAfterLast('/')} haven't been saved.", "Discard", danger = true, onConfirm = go)
+    }
+
     val name = path.substringAfterLast('/')
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().height(58.dp).padding(start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -165,8 +180,19 @@ fun EditScreen(nav: Nav, path: String, file: FileView, onReload: () -> Unit) {
             AndroidView({ editor }, Modifier.fillMaxSize())
             AskBar(nav, path, file, editor, selection, Modifier.align(Alignment.BottomCenter))
         }
-        SymbolBar { symbol ->
-            if (symbol == "\t") editor.insertText("    ", 4) else editor.insertText(symbol, symbol.length)
+        StatusStrip(snapshot?.project?.name.orEmpty(), path.substringBeforeLast('/', ""), name, onFolder = ::openFolder) {
+            StatusText("${caret.first + 1}:${caret.second + 1}")
+            StatusText(if (file.eol == "\r\n") "CRLF" else "LF")
+            StatusText("UTF-8")
+            StatusText(indent.label)
+            StatusIcon(if (locked) R.drawable.ic_lock else R.drawable.ic_lock_open, if (locked) p.amber else p.text3) {
+                locked = !locked
+                nav.toast(if (locked) "Read-only on this phone" else "Editable again", ToastKind.INFO)
+            }
+        }
+        if (!locked) SymbolBar { symbol ->
+            val text = if (symbol == "\t") indent.unit else symbol
+            editor.insertText(text, text.length)
         }
     }
 }
