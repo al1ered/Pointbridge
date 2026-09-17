@@ -129,6 +129,20 @@ final class CanvasView {
     private BubbleLayout.Bubble hoverBubble, orbBubble;
     private double hoverSince;
 
+    /** Which handle the link being dragged came from: hierarchy (hand jobs) or communication (ask for help). */
+    private BubbleLayout.Link linkKind = BubbleLayout.Link.HIERARCHY;
+    /** A connection as drawn last frame: its key ("controller>child", or "a~b" for communication) and screen polyline. */
+    private record LinkHit(String key, BubbleLayout.Connection connection, float[] points) {}
+    private final List<LinkHit> linkHits = new ArrayList<>();
+    /** The link under the pointer (nearest within {@link #LINK_HIT} px), and since when. */
+    private LinkHit hoverLink;
+    private double linkHoverSince;
+    private static final float LINK_HIT = 6, DASH = 6, GAP = 5, PULSE = 16;
+    /** Answered questions whose return pulse runs, with when it started; and how many ended questions were seen. */
+    private record Returning(RunnerHost.Ask ask, double start) {}
+    private final List<Returning> returning = new ArrayList<>();
+    private long askEndedSeen = -1;
+
     private final Map<String, Double> born = new HashMap<>();
     private final Map<BubbleLayout.Bubble, Double> bubbleBorn = new IdentityHashMap<>();
 
@@ -242,7 +256,8 @@ final class CanvasView {
         Blob best = null;
         float bestD = Float.MAX_VALUE;
         for (Blob b : blobs) {
-            float left = sx(b.minX) - 14, top = sy(b.minY) - 14, right = sx(b.maxX) + ORB_SIZE + 22, bottom = sy(b.maxY) + 14;
+            float orbs = 26 + ORB_SIZE / 2 + 4; // the orb column: add, hierarchy link and talk link
+            float left = sx(b.minX) - 14, top = Math.min(sy(b.minY) - 14, sy(b.cy()) - orbs), right = sx(b.maxX) + ORB_SIZE + 22, bottom = Math.max(sy(b.maxY) + 14, sy(b.cy()) + orbs);
             if (app.ui.mx < left || app.ui.mx > right || app.ui.my < top || app.ui.my > bottom) continue;
             float d = b.sdf(p.x, p.y, Set.of());
             if (d < bestD) { bestD = d; best = b; }
@@ -434,6 +449,9 @@ final class CanvasView {
         hoverBubble = inside == null ? null : inside.bubble;
         String key = agent != null ? "a:" + agent : inside != null ? "b:" + inside.bubble.id : null;
         if (!Objects.equals(key, hoverKey)) { hoverKey = key; hoverSince = ui.time; }
+        LinkHit link = over && agent == null && inside == null && !ui.hoverPrefix(ORB) ? linkAt(ui.mx, ui.my) : null;
+        if (link == null ? hoverLink != null : hoverLink == null || !hoverLink.key().equals(link.key())) linkHoverSince = ui.time;
+        hoverLink = link;
 
         if (ui.hoverPrefix(ORB) && mode == Mode.NONE) return; // keep the orbs of the bubble they belong to
         if (over) {
@@ -506,22 +524,208 @@ final class CanvasView {
         return Float.NaN;
     }
 
+    /** A connection's key: "controller>child" for hierarchy links, "a~b" (ids in pair order) for communication-only ones. */
+    static String linkKey(BubbleLayout.Connection c) {
+        return c.mode() == BubbleLayout.Link.TALK ? BubbleLayout.pair(c.a().id, c.b().id).replace('|', '~') : c.controller().id + ">" + c.child().id;
+    }
+
+    /** The link whose screen polyline passes within {@link #LINK_HIT} of a point (the nearest), from the last frame's links. */
+    private LinkHit linkAt(float px, float py) {
+        LinkHit best = null;
+        float bestD = LINK_HIT;
+        for (LinkHit hit : linkHits) {
+            float[] p = hit.points();
+            for (int k = 0; k + 3 < p.length; k += 2) {
+                float d = segmentDistance(px, py, p[k], p[k + 1], p[k + 2], p[k + 3]);
+                if (d < bestD) { bestD = d; best = hit; }
+            }
+        }
+        return best;
+    }
+
+    private static float segmentDistance(float px, float py, float ax, float ay, float bx, float by) {
+        float dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+        float t = len < 1e-6f ? 0 : Ui.clamp(((px - ax) * dx + (py - ay) * dy) / len, 0, 1);
+        return (float) Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    }
+
+    /** Open questions travelling on a connection (asked from one of its bubbles to the other). */
+    private List<RunnerHost.Ask> asksOn(BubbleLayout.Connection c) {
+        List<RunnerHost.Ask> out = new ArrayList<>();
+        for (RunnerHost.Ask ask : app.asks.values()) if (onLink(ask, c)) out.add(ask);
+        return out;
+    }
+
+    private static boolean onLink(RunnerHost.Ask ask, BubbleLayout.Connection c) {
+        return (ask.fromBubble().equals(c.a().id) && ask.toBubble().equals(c.b().id)) || (ask.fromBubble().equals(c.b().id) && ask.toBubble().equals(c.a().id));
+    }
+
     private void drawLinks() {
         Ui ui = app.ui;
         Map<String, Blob> byId = new HashMap<>();
         for (Blob b : blobs) byId.put(b.bubble.id, b);
-        // One link from every controller: a shared bubble has several coming in.
-        for (Blob child : blobs) {
-            for (String parentId : child.bubble.parents) {
-                Blob parent = byId.get(parentId);
-                if (parent == null || parent == child) continue;
-                float[] pts = linkCurve(parent, child);
-                if (pts == null) continue;
-                boolean hot = child.bubble == hoverBubble || parent.bubble == hoverBubble || (hoverBubble == null && (child.bubble == orbBubble || parent.bubble == orbBubble));
-                float hotT = ui.ease("link.hot." + parentId + ">" + child.bubble.id, hot);
-                ribbon(pts, 1.1f, Ui.alpha(LINE, .3f + .3f * hotT), true, true);
-            }
+        linkHits.clear();
+        // Questions that just ended: an answered one sends a pulse back along its link.
+        if (askEndedSeen < 0) askEndedSeen = app.askEndedTotal;
+        if (app.askEndedTotal != askEndedSeen) {
+            long fresh = Math.min(app.askEndedTotal - askEndedSeen, app.askEnded.size());
+            askEndedSeen = app.askEndedTotal;
+            for (int i = (int) (app.askEnded.size() - fresh); i < app.askEnded.size(); i++)
+                if (app.askEnded.get(i).state().equals("answered") && !app.reducedMotion) returning.add(new Returning(app.askEnded.get(i), ui.time));
         }
+        returning.removeIf(r -> ui.time - r.start() > .7);
+        boolean pulsing = !returning.isEmpty();
+        // One link per connection: a shared bubble has one coming in from each controller.
+        for (BubbleLayout.Connection c : app.layout.all()) {
+            Blob a = byId.get(c.a().id), b = byId.get(c.b().id);
+            if (a == null || b == null || a == b) continue;
+            float[] pts = linkCurve(a, b);
+            if (pts == null) continue;
+            String key = linkKey(c);
+            linkHits.add(new LinkHit(key, c, pts));
+            List<RunnerHost.Ask> asks = asksOn(c);
+            boolean hot = a.bubble == hoverBubble || b.bubble == hoverBubble || (hoverBubble == null && (a.bubble == orbBubble || b.bubble == orbBubble))
+                    || (hoverLink != null && hoverLink.key().equals(key)) || !asks.isEmpty();
+            float hotT = ui.ease("link.hot." + key, hot);
+            switch (c.mode()) {
+                case TALK -> ribbonPieces(dashes(pts, DASH, GAP), 1.1f, Ui.alpha(LINE, .26f + .29f * hotT));
+                case HIERARCHY, BOTH -> {
+                    float alpha = .3f + .3f * hotT;
+                    ribbon(pts, 1.1f, Ui.alpha(LINE, alpha), true, true);
+                    float[] along = lengths(pts);
+                    float length = along[along.length - 1];
+                    if (hotT > .01f) {
+                        // Which way jobs go: a chevron pointing from the controller to the child.
+                        float[] at = pointAt(pts, along, length * .55f);
+                        List<float[]> strokes = new ArrayList<>();
+                        for (float sign : new float[]{1, -1}) {
+                            double angle = Math.atan2(at[3], at[2]) + Math.PI + sign * Math.toRadians(35);
+                            strokes.add(new float[]{at[0], at[1], at[0] + 7 * (float) Math.cos(angle), at[1] + 7 * (float) Math.sin(angle)});
+                        }
+                        ribbonPieces(strokes, 1.1f, Ui.alpha(LINE, .8f * hotT));
+                    }
+                    if (c.mode() == BubbleLayout.Link.BOTH) {
+                        // Communication too: two small dots at the middle of the link.
+                        int dot = Ui.alpha(LINE, Math.min(1, alpha * 1.5f));
+                        for (float offset : new float[]{-6, 6}) {
+                            float[] at = pointAt(pts, along, length / 2 + offset);
+                            Render2D.fillRound(app.gpu, at[0] - 1.6f, at[1] - 1.6f, 3.2f, 3.2f, 1.6f, dot);
+                        }
+                    }
+                }
+            }
+            pulsing |= drawPulses(c, pts, asks);
+        }
+        if (pulsing && !app.reducedMotion) ui.wake(ui.time + 1 / 60.0);
+    }
+
+    /** Questions on a link: a bright segment travels from the asker's bubble to the helper's; an answer sends one back. */
+    private boolean drawPulses(BubbleLayout.Connection c, float[] pts, List<RunnerHost.Ask> asks) {
+        Ui ui = app.ui;
+        float[] along = lengths(pts);
+        float length = along[along.length - 1];
+        boolean any = false;
+        int n = Math.min(3, asks.size());
+        if (!app.reducedMotion) for (int i = 0; i < n; i++) {
+            RunnerHost.Ask ask = asks.get(i);
+            double phase = ((ui.time / 1.4) + (double) i / Math.max(1, asks.size())) % 1.0;
+            float t = easeInOut((float) phase);
+            // The curve runs from a to b: a question from b travels the other way.
+            float at = ask.fromBubble().equals(c.a().id) ? t * length : (1 - t) * length;
+            ribbonPieces(List.of(slice(pts, along, Math.max(0, at - PULSE / 2), Math.min(length, at + PULSE / 2))), 1.6f, Ui.alpha(Ui.TEXT, .9f));
+            any = true;
+        }
+        for (Returning r : returning) {
+            if (!onLink(r.ask(), c)) continue;
+            float t = easeInOut(Ui.clamp((float) ((ui.time - r.start()) / .7), 0, 1));
+            float at = r.ask().fromBubble().equals(c.a().id) ? (1 - t) * length : t * length;
+            ribbonPieces(List.of(slice(pts, along, Math.max(0, at - PULSE / 2), Math.min(length, at + PULSE / 2))), 1.6f, Ui.alpha(Ui.TEXT, .9f));
+            any = true;
+        }
+        return any;
+    }
+
+    private static float easeInOut(float t) { return t < .5f ? 2 * t * t : 1 - (float) Math.pow(-2 * t + 2, 2) / 2; }
+
+    /** Cumulative arc length at each point of a polyline. */
+    static float[] lengths(float[] p) {
+        int n = p.length / 2;
+        float[] along = new float[Math.max(1, n)];
+        for (int k = 1; k < n; k++) along[k] = along[k - 1] + (float) Math.hypot(p[k * 2] - p[k * 2 - 2], p[k * 2 + 1] - p[k * 2 - 1]);
+        return along;
+    }
+
+    /** The point at arc length {@code s} and the unit tangent there: {x, y, tx, ty}. */
+    static float[] pointAt(float[] p, float[] along, float s) {
+        int n = p.length / 2;
+        if (n < 2) return new float[]{p.length > 1 ? p[0] : 0, p.length > 1 ? p[1] : 0, 1, 0};
+        s = Ui.clamp(s, 0, along[n - 1]);
+        int k = 1;
+        while (k < n - 1 && along[k] < s) k++;
+        float seg = Math.max(1e-4f, along[k] - along[k - 1]), t = Ui.clamp((s - along[k - 1]) / seg, 0, 1);
+        float dx = p[k * 2] - p[k * 2 - 2], dy = p[k * 2 + 1] - p[k * 2 - 1], len = Math.max(1e-4f, (float) Math.hypot(dx, dy));
+        return new float[]{p[k * 2 - 2] + dx * t, p[k * 2 - 1] + dy * t, dx / len, dy / len};
+    }
+
+    /** The part of a polyline between arc lengths {@code s0} and {@code s1}. */
+    static float[] slice(float[] p, float[] along, float s0, float s1) {
+        List<Float> out = new ArrayList<>();
+        float[] start = pointAt(p, along, s0), end = pointAt(p, along, s1);
+        out.add(start[0]); out.add(start[1]);
+        for (int k = 0; k < p.length / 2; k++) if (along[k] > s0 && along[k] < s1) { out.add(p[k * 2]); out.add(p[k * 2 + 1]); }
+        out.add(end[0]); out.add(end[1]);
+        float[] r = new float[out.size()];
+        for (int i = 0; i < r.length; i++) r[i] = out.get(i);
+        return r;
+    }
+
+    /** A polyline cut into dashes {@code on} long with {@code off} gaps, by arc length from its start. */
+    static List<float[]> dashes(float[] p, float on, float off) {
+        float[] along = lengths(p);
+        float length = along[along.length - 1];
+        List<float[]> out = new ArrayList<>();
+        for (float s = 0; s < length; s += on + off) out.add(slice(p, along, s, Math.min(length, s + on)));
+        return out;
+    }
+
+    /**
+     * Several polylines (dashes, a chevron's strokes, a pulse) as one feathered ribbon without faded ends: they share the
+     * strips, joined by invisible bridges (repeated vertices with no alpha), so a dashed link is one set of submits.
+     */
+    private void ribbonPieces(List<float[]> pieces, float width, int colour) {
+        GpuContext gpu = app.gpu;
+        float full = Math.max(width, 1 / gpu.pixelScale()) / 2, inset = Math.min(Render2D.coverageInset(gpu.matrix), full);
+        float half = full - inset, feather = Render2D.coverageRamp(gpu.matrix);
+        var core = gpu.begin(GpuContext.TRIANGLE_STRIP);
+        var left = gpu.begin(GpuContext.TRIANGLE_STRIP);
+        var right = gpu.begin(GpuContext.TRIANGLE_STRIP);
+        int clear = colour & 0xffffff;
+        boolean first = true;
+        for (float[] p : pieces) {
+            int n = p.length / 2;
+            if (n < 2) continue;
+            for (int k = 0; k < n; k++) {
+                int a = Math.max(0, k - 1), b = Math.min(n - 1, k + 1);
+                float tx = p[b * 2] - p[a * 2], ty = p[b * 2 + 1] - p[a * 2 + 1], len = (float) Math.hypot(tx, ty);
+                if (len < 1e-4f) { tx = 1; ty = 0; len = 1; }
+                float nx = -ty / len, ny = tx / len, px = p[k * 2], py = p[k * 2 + 1];
+                int reps = (k == 0 && !first ? 1 : 0) + 1 + (k == n - 1 ? 1 : 0);
+                for (int r = 0; r < reps; r++) {
+                    boolean bridge = (k == 0 && !first && r == 0) || (k == n - 1 && r == reps - 1);
+                    int c = bridge ? clear : colour;
+                    core.vertex(gpu.matrix, px + nx * half, py + ny * half, 0).color(c);
+                    core.vertex(gpu.matrix, px - nx * half, py - ny * half, 0).color(c);
+                    left.vertex(gpu.matrix, px + nx * half, py + ny * half, 0).color(c);
+                    left.vertex(gpu.matrix, px + nx * (half + feather), py + ny * (half + feather), 0).color(clear);
+                    right.vertex(gpu.matrix, px - nx * half, py - ny * half, 0).color(c);
+                    right.vertex(gpu.matrix, px - nx * (half + feather), py - ny * (half + feather), 0).color(clear);
+                }
+            }
+            first = false;
+        }
+        gpu.submit(core);
+        gpu.submit(left);
+        gpu.submit(right);
     }
 
     private static float smoothstep(float edge, float value) {
@@ -837,14 +1041,16 @@ final class CanvasView {
             float t = ui.ease("orb." + id, show ? 1 : 0, 20);
             if (t < .01f) continue;
             float ox = sx(b.maxX) + 8 + ORB_SIZE / 2, cy = sy(b.cy());
-            float addY = cy - 13, linkY = cy + 13;
+            float addY = cy - 26, linkY = cy, talkY = cy + 26;
             float pop = Ui.easeOutBack(t);
             orb(ORB + "add." + id, "plus", ox, addY, pop, t, "Add an agent to " + b.bubble.name, () -> addInto(b));
             BubbleLayout.Bubble source = b.bubble;
             orb(ORB + "link." + id, "network", ox, linkY, pop, t, "Drag onto a bubble to hand it jobs", null);
+            orb(ORB + "talk." + id, "messages-square", ox, talkY, pop, t, "Drag onto a bubble so their agents can ask each other for help", null);
             if (t > .5f && mode == Mode.NONE) {
-                // Pressing the link orb takes over the canvas drag so drag() and release() come here.
-                ui.region(ORB + "link." + id, ox - ORB_SIZE / 2, linkY - ORB_SIZE / 2, ORB_SIZE, ORB_SIZE, Ui.CURSOR_HAND, null, () -> startLink(source));
+                // Pressing a link orb takes over the canvas drag so drag() and release() come here.
+                ui.region(ORB + "link." + id, ox - ORB_SIZE / 2, linkY - ORB_SIZE / 2, ORB_SIZE, ORB_SIZE, Ui.CURSOR_HAND, null, () -> startLink(source, BubbleLayout.Link.HIERARCHY));
+                ui.region(ORB + "talk." + id, ox - ORB_SIZE / 2, talkY - ORB_SIZE / 2, ORB_SIZE, ORB_SIZE, Ui.CURSOR_HAND, null, () -> startLink(source, BubbleLayout.Link.TALK));
             }
         }
     }
@@ -871,10 +1077,11 @@ final class CanvasView {
         app.addAgent(at, b.bubble);
     }
 
-    private void startLink(BubbleLayout.Bubble source) {
+    private void startLink(BubbleLayout.Bubble source, BubbleLayout.Link kind) {
         if (!app.editable()) return;
         app.ui.pressed = "canvas";
         mode = Mode.LINK;
+        linkKind = kind;
         linkSource = source;
         dropTarget = null;
         pressX = app.ui.mx;
@@ -891,7 +1098,8 @@ final class CanvasView {
         float[] pts = target != null && target != source ? linkCurve(source, target) : linkCurve(source, m.x, m.y, null);
         if (pts == null) return;
         int colour = target == null ? Ui.alpha(LINE, .6f) : dropValid ? 0xffffffff : Ui.RED;
-        ribbon(pts, 1.3f, colour, true, false);
+        if (linkKind == BubbleLayout.Link.TALK) ribbonPieces(dashes(pts, DASH, GAP), 1.3f, colour);
+        else ribbon(pts, 1.3f, colour, true, false);
     }
 
     // ── Chrome ────────────────────────────────────────────────────────────
@@ -994,6 +1202,11 @@ final class CanvasView {
     void drawOverlay() {
         Ui ui = app.ui;
         if (mode == Mode.DRAG_AGENTS || mode == Mode.LINK) { drawDragHint(); return; }
+        if (hoverAgent == null && hoverLink != null && mode == Mode.NONE && ui.hover("canvas")) {
+            if (!ui.instant && ui.time - linkHoverSince < CARD_DELAY) { ui.wake(linkHoverSince + CARD_DELAY); return; }
+            linkCard(hoverLink.connection(), Ui.easeOut(ui.progress(linkHoverSince + CARD_DELAY, .16)));
+            return;
+        }
         if (hoverAgent == null || mode != Mode.NONE || !ui.hover("canvas")) return;
         if (!ui.instant && ui.time - hoverSince < CARD_DELAY) { ui.wake(hoverSince + CARD_DELAY); return; }
         float t = Ui.easeOut(ui.progress(hoverSince + CARD_DELAY, .16));
@@ -1081,6 +1294,42 @@ final class CanvasView {
         ty += 11;
         String where = home == null ? "No bubble" : (agentId.equals(app.layout.lead(home)) ? "Lead of " : "Member of ") + home.name;
         gpu.textMid(gpu.ellipsize(where, inner, 11, GpuContext.REGULAR), cx + pad, ty + 6.5f, 11, Ui.TEXT_3, GpuContext.REGULAR);
+        cardEnd();
+    }
+
+    /** What a connection is, for its hover card and menu: its first line, then how to change it. */
+    static String[] linkText(BubbleLayout.Connection c) {
+        return switch (c.mode()) {
+            case HIERARCHY -> new String[]{"“" + c.controller().name + "” controls “" + c.child().name + "”", "Right-click to change"};
+            case BOTH -> new String[]{"“" + c.controller().name + "” controls “" + c.child().name + "”", "Their agents can ask each other for help · right-click to change"};
+            case TALK -> new String[]{"“" + c.a().name + "” and “" + c.b().name + "” can ask each other for help", "Right-click to change"};
+        };
+    }
+
+    /** "UiDesigner1 is asking BackendDev1 · 41s" */
+    private String askLine(RunnerHost.Ask ask) {
+        return nameOf(ask.from()) + " is asking " + nameOf(ask.by()) + " · " + AgentProcess.duration(Math.max(0, (System.currentTimeMillis() - ask.startedAt()) / 1000));
+    }
+
+    /** The hovered link's card by the pointer: what it is, how to change it, and the questions travelling on it. */
+    private void linkCard(BubbleLayout.Connection c, float t) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        String[] text = linkText(c);
+        List<String> lines = new ArrayList<>(List.of(text));
+        for (RunnerHost.Ask ask : asksOn(c)) lines.add(askLine(ask));
+        if (lines.size() > 2) ui.wake(ui.time + 1);
+        float cw = 16;
+        for (int i = 0; i < lines.size(); i++) cw = Math.max(cw, gpu.textWidth(gpu.ellipsize(lines.get(i), 360, i == 0 ? 12 : 11, i == 0 ? GpuContext.MEDIUM : GpuContext.REGULAR), i == 0 ? 12 : 11, i == 0 ? GpuContext.MEDIUM : GpuContext.REGULAR) + 24);
+        float ch = 14 + 18 + (lines.size() - 1) * 16 + 10;
+        float cx = Ui.clamp(ui.mx + 16, 6, ui.w - cw - 6), cy = Ui.clamp(ui.my + 20, 6, ui.h - ch - 6);
+        cardFrame(cx, cy, cw, ch, t, false);
+        float ty = cy + 14 + 6;
+        for (int i = 0; i < lines.size(); i++) {
+            boolean head = i == 0;
+            gpu.textMid(gpu.ellipsize(lines.get(i), 360, head ? 12 : 11, head ? GpuContext.MEDIUM : GpuContext.REGULAR), cx + 12, ty, head ? 12 : 11, head ? Ui.TEXT : i == 1 ? Ui.TEXT_3 : Ui.TEXT_2, head ? GpuContext.MEDIUM : GpuContext.REGULAR);
+            ty += head ? 18 : 16;
+        }
         cardEnd();
     }
 
@@ -1253,10 +1502,19 @@ final class CanvasView {
         if (over == null || linkSource == null) return;
         BubbleLayout layout = app.layout;
         BubbleLayout.Bubble target = over.bubble;
+        BubbleLayout.Connection existing = layout.connection(linkSource, target);
+        if (linkKind == BubbleLayout.Link.TALK) {
+            if (target == linkSource) { dropValid = false; dropText = "A bubble can't talk to itself"; }
+            else if (existing != null && existing.mode() != BubbleLayout.Link.HIERARCHY) dropText = linkSource.name + " and " + target.name + " can already ask each other";
+            else if (existing != null) dropText = "Let " + linkSource.name + " and " + target.name + " also ask each other";
+            else dropText = "Let " + linkSource.name + " and " + target.name + " ask each other for help";
+            return;
+        }
         if (target == linkSource) { dropValid = false; dropText = "A bubble cannot hand jobs to itself"; }
         else if (target == layout.root()) { dropValid = false; dropText = "The main bubble only takes requests from you"; }
         else if (layout.isAncestor(target, linkSource)) { dropValid = false; dropText = "That would loop: " + linkSource.name + " reports to " + target.name; }
         else if (target.parents.contains(linkSource.id)) { dropText = linkSource.name + " already has power over " + target.name; }
+        else if (existing != null && existing.mode() == BubbleLayout.Link.TALK) dropText = "Give " + linkSource.name + " power over " + target.name + " (they keep talking)";
         else if (!target.parents.isEmpty()) dropText = "Share " + target.name + " with " + linkSource.name + " too";
         else dropText = "Give " + linkSource.name + " power over " + target.name;
     }
@@ -1338,11 +1596,72 @@ final class CanvasView {
         linkSource = null;
         if (source == null || target == null) return;
         if (!dropValid) { app.overlays.toast(dropText, Overlays.WARN); return; }
+        BubbleLayout layout = app.layout;
+        BubbleLayout.Connection existing = layout.connection(source, target);
+        if (linkKind == BubbleLayout.Link.TALK) {
+            if (existing != null && existing.mode() != BubbleLayout.Link.HIERARCHY) return; // they can already ask each other
+            // Communication on a hierarchy link keeps its direction; otherwise the two just talk.
+            if (existing == null) setLink(null, source, target, BubbleLayout.Link.TALK);
+            else setLink(existing, existing.controller(), existing.child(), BubbleLayout.Link.BOTH);
+            return;
+        }
         if (target.parents.contains(source.id)) return; // dropped on a link that already exists
+        if (existing != null && existing.mode() == BubbleLayout.Link.TALK) {
+            setLink(existing, source, target, BubbleLayout.Link.BOTH);
+            return;
+        }
         // A link adds a controller; the bubble keeps the ones it had (a shared team).
-        List<BubbleLayout.Bubble> after = new ArrayList<>(app.layout.parentsOf(target));
+        List<BubbleLayout.Bubble> after = new ArrayList<>(layout.parentsOf(target));
         after.add(source);
-        app.change(() -> app.layout.addParent(target, source), BubbleLayout.controllersMessage(target, after));
+        app.change(() -> layout.addParent(target, source), BubbleLayout.controllersMessage(target, after));
+    }
+
+    /** A connection's menu: its mode, turning it around, removing it. */
+    private List<Overlays.Item> linkMenu(BubbleLayout.Connection c) {
+        BubbleLayout layout = app.layout;
+        List<Overlays.Item> items = new ArrayList<>();
+        String[] text = linkText(c);
+        items.add(Overlays.Item.of(null, text[0], () -> { }).disabledWhen(text[1]));
+        for (RunnerHost.Ask ask : asksOn(c)) items.add(Overlays.Item.of("messages-square", askLine(ask), () -> { }).disabledWhen("A question travelling on this link"));
+        items.add(Overlays.Item.divider());
+        if (c.mode() == BubbleLayout.Link.TALK) {
+            BubbleLayout.Bubble a = c.a(), b = c.b();
+            items.add(Overlays.Item.toggle("message-square", "Communication only", () -> true, () -> { }, null));
+            items.add(Overlays.Item.of("network", "“" + a.name + "” controls “" + b.name + "” (keeps communication)",
+                    () -> setLink(c, a, b, BubbleLayout.Link.BOTH)).disabledWhen(layout.whyNotParent(b, a)));
+            items.add(Overlays.Item.of("network", "“" + b.name + "” controls “" + a.name + "” (keeps communication)",
+                    () -> setLink(c, b, a, BubbleLayout.Link.BOTH)).disabledWhen(layout.whyNotParent(a, b)));
+        } else {
+            BubbleLayout.Bubble x = c.controller(), y = c.child();
+            items.add(Overlays.Item.toggle("network", "Hierarchy", () -> modeOf(x, y) == BubbleLayout.Link.HIERARCHY, () -> setLink(layout.connection(x, y), x, y, BubbleLayout.Link.HIERARCHY), null));
+            items.add(Overlays.Item.toggle("messages-square", "Hierarchy + communication", () -> modeOf(x, y) == BubbleLayout.Link.BOTH, () -> setLink(layout.connection(x, y), x, y, BubbleLayout.Link.BOTH), null));
+            items.add(Overlays.Item.toggle("message-square", "Communication only", () -> modeOf(x, y) == BubbleLayout.Link.TALK, () -> setLink(layout.connection(x, y), x, y, BubbleLayout.Link.TALK), null));
+            items.add(Overlays.Item.divider());
+            // Turning it around: whether the reverse would loop is checked without this link.
+            BubbleLayout scratch = new BubbleLayout();
+            TeamTemplates.copy(layout, scratch);
+            scratch.setConnection(scratch.byId(x.id), scratch.byId(y.id), null);
+            items.add(Overlays.Item.of("arrow-up-down", "Reverse: “" + y.name + "” controls “" + x.name + "”", () -> setLink(c, y, x, c.mode()))
+                    .disabledWhen(scratch.whyNotParent(scratch.byId(x.id), scratch.byId(y.id))));
+        }
+        items.add(Overlays.Item.divider());
+        items.add(Overlays.Item.danger("trash-2", "Remove connection", () -> setLink(c, c.a(), c.b(), null)));
+        return items;
+    }
+
+    private BubbleLayout.Link modeOf(BubbleLayout.Bubble x, BubbleLayout.Bubble y) {
+        BubbleLayout.Connection now = app.layout.connection(x, y);
+        return now == null ? null : now.mode();
+    }
+
+    /** Sets a link ({@code x} controls {@code y} for hierarchy modes), with the connection's toast; a refusal is the toast instead. */
+    private boolean setLink(BubbleLayout.Connection before, BubbleLayout.Bubble x, BubbleLayout.Bubble y, BubbleLayout.Link mode) {
+        BubbleLayout layout = app.layout;
+        if (before == null ? mode == null : mode != null && before.mode() == mode && (mode == BubbleLayout.Link.TALK || before.controller() == x)) return true;
+        if (!app.change(() -> layout.setConnection(x, y, mode), null)) return false;
+        String message = BubbleLayout.connectionMessage(before, layout.connection(x, y));
+        if (message != null) app.overlays.toast(message, Overlays.OK);
+        return true;
     }
 
     /** Offscreen smoke render only: sets the zoom and centres the view on a world point, without animating. */
@@ -1410,9 +1729,14 @@ final class CanvasView {
                 items.add(Overlays.Item.of("square", "Interrupt " + a.name(), () -> app.execution.interruptAgent(agent)));
                 items.add(Overlays.Item.of("x", "Force Stop " + a.name() + "'s Turn", () -> app.execution.stopAgent(agent)));
             }
+            if (app.execution != null) for (RunnerHost.Ask ask : app.execution.asks()) {
+                if (!ask.by().equals(agent)) continue;
+                items.add(Overlays.Item.of("square", "Stop answering " + nameOf(ask.from()), () -> app.execution.stopQuestion(ask.id())));
+            }
             if (home != null) {
                 String alone = home.members.size() == 1 ? a.name() + " is the only agent in “" + home.name + "”, so it leads it" : null;
                 items.add(Overlays.Item.toggle("crown", "Team lead", () -> agent.equals(layout.lead(home)), () -> app.setTeamLead(agent, !agent.equals(layout.lead(home))), alone));
+                items.add(Overlays.Item.of("network", "Connections…", () -> app.overlays.connections(home)));
             }
             if (home != null && home.members.size() > 1) {
                 items.add(Overlays.Item.of("ungroup", "Move to new bubble", () -> {
@@ -1429,6 +1753,10 @@ final class CanvasView {
             items.add(Overlays.Item.of("copy-plus", "Duplicate " + what + "\tCtrl D", app::duplicateAgents));
             items.add(Overlays.Item.divider());
             items.add(Overlays.Item.danger("trash-2", "Remove agent\tDel", () -> app.removeAgent(agent)));
+        } else if (linkAt(app.ui.mx, app.ui.my) != null && bubbleAt(m) == null) {
+            // A link: its mode, turning it around, removing it.
+            glassMenu = false;
+            items.addAll(linkMenu(linkAt(app.ui.mx, app.ui.my).connection()));
         } else {
             Blob blob = bubbleAt(m);
             glassMenu = blob != null;
@@ -1439,12 +1767,14 @@ final class CanvasView {
                 items.add(Overlays.Item.of("user-plus", "Add agent to bubble", () -> addInto(blob)));
                 if (clipboardHasAgents()) items.add(Overlays.Item.of("clipboard-paste", "Paste agents into bubble\tCtrl V", () -> app.pasteAgents(m, b)));
                 items.add(Overlays.Item.of("pencil", "Rename…", () -> renameBubble(b)));
+                items.add(Overlays.Item.divider());
+                items.add(Overlays.Item.of("network", "Connections…", () -> app.overlays.connections(b)));
                 if (b != main) {
-                    items.add(Overlays.Item.divider());
-                    items.add(Overlays.Item.of("network", "Controlled by…", () -> app.overlays.parentChooser(b)));
-                    items.add(Overlays.Item.of("crown", "Make main bubble", () -> app.change(() -> layout.setRoot(b), "“" + b.name + "” is now the main bubble")));
-                    if (!b.parents.isEmpty())
-                        items.add(Overlays.Item.of("ungroup", "Detach from all controllers", () -> app.change(() -> layout.setParents(b, List.of()), BubbleLayout.controllersMessage(b, List.of()))));
+                    items.add(Overlays.Item.of("crown", "Make main bubble", () -> app.change(() -> layout.setRoot(b), layout.rootMessage(b))));
+                    if (!b.parents.isEmpty()) {
+                        String toast = layout.controllersMessage(b, List.of(), List.copyOf(b.talk));
+                        items.add(Overlays.Item.of("ungroup", "Detach from all controllers", () -> app.change(() -> layout.setParents(b, List.of()), toast)));
+                    }
                 }
             } else {
                 items.add(Overlays.Item.of("user-plus", "Add agent here", () -> app.addAgent(m, null)));

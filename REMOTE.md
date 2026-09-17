@@ -57,11 +57,17 @@ The snapshot, the same object the `state` event carries:
   "team": {
     "rootId": "b1", "unsaved": false,
     "agents": [{"id": "lead", "name": "Project lead", "provider": "claude", "model": "", "role": "…",
-                "parent": "", "effort": "high", "args": "--add-dir ../shared", "routes": false, "icon": "claude",
+                "parent": "", "effort": "high", "args": "--add-dir ../shared", "routes": false, "warning": null, "icon": "claude",
                 "x": -14.0, "y": 0.0, "status": "Working", "doing": "Editing Foo.java"}],
-    "bubbles": [{"id": "b1", "name": "Management", "parent": "", "parents": [], "lead": "lead", "members": ["lead", "planner"],
-                 "x": 0.0, "y": 0.0}]
+    "bubbles": [{"id": "b1", "name": "Management", "parent": "", "parents": [], "talk": [], "lead": "lead", "members": ["lead", "planner"],
+                 "x": 0.0, "y": 0.0},
+                {"id": "b2", "name": "Ui", "parent": "b1", "parents": ["b1"], "talk": ["b1"], "lead": "uilead", "members": ["uilead", "ui1"],
+                 "x": 0.0, "y": 0.0}],
+    "peers": [["b2", "b4"]]
   },
+  "processes": [{"id": "9f2c1d0a7b3e4f55", "key": "agent:bd1", "agent": "bd1", "purpose": "consult", "label": "Answering UiDesigner1's question", "startedAt": 0}],
+  "asks": [{"id": 12, "from": "ui1", "fromBubble": "b2", "to": "bd1", "toBubble": "b4", "by": "bd1",
+            "question": "Which endpoint returns the chunk list?", "state": "answering", "startedAt": 0, "process": "9f2c1d0a7b3e4f55"}],
   "chats": [{"key": "bubble:b1", "title": "Management", "group": true, "bubble": "b1", "agent": null,
              "count": 12, "lastSeq": 11, "epoch": 0, "team": null, "typing": ["planner"], "working": false,
              "last": {"seq": 11, "author": "planner", "authorName": "Planner", "kind": "TEXT", "at": 0, "text": "…"}}],
@@ -85,6 +91,22 @@ The snapshot, the same object the `state` event carries:
 - `parents` lists the bubbles that control a bubble, in order: any of them can hand it jobs (a shared team
   has several). The first is its main controller, which reporting lines follow; `parent` repeats it (or
   `""`) for older phones. The main bubble's list is empty. The graph never has loops.
+- `talk` lists the controllers in `parents` whose connection also lets the two bubbles' agents ask each other for
+  help (the connection's mode is *Hierarchy + communication*); it is always a subset of `parents` (empty for none).
+  `team.peers` lists *Communication* connections: unordered pairs of bubble ids, each pair once, which hand no jobs
+  and are not part of the hierarchy (they may join any two bubbles, including the main bubble and a bubble's own
+  controllers). A pair is either in `peers` or linked through `parents`, never both. So each pair of bubbles has at most
+  one connection, whose mode is: *Hierarchy* (in `parents`, not in `talk`), *Hierarchy + communication* (in `parents`
+  and `talk`), or *Communication* (in `peers`). Communication never makes loops count: the "no loops" rule applies to
+  `parents` only. Older desktops send neither field: treat both as empty.
+- `warning` is a sentence the agent editor shows under Effort, or `null`: "Ultracode needs Claude Code's Workflow tool,
+  but these arguments deny it. Remove "Workflow" from permissions.deny in --settings." or "Haiku can't run ultracode;
+  Claude Code falls back to its normal effort." It doesn't block saving.
+- `asks` lists open questions between agents (see [Asking for help](#jobs)), oldest first. `from` asked
+  `to`; `by` is the agent answering (another member of `to`'s bubble after a usage-limit hand-off). `fromBubble` and
+  `toBubble` name the connection the question travels on. `question` is cut to 300 characters. `state` is `waiting`
+  (queued for a process slot or behind another question to that agent) or `answering` (its consult turn runs:
+  `process` is that turn's id, in `by`'s chat; `null` while waiting).
 - `icon` is the provider icon name from `Icons.provider(provider, model)` without the `providers/`
   prefix: claude, openai, gemini, qwen, mistral, grok, deepseek, opencode.
 - `x`/`y` are world units (rounded to 0.5) as the desktop's physics has them right now. Bubble `x`/`y` is
@@ -126,7 +148,7 @@ when `ffmpeg` is installed, the first frame of `video` ones. `404` when there is
 ### `GET /v1/activity?limit=<n>&agent=<id>`
 `{"rows":[{"seq":0,"agent":"ui","kind":"edit","detail":"…","path":"src/Foo.java","at":0}]}`
 Newest last. `limit` defaults to 300. Kinds match the desktop: message, think, read, search, edit,
-command, task, report, handoff, error.
+command, task, workflow, ask, report, handoff, error.
 
 ### `GET /v1/output?limit=<n>&agent=<id>`
 `{"lines":[{"seq":0,"agent":"ui","text":"…"}]}` Raw CLI output lines, newest last. `limit` defaults to
@@ -176,6 +198,7 @@ scanned changes are served (`404` otherwise, including before the first scan). C
 | `activity` | `{"rows":[…]}` new activity rows |
 | `output` | `{"lines":[…]}` new output lines, at most 400 per event |
 | `run` | `{"busy":false,"status":"Done","startedAt":0,"endedAt":0}` sent when a run starts or ends, for notifications |
+| `ask` | `{"id": 12, "state": "answered", "from": "ui1", "fromBubble": "b2", "to": "bd1", "toBubble": "b4", "by": "bd1", "endedAt": 0}` sent once when a question ends; `state` is `answered`, `failed` or `stopped`. The snapshot's `asks` changes at the same time (a `state` event follows). Phones use it for the answer's return animation on the link |
 
 Every 15 s the server sends a `: ping` comment. The phone reconnects with backoff when the stream drops
 and reloads `/v1/state` on reconnect.
@@ -198,9 +221,12 @@ and reloads `/v1/state` on reconnect.
 | `/v1/agent/drop` | `{"ids":[…], "bubble"?:"…", "x", "y"}` | a canvas drop, mirroring `CanvasView.releaseAgents`: into `bubble` when given, else a new bubble at `x,y` (a bubble's whole membership just moves) |
 | `/v1/bubble/move` | `{"id","x","y"}` | moves a bubble's anchor, as dragging it does |
 | `/v1/bubble/rename` | `{"id","name"}` | |
-| `/v1/bubble/parent` | `{"id","parent":null\|"…"}` | `parent:"x"` makes x the only controller; `parent:null` is *Detach from all controllers* |
-| `/v1/bubble/parents` | `{"id","parents":["…"]}` | *Controlled by…*: replaces the controllers, in order (duplicates dropped; `[]` detaches). Refused as a whole, with the desktop's reason as `error`, when an id is unknown, the bubble is listed as its own controller, the bubble is the main bubble, or a controller already reports to the bubble (a loop). `message` is the desktop's toast: “A” now has power over “B”, “B” now takes jobs from “A” and “C”, or “B” no longer reports to a bubble |
-| `/v1/bubble/main` | `{"id"}` | *Make main bubble* |
+| `/v1/bubble/parent` | `{"id","parent":null\|"…"}` | `parent:"x"` makes x the only controller; `parent:null` is *Detach from all controllers*. Its toast gains the same communication suffix as `/v1/bubble/parents` |
+| `/v1/bubble/parents` | `{"id","parents":["…"]}` | replaces the controllers, in order (duplicates dropped; `[]` detaches from all). Kept controllers keep their communication (`talk`); a removed controller's connection goes entirely (its communication too); `peers` are untouched. Refused as a whole, with the desktop's reason as `error`, when an id is unknown, the bubble is listed as its own controller, the bubble is the main bubble, or a controller already reports to the bubble (a loop). `message` is the desktop's toast: “A” now has power over “B”, “B” now takes jobs from “A” and “C”, or “B” no longer reports to a bubble, with ", and they can no longer ask each other for help" (one) or "; “A” and “C” can no longer ask it for help" (several) appended when communication was lost, and "; its Communication connections stay" appended to a `[]` detach that leaves *Communication* connections behind (they are never part of what a detach removes) |
+| `/v1/bubble/link` | `{"a","b","mode":"hierarchy"\|"both"\|"talk"\|null}` | sets the one connection between two bubbles, replacing whatever connected them (either direction): `hierarchy` and `both` make `a` control `b` (`b`'s controllers gain `a` at the end, or keep its place when it already was one; `both` also sets communication); `talk` makes a *Communication* connection; `null` removes the connection. Refused as a whole with the desktop's reason as `error`: `There's no bubble “x”.`, `A bubble can't connect to itself.`, `The main bubble takes requests from you. Make another bubble main first.`, `That would create a loop: “A” already reports to “B”.`; the old connection then stays. Any other `mode` (or none) is `400`. `message` is the desktop's toast, e.g. `“Lead” now has power over “Ui”, and their agents can ask each other for help`, `“Ui” and “Render” can now ask each other for help`, `“Lead” and “Ui” can no longer ask each other for help; “Lead” still has power over “Ui”`, `“Ui” no longer reports to “Lead”, and they can no longer ask each other for help`; no `message` when nothing changed |
+| `/v1/bubble/connections` | `{"id","connections":[{"id","mode":"hierarchy"\|"both"\|"talk","controls":"them"\|"this"}]}` | the *Connections* dialog's Save: the complete set of `id`'s connections (bubbles left out are disconnected from it; connections between other bubbles are untouched). `controls` says who has power for `hierarchy`/`both` (`them`: the listed bubble controls `id`; `this`: `id` controls it) and is ignored for `talk`. Entries with `controls:"them"` give `id`'s controllers in order, the first being its main controller; `id` is appended to the controllers of `this` bubbles that didn't have it. At most 60 entries; each bubble once; `400` for a bad `mode` or `controls`, a missing `controls` on hierarchy/both, or a repeated id. Refused as a whole with the same reasons as `/v1/bubble/link` (checked in order, so two entries that would loop together are refused too). `message`: one change's toast as above, or `Updated “B”'s connections: <first two>; and <n> more` |
+| `/v1/ask/stop` | `{"id": 12}` | stops an open question: its consult turn is ended and the asker is told “#12 was stopped by you.” `ok:false` with `There's no open question #12.` when it isn't open |
+| `/v1/bubble/main` | `{"id"}` | *Make main bubble*. Promoting a bubble removes its controllers (and their communication); the old main bubble then reports to it, keeping communication if their connection had it, and a *Communication* connection between the two becomes *Hierarchy + communication* |
 | `/v1/bubble/group` | `{"ids":[…],"name"}` | *Group selection into bubble* |
 | `/v1/changes/apply` | `{}` | *Apply to project* for an isolated run (no confirm step; the phone asks first) |
 | `/v1/settings` | any of the `settings` keys | applies and saves each, as the Settings dialog does |
@@ -250,6 +276,25 @@ that agent's next turn.
   tells the agent it was interrupted. A message that was waiting for an interrupted turn still gets its turn. A CLI that
   can't be interrupted in place has its process ended, reported the same way (opencode still continues its session).
   `mode: "kill"`, the agent menu's *Force stop* and *Stop everything* end the processes and say “Stopped by you.” as before.
+- **Workflows.** A Claude Code agent on `ultracode` may run workflows (Claude Code's Workflow tool) in its chat and work
+  turns. The turn keeps running until every workflow it started has finished and the agent has answered after them; what
+  it says meanwhile (such as “Launched a workflow…”, or a reply to a message delivered while it waits) is posted to the
+  chat at once, and the message the turn ends in holds the process. The process gets a `workflow` step whose `output` is
+  the workflow's phases and agents with tokens and tool calls, replaced as it progresses. Interrupting ends the turn and
+  its workflows; the agent keeps its session. A waiting turn counts as working (it holds its process slot), and its live
+  CLI is never closed for being idle. One-shot Claude processes stop a workflow still running 60 minutes after the model
+  went quiet.
+- **Asking for help.** A connection between two bubbles set to *Hierarchy + communication* or *Communication* lets any
+  agent in either bubble ask any agent in the other while it works (chat and work turns; asking a bubble asks its lead).
+  Asking isn't transitive and doesn't reach teammates in the same bubble; *Hierarchy* alone allows none. The agent runs a
+  small tool Pointbridge writes for it; the answer comes from the asked agent in a separate read-only turn with purpose
+  `consult` (never ultracode, at most `high` effort, no workflows, a fresh session, at most 10 minutes) that runs next to
+  whatever that agent is doing, in its chat, and ends under a system note “Answered UiDesigner1's question #12 (41s): …”.
+  The asker's process gets an `ask` step whose output is the answer. Limits: 6 questions per turn (2 waiting at once),
+  20 per job, 3 consult turns at once, one per asked agent at a time. While an agent waits for an answer its process
+  slot is lent to others. Stopping or interrupting either side's turn, job or agent stops the question and tells the
+  other side; so does `/v1/ask/stop`. Permission follows the canvas as it is now: removing a connection refuses new
+  questions at once. The run's summary line counts answered questions.
 - **Direct chats continue their session.** An agent's next turn in its direct chat, after a reply or an interrupt,
   continues the CLI session of its last one there (Claude Code, opencode, Codex through its app server), with only the
   new messages as its prompt; a CLI that can't continue it gets the recent conversation as before.
@@ -601,7 +646,9 @@ Activity for that turn, with the same wording, plus the full text behind each ro
     that had to be restated makes two);
   - "*Name* failed: …", "… hit its usage limit — handing the turn to …" and "… no teammate could take over …" hold the
     turn that failed or was handed off;
-  - "Stopped by you." holds the turns that were cut short (a note is posted in each chat that had one).
+  - "Stopped by you." holds the turns that were cut short (a note is posted in each chat that had one);
+  - a consult turn hangs under the system note “Answered …”, “Couldn't answer …” or “Stopped answering …” in the
+    answering agent's chat.
   Rows that come after a turn but belong to it (the "Assigned … to …" rows after a plan, the report row after a job, a
   hand-off) are added to that turn, so a message's process can still grow a little after the message appears.
 - **Thinking.** Pointbridge asks each CLI for its thinking where it can: Claude Code with `--thinking-display summarized`
@@ -621,7 +668,7 @@ A summary, carried by messages and events:
 ```
 
 - `agent` is the agent id; `key` the chat the turn worked for, as the runner named it (read messages by the key they
-  arrive under). `purpose` is `chat`, `discuss`, `decide`, `work` or `report`; `label` what the agent was told it was
+  arrive under). `purpose` is `chat`, `discuss`, `decide`, `work`, `report`, `route` or `consult`; `label` what the agent was told it was
   doing when the turn started ("Deciding who does what").
 - `status` is `running`, `done`, `failed`, `stopped`, `handedOff` or `interrupted` (older phones may show that as done). `endedAt` is `0` while running.
 - `steps` counts the steps kept, `dropped` those that weren't; `counts` counts steps by kind (dropped ones included).
@@ -635,8 +682,14 @@ A summary, carried by messages and events:
 ```
 
 - `i` is the step's index in its turn, from 0; a step sent again (its result arrived) keeps its index: replace it.
-- `kind` is the Live row's kind: `think`, `message`, `read`, `search`, `edit`, `command`, `task`, `report`, `handoff`
-  or `error`. Web searches and page fetches are `search` steps whose `title` starts with `Web search:` or `Fetched `.
+- `kind` is the Live row's kind: `think`, `message`, `read`, `search`, `edit`, `command`, `task`, `workflow`, `ask`,
+  `report`, `handoff` or `error`. Web searches and page fetches are `search` steps whose `title` starts with `Web search:`
+  or `Fetched `. Unknown kinds should keep falling back to a generic icon.
+  - `ask`: an agent asking another: `title` “Asked BackendDev1: <question>”, “Listed who you can ask” or “Waited for
+    #12”; `text` the full command; `output` the reply.
+  - `workflow`: a Claude Code workflow: `title` “Workflow <name>”, `text` its script path; `output` the phases, agents
+    and totals, last line “Workflow <name>: <description> — running|completed|failed|stopped · <tokens> · <tool calls> ·
+    <duration>”, replaced as it progresses; `failed` when the workflow failed.
 - `title` is the Live row's text (one line, at most 200 characters for thinking and messages, 240 for commands).
 - `text`, when present, is the whole of what the title shortens: the full thinking or message, the full command, a
   subagent's brief, the full error. Absent when the title says it all.

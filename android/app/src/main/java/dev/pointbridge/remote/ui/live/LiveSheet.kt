@@ -87,6 +87,7 @@ private val TIME = DateTimeFormatter.ofPattern("HH:mm:ss")
 private fun tag(kind: String): String = when (kind) {
     "read" -> "Read"; "edit" -> "Edit"; "command" -> "Run"; "search" -> "Search"; "message" -> "Note"
     "think" -> "Think"; "task" -> "Job"; "report" -> "Report"; "handoff" -> "Handoff"; "error" -> "Error"
+    "ask" -> "Ask"; "workflow" -> "Flow"
     else -> ""
 }
 

@@ -11,19 +11,33 @@ data class Agent(
     val effort: String = "", val args: String = "",
     /** The Routes requests switch; it only takes effect for the main bubble's first member. */
     val routes: Boolean = false,
+    /** A sentence the agent editor shows under Effort (such as ultracode with Workflow denied), or null. */
+    val warning: String? = null,
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking" || status == "Discussing"
 }
 
-/** A team. [parents] are the bubbles that can hand it jobs, primary first; a shared team has several. */
+/**
+ * A team. [parents] are the bubbles that can hand it jobs, primary first; a shared team has several. [talk] lists the
+ * controllers whose connection also lets the two bubbles' agents ask each other for help (always within [parents]).
+ */
 data class Bubble(
     val id: String, val name: String, val parent: String, val lead: String?, val members: List<String>,
     val x: Float, val y: Float, val parents: List<String> = if (parent.isEmpty()) emptyList() else listOf(parent),
+    val talk: List<String> = emptyList(),
 )
 
-data class Team(val rootId: String, val unsaved: Boolean, val agents: List<Agent>, val bubbles: List<Bubble>) {
+/**
+ * The team. [peers] are *Communication* connections: unordered pairs of bubble ids (smaller id first) that hand no jobs
+ * and aren't part of the hierarchy. Each pair of bubbles has at most one connection (REMOTE.md, snapshot).
+ */
+data class Team(
+    val rootId: String, val unsaved: Boolean, val agents: List<Agent>, val bubbles: List<Bubble>,
+    val peers: List<Pair<String, String>> = emptyList(),
+) {
     private val agentsById = agents.associateBy { it.id }
     private val bubblesById = bubbles.associateBy { it.id }
+    private val peerSet = peers.mapTo(HashSet()) { pair(it.first, it.second) }
     fun agent(id: String?): Agent? = id?.let { agentsById[it] }
     fun bubble(id: String?): Bubble? = id?.let { bubblesById[it] }
     fun groupOf(agentId: String): Bubble? = bubbles.firstOrNull { agentId in it.members }
@@ -32,7 +46,7 @@ data class Team(val rootId: String, val unsaved: Boolean, val agents: List<Agent
     /** Whether [agentId] is the main bubble's first member: the one seat where Routes requests does anything. */
     fun routerSeat(agentId: String?): Boolean = agentId != null && root?.let { (it.members.firstOrNull() ?: it.lead) == agentId } == true
 
-    /** Bubbles that [id] can hand jobs to, directly or through the teams under it. */
+    /** Bubbles that [id] can hand jobs to, directly or through the teams under it (hierarchy only: communication never counts). */
     fun below(id: String): Set<String> {
         val out = LinkedHashSet<String>()
         val queue = ArrayDeque(listOf(id))
@@ -42,7 +56,146 @@ data class Team(val rootId: String, val unsaved: Boolean, val agents: List<Agent
         }
         return out
     }
+
+    /** How a connection works: *Hierarchy* hands jobs down, *Communication* lets both sides ask each other, *Both* does both. */
+    enum class LinkMode(val wire: String, val label: String) {
+        HIERARCHY("hierarchy", "Hierarchy"), BOTH("both", "Hierarchy + communication"), TALK("talk", "Communication");
+
+        val controls: Boolean get() = this != TALK
+        val talks: Boolean get() = this != HIERARCHY
+    }
+
+    /** One connection. For HIERARCHY and BOTH [a] controls [b] ([controller] is [a]); a TALK connection has no controller. */
+    data class Connection(val a: String, val b: String, val mode: LinkMode, val controller: String?) {
+        fun joins(x: String, y: String): Boolean = (a == x && b == y) || (a == y && b == x)
+        fun other(id: String): String = if (id == a) b else a
+    }
+
+    /** One of a bubble's desired connections (the Connections dialog's rows): [otherControls] says who has power, ignored for TALK. */
+    data class Edge(val other: String, val mode: LinkMode, val otherControls: Boolean)
+
+    private fun hierarchy(controller: Bubble, child: Bubble) =
+        Connection(controller.id, child.id, if (controller.id in child.talk) LinkMode.BOTH else LinkMode.HIERARCHY, controller.id)
+
+    /** Whether [x] and [y] have a *Communication* connection. */
+    fun peered(x: String, y: String): Boolean = x != y && pair(x, y) in peerSet
+
+    /** The connection between two bubbles, or null. */
+    fun connection(x: String?, y: String?): Connection? {
+        val bx = bubble(x) ?: return null
+        val by = bubble(y) ?: return null
+        if (bx === by) return null
+        if (bx.id in by.parents) return hierarchy(bx, by)
+        if (by.id in bx.parents) return hierarchy(by, bx)
+        if (!peered(bx.id, by.id)) return null
+        return if (bubbles.indexOf(bx) <= bubbles.indexOf(by)) Connection(bx.id, by.id, LinkMode.TALK, null) else Connection(by.id, bx.id, LinkMode.TALK, null)
+    }
+
+    /** [id]'s connections: its controllers (in [Bubble.parents] order), then the bubbles it controls, then its peers (bubble order). */
+    fun connectionsOf(id: String): List<Connection> {
+        val self = bubble(id) ?: return emptyList()
+        val out = ArrayList<Connection>()
+        for (p in self.parents) bubble(p)?.takeIf { it !== self }?.let { out += hierarchy(it, self) }
+        for (b in bubbles) if (b !== self && id in b.parents) out += hierarchy(self, b)
+        for (b in bubbles) if (b !== self && peered(id, b.id) && id !in b.parents && b.id !in self.parents) connection(id, b.id)?.let { out += it }
+        return out
+    }
+
+    /** Every connection once: each controller link, then each *Communication* pair. */
+    val connections: List<Connection> by lazy {
+        val out = ArrayList<Connection>()
+        for (b in bubbles) for (p in b.parents) bubble(p)?.takeIf { it !== b }?.let { out += hierarchy(it, b) }
+        val seen = HashSet<String>()
+        for ((x, y) in peers) {
+            val bx = bubble(x) ?: continue
+            val by = bubble(y) ?: continue
+            if (bx === by || !seen.add(pair(x, y)) || x in by.parents || y in bx.parents) continue
+            connection(x, y)?.let { out += it }
+        }
+        out
+    }
+
+    /** The bubbles whose agents [bubbleId]'s agents may ask for help: those joined to it by *Both* or *Communication*. */
+    fun talkPartners(bubbleId: String): List<Bubble> = connectionsOf(bubbleId).filter { it.mode.talks }.mapNotNull { bubble(it.other(bubbleId)) }
+
+    /** Why [candidate] can't control [child], in the desktop's words (BubbleLayout.whyNotParent), or null when it can. */
+    fun whyNotParent(child: String?, candidate: String?): String? {
+        val c = bubble(child)
+        val p = bubble(candidate)
+        if (c == null || p == null) return "That bubble no longer exists."
+        if (c === p) return "A bubble cannot report to itself."
+        if (root?.id == c.id) return "The main bubble takes requests from you. Make another bubble main first."
+        if (p.id in below(c.id)) return "That would create a loop: “${p.name}” already reports to “${c.name}”."
+        return null
+    }
+
+    /** This team with whatever connects [x] and [y] taken away, in either direction. */
+    fun without(x: String, y: String): Team = copy(
+        bubbles = bubbles.map { b ->
+            when (b.id) {
+                x -> b.unlinked(y)
+                y -> b.unlinked(x)
+                else -> b
+            }
+        },
+        peers = peers.filter { pair(it.first, it.second) != pair(x, y) },
+    )
+
+    /** This team with [id]'s connections replaced by [edges], as the Connections dialog's Save would leave it. */
+    fun withConnections(id: String, edges: List<Edge>): Team {
+        val parents = HashMap<String, MutableList<String>>()
+        val talk = HashMap<String, MutableSet<String>>()
+        for (b in bubbles) {
+            parents[b.id] = if (b.id == id) ArrayList() else b.parents.filterTo(ArrayList()) { it != id }
+            talk[b.id] = if (b.id == id) LinkedHashSet() else b.talk.filterTo(LinkedHashSet()) { it != id }
+        }
+        val nextPeers = peers.filterTo(ArrayList()) { it.first != id && it.second != id }
+        for (e in edges) {
+            if (e.other == id || bubble(e.other) == null) continue
+            when {
+                e.mode == LinkMode.TALK -> pair(id, e.other).split('|').let { nextPeers += it[0] to it[1] }
+                e.otherControls -> {
+                    parents.getValue(id) += e.other
+                    if (e.mode == LinkMode.BOTH) talk.getValue(id) += e.other
+                }
+                else -> {
+                    parents.getValue(e.other) += id
+                    if (e.mode == LinkMode.BOTH) talk.getValue(e.other) += id
+                }
+            }
+        }
+        return copy(
+            bubbles = bubbles.map { b ->
+                val ps = parents.getValue(b.id)
+                b.copy(parent = ps.firstOrNull() ?: "", parents = ps, talk = talk.getValue(b.id).filter { it in ps })
+            },
+            peers = nextPeers,
+        )
+    }
+
+    companion object {
+        /** An unordered pair of bubble ids as one key: the smaller id first. */
+        fun pair(x: String, y: String): String = if (x <= y) "$x|$y" else "$y|$x"
+    }
 }
+
+private fun Bubble.unlinked(other: String): Bubble {
+    if (other !in parents && other !in talk) return this
+    val ps = parents.filter { it != other }
+    return copy(parent = ps.firstOrNull() ?: "", parents = ps, talk = talk.filter { it != other })
+}
+
+/**
+ * An open question between agents (REMOTE.md, Asking for help): [from] asked [to]; [by] answers (another member of
+ * [to]'s bubble after a usage-limit hand-off). [state] is `waiting` or `answering`; [process] is the consult turn's id.
+ */
+data class Ask(
+    val id: Int, val from: String, val fromBubble: String, val to: String, val toBubble: String, val by: String,
+    val question: String, val state: String, val startedAt: Long, val process: String?,
+)
+
+/** The `ask` event: a question ended as `answered`, `failed` or `stopped`. */
+data class AskEnded(val id: Int, val state: String, val from: String, val fromBubble: String, val to: String, val toBubble: String, val by: String, val endedAt: Long)
 
 data class Message(
     val seq: Long, val author: String, val authorName: String, val kind: String, val at: Long, val text: String,
@@ -110,6 +263,8 @@ data class Snapshot(
     val terminals: TerminalsState? = null,
     /** Agent turns running now, as running summaries (REMOTE.md, Agent process). */
     val processes: List<ProcessSummary> = emptyList(),
+    /** Open questions between agents, oldest first. Empty from desktops without asking. */
+    val asks: List<Ask> = emptyList(),
 )
 
 /** Watching and driving the PC's screen (REMOTE.md, Screen). Null from desktops without it. */
@@ -236,6 +391,7 @@ object Parse {
                 team.s("rootId"), team.optBoolean("unsaved"),
                 team.optJSONArray("agents").objects(::agent),
                 team.optJSONArray("bubbles").objects(::bubble),
+                peers(team.optJSONArray("peers")),
             ),
             chats = o.optJSONArray("chats").objects(::chat),
             changes = o.optJSONObject("changes")?.let(::changes),
@@ -251,8 +407,33 @@ object Parse {
             projects = o.optJSONArray("projects").objects { ProjectEntry(it.str("id"), it.s("path"), it.s("name", it.s("path").substringAfterLast('/')), it.optBoolean("current"), it.optLong("opened"), it.str("tool")) },
             terminals = o.optJSONObject("terminals")?.let(TermParse::terminals),
             processes = ProcessParse.running(o.optJSONArray("processes")),
+            asks = o.optJSONArray("asks").objects(::ask),
         )
     }
+
+    /** `team.peers`: pairs of two different ids, each pair once, smaller id first. Older desktops send none. */
+    fun peers(a: JSONArray?): List<Pair<String, String>> {
+        if (a == null) return emptyList()
+        val out = LinkedHashMap<String, Pair<String, String>>()
+        for (i in 0 until a.length()) {
+            val p = a.optJSONArray(i) ?: continue
+            if (p.length() != 2) continue
+            val x = p.optString(0); val y = p.optString(1)
+            if (x.isEmpty() || y.isEmpty() || x == y) continue
+            val key = Team.pair(x, y)
+            out.getOrPut(key) { key.substringBefore('|') to key.substringAfter('|') }
+        }
+        return out.values.toList()
+    }
+
+    fun ask(o: JSONObject) = Ask(
+        o.optInt("id"), o.s("from"), o.s("fromBubble"), o.s("to"), o.s("toBubble"), o.s("by", o.s("to")),
+        o.s("question"), o.s("state", "waiting"), o.optLong("startedAt"), o.str("process"),
+    )
+
+    fun askEnded(o: JSONObject) = AskEnded(
+        o.optInt("id"), o.s("state"), o.s("from"), o.s("fromBubble"), o.s("to"), o.s("toBubble"), o.s("by", o.s("to")), o.optLong("endedAt"),
+    )
 
     fun build(o: JSONObject) = BuildState(
         o.str("tool"), o.str("jdk"),
@@ -273,13 +454,16 @@ object Parse {
     fun agent(o: JSONObject) = Agent(
         o.s("id"), o.s("name"), o.s("provider"), o.s("model"), o.s("role"), o.s("parent"), o.s("icon", o.s("provider")),
         o.f("x"), o.f("y"), o.str("status"), o.str("doing"), o.s("effort"), o.s("args"), o.optBoolean("routes"),
+        o.str("warning")?.takeIf { it.isNotBlank() },
     )
 
     fun bubble(o: JSONObject): Bubble {
         val parent = o.s("parent")
         // Older desktops send only "parent".
         val parents = o.optJSONArray("parents")?.strings()?.filter { it.isNotEmpty() } ?: listOfNotNull(parent.ifEmpty { null })
-        return Bubble(o.s("id"), o.s("name"), parents.firstOrNull() ?: parent, o.str("lead"), o.optJSONArray("members").strings(), o.f("x"), o.f("y"), parents)
+        // Communication only rides on a controller link; anything else in `talk` is ignored.
+        val talk = o.optJSONArray("talk")?.strings()?.filter { it in parents }?.distinct().orEmpty()
+        return Bubble(o.s("id"), o.s("name"), parents.firstOrNull() ?: parent, o.str("lead"), o.optJSONArray("members").strings(), o.f("x"), o.f("y"), parents, talk)
     }
 
     fun message(o: JSONObject) = Message(o.optLong("seq"), o.s("author"), o.s("authorName"), o.s("kind", "TEXT"), o.optLong("at"), o.s("text"),

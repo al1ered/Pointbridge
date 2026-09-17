@@ -52,6 +52,26 @@ class ProcessTest {
     }
 
     @Test
+    fun askAndWorkflowSteps() {
+        val ask = ProcessParse.step(JSONObject("""{"i":4,"kind":"ask","at":5,"title":"Asked BackendDev1: Which endpoint returns the chunk list?",
+            "text":"/tmp/pointbridge-ask-u-1a2b3c4d/ui1/ask BackendDev1 \"Which endpoint returns the chunk list?\"","output":"Answer from BackendDev1 (Backend) to #12, after 41s:\nGET /v1/chunks"}"""))
+        assertEquals("ask", ask.kind)
+        assertEquals("ask", ask.look)
+        assertTrue(ask.output!!.startsWith("Answer from BackendDev1"))
+        assertNull(Processes.workflowTotals(ask))
+        val tree = "Phase 1 · Explore — 2 of 2 done\n  done     auth-reader · haiku · 12.1k tokens · 9 tools · 41s\n" +
+            "Workflow review-auth: Review the auth module — running · 23.1k tokens · 16 tool calls · 1m 12s\n"
+        val wf = ProcessParse.step(JSONObject().put("i", 2).put("kind", "workflow").put("title", "Workflow review-auth")
+            .put("text", "/home/u/.claude/workflows/review-auth.js").put("output", tree))
+        assertEquals("workflow", wf.look)
+        assertEquals("Workflow review-auth: Review the auth module — running · 23.1k tokens · 16 tool calls · 1m 12s", Processes.workflowTotals(wf))
+        assertNull(Processes.workflowTotals(wf.copy(output = null)))
+        assertTrue(ProcessParse.step(JSONObject("""{"i":2,"kind":"workflow","title":"Workflow x","failed":true}""")).failed)
+        val consult = ProcessParse.summary(JSONObject("""{"id":"c1","agent":"bd1","key":"agent:bd1","purpose":"consult","label":"Answering UiDesigner1's question"}"""))
+        assertEquals("consult", consult.purpose)
+    }
+
+    @Test
     fun mergesStepsByIndex() {
         fun s(i: Int, title: String, output: String? = null) = ProcessStep(i, "command", 0, title, null, null, output, null, false)
         val merged = Processes.merge(listOf(s(0, "a"), s(1, "b")), listOf(s(1, "b", "ok"), s(2, "c")))

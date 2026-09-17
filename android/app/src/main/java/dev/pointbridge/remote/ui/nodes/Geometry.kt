@@ -173,3 +173,126 @@ internal class Eased {
 
     fun prune(keep: (String) -> Boolean) { values.keys.retainAll(keep) }
 }
+
+// ── Polylines (x, y pairs): arc length, dashes, hit tests ─────────────────
+
+/** The length of a polyline. */
+internal fun polylineLength(points: FloatArray): Float {
+    var total = 0f
+    for (k in 1 until points.size / 2) total += hypot(points[k * 2] - points[k * 2 - 2], points[k * 2 + 1] - points[k * 2 - 1])
+    return total
+}
+
+/**
+ * The point at arc length [s] along a polyline and the unit tangent there: (x, y, tx, ty). [s] is clamped to the line;
+ * a line of one point (or none) has the tangent (1, 0).
+ */
+internal fun arcPoint(points: FloatArray, s: Float): FloatArray {
+    val n = points.size / 2
+    if (n == 0) return floatArrayOf(0f, 0f, 1f, 0f)
+    if (n == 1) return floatArrayOf(points[0], points[1], 1f, 0f)
+    var left = max(0f, s)
+    var lastTx = 1f; var lastTy = 0f
+    for (k in 1 until n) {
+        val dx = points[k * 2] - points[k * 2 - 2]
+        val dy = points[k * 2 + 1] - points[k * 2 - 1]
+        val len = hypot(dx, dy)
+        if (len < 1e-6f) continue
+        lastTx = dx / len; lastTy = dy / len
+        if (left <= len) {
+            val t = left / len
+            return floatArrayOf(points[k * 2 - 2] + dx * t, points[k * 2 - 1] + dy * t, lastTx, lastTy)
+        }
+        left -= len
+    }
+    return floatArrayOf(points[(n - 1) * 2], points[(n - 1) * 2 + 1], lastTx, lastTy)
+}
+
+/** The part of a polyline between arc lengths [from] and [to] (clamped), keeping its corners; null when empty. */
+internal fun slice(points: FloatArray, from: Float, to: Float): FloatArray? {
+    val n = points.size / 2
+    if (n < 2) return null
+    val total = polylineLength(points)
+    val a = clamp(from, 0f, total)
+    val b = clamp(to, 0f, total)
+    if (b - a < 1e-4f) return null
+    val out = ArrayList<Float>()
+    val start = arcPoint(points, a)
+    out += start[0]; out += start[1]
+    var along = 0f
+    for (k in 1 until n) {
+        along += hypot(points[k * 2] - points[k * 2 - 2], points[k * 2 + 1] - points[k * 2 - 1])
+        if (along <= a) continue
+        if (along >= b) break
+        out += points[k * 2]; out += points[k * 2 + 1]
+    }
+    val end = arcPoint(points, b)
+    out += end[0]; out += end[1]
+    return out.toFloatArray()
+}
+
+/**
+ * A polyline cut into dashes [on] long with [off] gaps, starting with a dash at its first point; the last dash may be
+ * cut short. Dash k starts at arc length k × (on + off).
+ */
+internal fun dashes(points: FloatArray, on: Float, off: Float): List<FloatArray> {
+    val n = points.size / 2
+    if (n < 2) return emptyList()
+    if (on <= 0f) return listOf(points)
+    val gap = max(0f, off)
+    val out = ArrayList<FloatArray>()
+    var piece = FloatArray(16)
+    var used = 0
+    fun add(x: Float, y: Float) {
+        if (used >= 2 && piece[used - 2] == x && piece[used - 1] == y) return
+        if (used + 2 > piece.size) piece = piece.copyOf(piece.size * 2)
+        piece[used++] = x; piece[used++] = y
+    }
+    fun close() {
+        if (used >= 4) out += piece.copyOf(used)
+        used = 0
+    }
+    var inDash = true
+    var edge = on
+    var start = 0f
+    add(points[0], points[1])
+    for (k in 1 until n) {
+        val ax = points[k * 2 - 2]; val ay = points[k * 2 - 1]
+        val bx = points[k * 2]; val by = points[k * 2 + 1]
+        val len = hypot(bx - ax, by - ay)
+        val end = start + len
+        while (len > 0f && edge <= end) {
+            val t = (edge - start) / len
+            val x = ax + (bx - ax) * t; val y = ay + (by - ay) * t
+            if (inDash) { add(x, y); close() } else add(x, y)
+            inDash = !inDash
+            edge += if (inDash) on else gap
+        }
+        if (inDash) add(bx, by)
+        start = end
+    }
+    if (inDash) close()
+    return out
+}
+
+/** The distance from (x, y) to the nearest point of a polyline. */
+internal fun distanceToPolyline(points: FloatArray, x: Float, y: Float): Float {
+    val n = points.size / 2
+    if (n == 0) return Float.MAX_VALUE
+    if (n == 1) return hypot(x - points[0], y - points[1])
+    var best = Float.MAX_VALUE
+    for (k in 1 until n) {
+        val ax = points[k * 2 - 2]; val ay = points[k * 2 - 1]
+        val dx = points[k * 2] - ax; val dy = points[k * 2 + 1] - ay
+        val len2 = dx * dx + dy * dy
+        val t = if (len2 < 1e-9f) 0f else clamp(((x - ax) * dx + (y - ay) * dy) / len2, 0f, 1f)
+        best = min(best, hypot(x - (ax + dx * t), y - (ay + dy * t)))
+    }
+    return best
+}
+
+/** Ease-in-out (smoothstep-like cubic) for pulses travelling a link. */
+internal fun easeInOut(t: Float): Float {
+    val u = clamp(t, 0f, 1f)
+    return if (u < .5f) 4 * u * u * u else 1 - (-2 * u + 2).let { it * it * it } / 2
+}

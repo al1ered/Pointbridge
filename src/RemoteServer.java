@@ -147,7 +147,7 @@ final class RemoteServer {
     private final Map<String, Integer> processSent = new HashMap<>();
     private boolean baselined, lastBusy;
     /** The newest build output line and the build count phones have been sent. */
-    private long buildSeqSeen = -1, buildsSeen;
+    private long buildSeqSeen = -1, buildsSeen, asksSeen;
     private long nextTick, runStartedAt, runEndedAt;
     private boolean ticked;
     private String lastState, lastPositions;
@@ -1197,6 +1197,7 @@ final class RemoteServer {
             for (AgentProcess.Run run : app.processes.all()) processSent.put(run.id, run.rev);
             buildSeqSeen = app.builds.lines().isEmpty() ? -1 : app.builds.lines().getLast().seq();
             buildsSeen = app.builds.finishedCount();
+            asksSeen = app.askEndedTotal;
             lastBusy = app.busy;
             if (lastBusy) runStartedAt = runStartMillis();
             return;
@@ -1232,6 +1233,16 @@ final class RemoteServer {
             broadcast("output", out.endArray().end().toString());
         }
         observeBuild(emit);
+        if (app.askEndedTotal != asksSeen) {
+            long fresh = Math.min(app.askEndedTotal - asksSeen, app.askEnded.size());
+            asksSeen = app.askEndedTotal;
+            for (int i = (int) (app.askEnded.size() - fresh); emit && i < app.askEnded.size(); i++) {
+                RunnerHost.Ask ask = app.askEnded.get(i);
+                broadcast("ask", new JsonOut().begin().key("id").value(ask.id()).key("state").value(ask.state()).key("from").value(ask.from())
+                        .key("fromBubble").value(ask.fromBubble()).key("to").value(ask.to()).key("toBubble").value(ask.toBubble()).key("by").value(ask.by())
+                        .key("endedAt").value(ask.endedAt()).end().toString());
+            }
+        }
         if (app.busy != lastBusy) {
             lastBusy = app.busy;
             if (lastBusy) runStartedAt = runStartMillis(); else runEndedAt = System.currentTimeMillis();
@@ -1514,6 +1525,15 @@ final class RemoteServer {
         }
         out.endArray();
 
+        // Questions agents are asking each other right now (REMOTE.md, Asking for help).
+        out.key("asks").beginArray();
+        for (RunnerHost.Ask ask : app.asks.values()) {
+            out.begin().key("id").value(ask.id()).key("from").value(ask.from()).key("fromBubble").value(ask.fromBubble()).key("to").value(ask.to())
+                    .key("toBubble").value(ask.toBubble()).key("by").value(ask.by()).key("question").value(CliAgent.clip(ask.question(), 300))
+                    .key("state").value(ask.state()).key("startedAt").value(ask.startedAt()).key("process").value(ask.process()).end();
+        }
+        out.endArray();
+
         out.key("providers").raw(providers());
         screenState(out);
         terminalState(out);
@@ -1526,6 +1546,7 @@ final class RemoteServer {
             String icon = Icons.provider(a.provider(), a.model());
             out.begin().key("id").value(a.id()).key("name").value(a.name()).key("provider").value(a.provider()).key("model").value(a.model())
                     .key("role").value(a.role()).key("parent").value(a.parent()).key("effort").value(a.effort()).key("args").value(a.args()).key("routes").value(a.routes())
+                    .key("warning").value(Providers.effortWarning(a.provider(), a.model(), a.effort(), a.args()))
                     .key("icon").value(icon.substring(icon.indexOf('/') + 1))
                     .key("status").value(app.statuses.get(a.id())).key("doing").value(app.doing.get(a.id()));
             if (positions) out.key("x").value(p == null ? Float.NaN : half(p.x)).key("y").value(p == null ? Float.NaN : half(p.y));
@@ -1536,12 +1557,19 @@ final class RemoteServer {
             Point2D.Float anchor = layout.anchor(b);
             out.begin().key("id").value(b.id).key("name").value(b.name).key("parent").value(b.parent()).key("parents").beginArray();
             for (String id : b.parents) out.value(id);
+            out.endArray().key("talk").beginArray();
+            for (String id : b.parents) if (b.talk.contains(id)) out.value(id);
             out.endArray().key("lead").value(layout.lead(b));
             out.key("members").beginArray();
             for (String m : b.members) out.value(m);
             out.endArray();
             if (positions) out.key("x").value(half(anchor.x)).key("y").value(half(anchor.y));
             out.end();
+        }
+        out.endArray().key("peers").beginArray();
+        for (String pair : layout.peers) {
+            int bar = pair.indexOf('|');
+            if (bar > 0) out.beginArray().value(pair.substring(0, bar)).value(pair.substring(bar + 1)).endArray();
         }
         out.endArray().end();
 
@@ -2480,7 +2508,59 @@ final class RemoteServer {
                 yield () -> {
                     BubbleLayout.Bubble b = bubbleOrRefuse(id);
                     List<BubbleLayout.Bubble> parents = parent == null ? List.of() : List.of(bubbleOrRefuse(parent));
-                    app.change(() -> app.layout.setParents(b, parents), BubbleLayout.controllersMessage(b, parents));
+                    app.change(() -> app.layout.setParents(b, parents), app.layout.controllersMessage(b, parents, List.copyOf(b.talk)));
+                    return null;
+                };
+            }
+            case "/v1/bubble/link" -> {
+                String a = text(body, "a", 200), b = text(body, "b", 200);
+                if (!body.containsKey("mode")) throw new HttpError(400, "mode is hierarchy, both, talk or null");
+                BubbleLayout.Link mode = linkMode(body.get("mode"), true);
+                yield () -> {
+                    BubbleLayout.Bubble x = namedBubble(a), y = namedBubble(b);
+                    if (x == y) throw new Refused("A bubble can't connect to itself.");
+                    BubbleLayout.Connection before = app.layout.connection(x, y);
+                    app.change(() -> app.layout.setConnection(x, y, mode), null);
+                    String message = BubbleLayout.connectionMessage(before, app.layout.connection(x, y));
+                    if (message != null && !Objects.equals(before, app.layout.connection(x, y))) app.overlays.toast(message, Overlays.OK);
+                    return null;
+                };
+            }
+            case "/v1/bubble/connections" -> {
+                String id = text(body, "id", 200);
+                if (!(body.get("connections") instanceof List<?> list) || list.size() > 60) throw new HttpError(400, "connections must list at most 60 bubbles");
+                List<BubbleLayout.Edge> edges = new ArrayList<>();
+                Set<String> seen = new HashSet<>();
+                for (Object o : list) {
+                    if (!(o instanceof Map<?, ?> entry) || !(entry.get("id") instanceof String other) || other.isBlank()) throw new HttpError(400, "each connection needs a bubble id");
+                    if (!seen.add(other)) throw new HttpError(400, "“" + other + "” is listed twice");
+                    BubbleLayout.Link mode = linkMode(entry.get("mode"), false);
+                    Object controls = entry.get("controls");
+                    boolean themControl = false;
+                    if (mode != BubbleLayout.Link.TALK) {
+                        if (!"them".equals(controls) && !"this".equals(controls)) throw new HttpError(400, "controls is them or this for hierarchy and both");
+                        themControl = "them".equals(controls);
+                    }
+                    edges.add(new BubbleLayout.Edge(other, mode, themControl));
+                }
+                yield () -> {
+                    BubbleLayout.Bubble b = namedBubble(id);
+                    for (BubbleLayout.Edge e : edges) {
+                        if (namedBubble(e.other()) == b) throw new Refused("A bubble can't connect to itself.");
+                    }
+                    List<BubbleLayout.Connection> before = app.layout.connections(b);
+                    if (app.change(() -> app.layout.applyConnections(b, edges), null)) {
+                        String message = BubbleLayout.connectionsMessage(b, before, app.layout.connections(b));
+                        if (message != null) app.overlays.toast(message, Overlays.OK);
+                    }
+                    return null;
+                };
+            }
+            case "/v1/ask/stop" -> {
+                if (!(body.get("id") instanceof Number number)) throw new HttpError(400, "id is a question number");
+                int question = number.intValue();
+                yield () -> {
+                    if (app.execution == null || !app.execution.stopQuestion(question)) throw new Refused("There's no open question #" + question + ".");
                     return null;
                 };
             }
@@ -2500,7 +2580,7 @@ final class RemoteServer {
                         if (found == null) throw new Refused("There's no bubble “" + p + "”.");
                         parents.add(found);
                     }
-                    app.change(() -> app.layout.setParents(b, parents), BubbleLayout.controllersMessage(b, parents));
+                    app.change(() -> app.layout.setParents(b, parents), app.layout.controllersMessage(b, parents, List.copyOf(b.talk)));
                     return null;
                 };
             }
@@ -2508,7 +2588,7 @@ final class RemoteServer {
                 String id = text(body, "id", 200);
                 yield () -> {
                     BubbleLayout.Bubble b = bubbleOrRefuse(id);
-                    app.change(() -> app.layout.setRoot(b), "“" + b.name + "” is now the main bubble");
+                    app.change(() -> app.layout.setRoot(b), app.layout.rootMessage(b));
                     return null;
                 };
             }
@@ -2851,6 +2931,24 @@ final class RemoteServer {
         Team.Agent a = app.agent(id);
         if (a == null) throw new Refused("That agent no longer exists.");
         return a;
+    }
+
+    /** A bubble a connection names: refused with “There's no bubble …” when it doesn't exist. */
+    private BubbleLayout.Bubble namedBubble(String id) {
+        BubbleLayout.Bubble b = app.layout.byId(id);
+        if (b == null) throw new Refused("There's no bubble “" + id + "”.");
+        return b;
+    }
+
+    /** A connection mode from JSON: "hierarchy", "both", "talk" (or null when {@code nullable}); anything else is 400. */
+    private static BubbleLayout.Link linkMode(Object value, boolean nullable) {
+        if (value == null && nullable) return null;
+        return switch (value instanceof String s ? s : "") {
+            case "hierarchy" -> BubbleLayout.Link.HIERARCHY;
+            case "both" -> BubbleLayout.Link.BOTH;
+            case "talk" -> BubbleLayout.Link.TALK;
+            default -> throw new HttpError(400, "mode is hierarchy, both or talk" + (nullable ? " (or null)" : ""));
+        };
     }
 
     private BubbleLayout.Bubble bubbleOrRefuse(String id) {

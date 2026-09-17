@@ -84,6 +84,8 @@ private fun icon(look: String): Int = when (look) {
     "edit" -> R.drawable.ic_pencil
     "command" -> R.drawable.ic_square_terminal
     "task" -> R.drawable.ic_network
+    "ask" -> R.drawable.ic_messages_square
+    "workflow" -> R.drawable.ic_workflow
     "report" -> R.drawable.ic_circle_check
     "handoff" -> R.drawable.ic_refresh_cw
     "error" -> R.drawable.ic_circle_alert
@@ -92,8 +94,12 @@ private fun icon(look: String): Int = when (look) {
 
 private fun clean(text: String) = text.replace("**", "").replace("\t", "    ").trim()
 
-private fun oneLineOf(step: ProcessStep): String =
-    if (step.look == "think" || step.look == "message") clean(step.body).replace(Regex("\\s+"), " ") else step.title
+private fun oneLineOf(step: ProcessStep): String = when (step.look) {
+    "think", "message" -> clean(step.body).replace(Regex("\\s+"), " ")
+    // A running workflow's latest totals say more than its name.
+    "workflow" -> Processes.workflowTotals(step) ?: step.title
+    else -> step.title
+}
 
 /** Whether motion is reduced: the PC's setting, or animations removed on the phone. */
 @Composable
@@ -147,7 +153,8 @@ fun LiveTurn(nav: Nav, key: String, run: ProcessSummary, group: Boolean, team: T
     val reduced = reducedMotion(nav)
     val seconds = summary.seconds(now())
     val expanded = open.live(run.id)
-    val doing = agent?.doing?.takeIf { it.isNotBlank() }?.let(::oneLine) ?: run.label.ifBlank { "Working" }
+    // A consult runs next to the agent's own work, so the agent's status line would describe the other turn.
+    val doing = (if (run.purpose == "consult") null else agent?.doing?.takeIf { it.isNotBlank() }?.let(::oneLine)) ?: run.label.ifBlank { "Working" }
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.Bottom) {
         if (group) {
             AvatarFor(run.agent, team, 34.dp)
@@ -279,6 +286,29 @@ private fun StepRow(nav: Nav, id: String, step: ProcessStep, root: String, open:
                     if (step.output != null) {
                         Toggle(if (isOpen) "Hide output" else "Show output") { open.toggleStep(id, step.i) }
                         if (isOpen) Output(Processes.lastLines(step.output, 60))
+                    }
+                }
+                "workflow" -> {
+                    // A Claude Code workflow: its phases and agents, replaced as it runs; the totals line comes last.
+                    Txt(step.title, Size.small, p.text2)
+                    val tree = step.output != null && step.output.trim().contains('\n')
+                    // The totals close the tree too, so they show on their own only while it's hidden.
+                    Processes.workflowTotals(step)?.takeIf { !(isOpen && tree) }?.let {
+                        Txt(it.removePrefix(step.title + ": "), Size.tiny, if (step.failed) lerp(error, p.text, .15f) else p.text3, family = Mono, maxLines = 3, lineHeight = 16.sp)
+                    }
+                    if (step.output != null && tree) {
+                        Toggle(if (isOpen) "Hide agents" else "Show agents") { open.toggleStep(id, step.i) }
+                        if (isOpen) Output(Processes.lastLines(step.output, 80))
+                    }
+                }
+                "ask" -> {
+                    // Asking a teammate in a connected bubble: the reply is the step's output.
+                    Txt(step.title, Size.small, p.text2, maxLines = if (isOpen) Int.MAX_VALUE else 2)
+                    if (step.output != null) {
+                        Toggle(if (isOpen) "Hide reply" else "Show reply") { open.toggleStep(id, step.i) }
+                        if (isOpen) Box(Modifier.padding(top = 4.dp).fillMaxWidth().clip(RoundedCornerShape(7.dp)).background(p.codePlate).padding(horizontal = 9.dp, vertical = 7.dp)) {
+                            Txt(clean(step.output), Size.small, p.text2, maxLines = Int.MAX_VALUE, lineHeight = 17.sp)
+                        }
                     }
                 }
                 "task" -> {

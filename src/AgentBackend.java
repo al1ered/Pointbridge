@@ -7,8 +7,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * drives the real Claude Code / Codex CLIs; tests substitute a scripted fake.
  */
 interface AgentBackend {
-    /** ROUTE is the router's short turn that picks who takes a request (see TeamRunner). */
-    enum Purpose { CHAT, DISCUSS, DECIDE, WORK, REPORT, ROUTE;
+    /**
+     * ROUTE is the router's short turn that picks who takes a request (see TeamRunner). CONSULT is a read-only turn in
+     * which an agent answers a question another agent asked it (see HelpDesk).
+     */
+    enum Purpose { CHAT, DISCUSS, DECIDE, WORK, REPORT, ROUTE, CONSULT;
 
         /** Turns that coordinate rather than change code: meetings, plans, reports and routing. */
         boolean coordination() { return this == DISCUSS || this == DECIDE || this == REPORT || this == ROUTE; }
@@ -48,7 +51,7 @@ interface AgentBackend {
 
     /** Receives what the agent does while it works. Called on the backend's worker thread. */
     interface Listener {
-        /** kind ∈ message, think, read, search, edit, command, task, report, handoff, error. */
+        /** kind ∈ message, think, read, search, edit, command, task, workflow, ask, report, handoff, error. */
         void activity(String kind, String detail, String path);
 
         /**
@@ -69,6 +72,12 @@ interface AgentBackend {
 
         /** The CLI session the turn ran in, when the CLI can continue it ({@link Turn#resume}). */
         default void session(String id) { }
+
+        /**
+         * A reply the agent gave while its turn keeps running (a workflow it started is still going, or it answered a
+         * message delivered meanwhile). The turn's final reply comes from {@link AgentBackend#run} as usual.
+         */
+        default void interim(String text) { }
     }
 
     /** Returns the agent's final reply. Throws {@link Interrupted} when {@link #interrupt} cut the turn short. */

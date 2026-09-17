@@ -48,8 +48,17 @@ final class CliAgent implements AgentBackend {
     static volatile int liveIdleMax = 3;
     /** Live CLIs by agent id. */
     private final Map<String, LiveSession> live = new ConcurrentHashMap<>();
-    /** One-shot turns running now, by agent id, so an interrupt can end them as an interruption. */
+    /**
+     * One-shot turns running now, by {@link #onceKey}, so an interrupt can end them as an interruption. An agent's consult
+     * (answering another agent's question) runs next to its own turn under a key of its own.
+     */
     private final Map<String, Once> once = new ConcurrentHashMap<>();
+
+    /** The one-shot map's key: the agent's id, with "#consult" for a consult so it never replaces the agent's own turn. */
+    static String onceKey(Turn turn) { return turn.agent().id() + (turn.purpose() == Purpose.CONSULT ? "#consult" : ""); }
+
+    /** How long a one-shot Claude Code waits for workflows still running after its model went quiet (60 minutes). */
+    static final String BG_WAIT_CEILING_MS = "3600000";
 
     /** A one-shot turn's process, and whether the user interrupted it. */
     private record Once(Process process, AtomicBoolean interrupted) {}
@@ -90,23 +99,34 @@ final class CliAgent implements AgentBackend {
     /** The most a coordination turn (meeting, plan, report, routing) thinks: those are short, and max there cost minutes per turn. */
     static final String COORDINATION_EFFORT = "medium";
 
+    /** The most a consult (answering another agent's question) thinks: a short read-only answer never needs ultracode. */
+    static final String CONSULT_EFFORT = "high";
+
     /**
      * The effort a turn runs at: the agent's when its CLI offers it (a value from another provider is ignored). Coordination
      * turns run at most at {@link #COORDINATION_EFFORT}, so an agent set to max or ultracode only thinks that hard when it
      * works; with no effort set they get it too where the CLI takes it for every model (Claude except Haiku, Codex), since
-     * a CLI's own default may be higher. Ultracode's workflows therefore only ever start in work and chat turns.
+     * a CLI's own default may be higher. Claude agents on ultracode may therefore run workflows in work and chat turns only.
+     * Consults run at most at {@link #CONSULT_EFFORT}; with no effort set they keep the CLI's default.
      */
     static String effort(Turn turn) {
         String effort = turn.agent().effort().strip();
         Providers.Provider provider = Providers.byId(turn.agent().provider());
         if (provider == null) return "";
         String own = !effort.isEmpty() && provider.hasEffort(effort) ? effort : "";
-        if (!turn.purpose().coordination() || provider.efforts().stream().noneMatch(c -> c.value().equals(COORDINATION_EFFORT))) return own;
+        String cap = turn.purpose().coordination() ? COORDINATION_EFFORT : turn.purpose() == Purpose.CONSULT ? CONSULT_EFFORT : null;
+        if (cap == null || provider.efforts().stream().noneMatch(c -> c.value().equals(cap))) return own;
         if (own.isEmpty()) {
+            if (cap.equals(CONSULT_EFFORT)) return "";
             boolean everyModel = "codex".equals(provider.id()) || ("claude".equals(provider.id()) && !model(turn).toLowerCase(Locale.ROOT).contains("haiku"));
             return everyModel ? COORDINATION_EFFORT : "";
         }
-        return LEVELS.indexOf(own) > LEVELS.indexOf(COORDINATION_EFFORT) ? COORDINATION_EFFORT : own;
+        return LEVELS.indexOf(own) > LEVELS.indexOf(cap) ? cap : own;
+    }
+
+    /** Whether an agent's extra arguments skip Claude Code's permission checks (every tool, the Workflow tool included, is allowed). */
+    static boolean bypassesPermissions(String args) {
+        return mentions(args, "--dangerously-skip-permissions") || (args != null && args.contains("bypassPermissions"));
     }
 
     /** CLIs whose sessions a later turn continues: Claude Code (--resume) and opencode (--session). Codex's `exec resume` takes no --sandbox or -C, so a read-only turn couldn't continue as a writing one. */
@@ -133,18 +153,33 @@ final class CliAgent implements AgentBackend {
         // Attached files live outside an isolated worktree; Claude reads them (images included) with its Read tool.
         if (turn.readDir() != null) Collections.addAll(cmd, "--add-dir", turn.readDir().toString());
         List<String> extra = splitArgs(turn.agent().args()), allowed = new ArrayList<>();
-        boolean skills = turn.canEdit() && !skillRules.isEmpty();
+        List<String> rules = new ArrayList<>(skillRules);
+        // Ultracode starts workflows; in acceptEdits mode the Workflow tool would ask for approval nobody can give headless.
+        if (turn.canEdit() && "ultracode".equals(effort(turn)) && !bypassesPermissions(turn.agent().args())) rules.add("Workflow");
+        boolean skills = turn.canEdit() && !rules.isEmpty();
         if (skills) extra = takeAllowedTools(extra, allowed);
         cmd.addAll(extra);
         // Variadic flags go last so nothing after them is swallowed; the prompt arrives on stdin.
         if (turn.canEdit()) Collections.addAll(cmd, "--permission-mode", "acceptEdits");
+        else if (turn.purpose() == Purpose.CONSULT) Collections.addAll(cmd, "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Workflow");
         else Collections.addAll(cmd, "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash");
         if (skills) {
-            for (String rule : skillRules) if (!allowed.contains(rule)) allowed.add(rule);
+            for (String rule : rules) if (!allowed.contains(rule)) allowed.add(rule);
             cmd.add("--allowedTools");
             cmd.addAll(allowed);
         }
         return cmd;
+    }
+
+    /**
+     * The rules pre-approving what an edit turn of a real CLI may run without asking: the Pointbridge skill scripts, and in
+     * work and chat turns the agent's ask script (HelpDesk), which doesn't depend on skills being installed.
+     */
+    static List<String> allowRules(String provider, Turn turn) {
+        List<String> rules = new ArrayList<>(AgentSkills.allowRules(provider));
+        String ask = turn.conversational() && turn.canEdit() ? HelpDesk.allowRule(provider, turn.agent().id()) : null;
+        if (ask != null && !rules.contains(ask)) rules.add(ask);
+        return rules;
     }
 
     /**
@@ -248,6 +283,9 @@ final class CliAgent implements AgentBackend {
         Map<String, String> env = new HashMap<>();
         env.put("CLAUDECODE", null);
         env.put("CLAUDE_CODE_ENTRYPOINT", null);
+        // A one-shot Claude Code waits for its workflows before it exits; after this long with the model quiet it stops them
+        // (a live CLI only reads it once its input ends, and is ended 3 s later anyway).
+        if ("claude".equals(turn.agent().provider())) env.put("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", BG_WAIT_CEILING_MS);
         if ("opencode".equals(turn.agent().provider())) env.put("OPENCODE_CONFIG_CONTENT", opencodeConfig(turn, System.getenv("OPENCODE_CONFIG_CONTENT")));
         return env;
     }
@@ -363,7 +401,7 @@ final class CliAgent implements AgentBackend {
     public boolean interrupt(String agentId) {
         LiveSession session = live.get(agentId);
         if (session != null && session.running() && session.interrupt()) return true;
-        Once running = once.get(agentId);
+        Once running = once.get(agentId); // the agent's own turn; a consult it answers meanwhile is stopped through its Cancel
         if (running == null) return false;
         // A CLI that can't be interrupted in place: end its process; its session (when it has one) continues next turn.
         running.interrupted().set(true);
@@ -424,8 +462,8 @@ final class CliAgent implements AgentBackend {
             List<String> command = switch (provider) {
                 case "codex" -> codexCommand(turn, lastMessage);
                 case "opencode" -> opencodeCommand(turn);
-                case "qwen" -> qwenCommand(turn, executables.isEmpty() ? AgentSkills.allowRules("qwen") : List.of());
-                default -> claudeCommand(turn, executables.isEmpty() ? AgentSkills.allowRules("claude") : List.of());
+                case "qwen" -> qwenCommand(turn, executables.isEmpty() ? allowRules("qwen", turn) : List.of());
+                default -> claudeCommand(turn, executables.isEmpty() ? allowRules("claude", turn) : List.of());
             };
             String input = input(turn);
             if (liveSessions && useLive && turn.conversational() && "claude".equals(provider)) {
@@ -465,7 +503,8 @@ final class CliAgent implements AgentBackend {
             }
             Runnable unregister = cancel.onCancel(() -> terminate(process));
             Once running = new Once(process, new AtomicBoolean());
-            once.put(turn.agent().id(), running);
+            String onceKey = onceKey(turn);
+            once.put(onceKey, running);
             AtomicBoolean expired = new AtomicBoolean();
             Thread watchdog = Thread.ofVirtual().name("pointbridge-timeout").start(() -> {
                 if (TIMEOUT_SECONDS <= 0) return;
@@ -498,14 +537,28 @@ final class CliAgent implements AgentBackend {
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = r.readLine()) != null) {
-                        total += line.length() + 1;
-                        if (total > OUTPUT_CAP) { overflow = true; terminate(process); break; }
-                        listener.output((line.length() > 4000 ? line.substring(0, 4000) + " …" : line) + "\n");
+                        // A workflow's progress repeats its whole state several times a second: it counts toward neither the
+                        // cap nor the raw output, which gets a short line about it now and then instead.
+                        String progress = stream instanceof ClaudeStream ? ClaudeStream.progressTask(line) : null;
+                        if (progress == null) {
+                            total += line.length() + 1;
+                            if (total > OUTPUT_CAP) { overflow = true; terminate(process); break; }
+                            listener.output((line.length() > 4000 ? line.substring(0, 4000) + " …" : line) + "\n");
+                        }
                         stream.line(line, listener);
+                        if (progress != null) {
+                            String condensed = ((ClaudeStream) stream).condensed(progress);
+                            if (condensed != null) listener.output(condensed + "\n");
+                        }
                     }
                 }
                 int code = process.waitFor();
                 errors.join(2000);
+                if (stream instanceof ClaudeStream) {
+                    String stopped = null;
+                    for (String l : stderr.text().split("\\R")) if (l.contains("Background tasks still running after")) stopped = l.strip();
+                    if (stopped != null) listener.step("error", "Claude Code stopped a workflow still running after 60 minutes", null, stopped, null);
+                }
                 if (cancel.cancelled()) throw new Stopped();
                 if (running.interrupted().get()) {
                     if (stream.sessionId != null && resumable(provider)) listener.session(stream.sessionId);
@@ -517,7 +570,7 @@ final class CliAgent implements AgentBackend {
                 if (stream.sessionId != null && resumable(provider)) listener.session(stream.sessionId);
                 return reply;
             } finally {
-                once.remove(turn.agent().id(), running);
+                once.remove(onceKey, running);
                 unregister.run();
                 watchdog.interrupt();
                 if (process.isAlive()) terminate(process);
@@ -540,7 +593,7 @@ final class CliAgent implements AgentBackend {
         String agentId = turn.agent().id();
         String product = Providers.label(turn.agent().provider());
         LiveSession session = live.get(agentId);
-        boolean reuse = session != null && session.alive() && !session.running() && session.signature.equals(signature)
+        boolean reuse = session != null && session.alive() && !session.running() && !session.owes() && session.signature.equals(signature)
                 && turn.resume() != null && turn.resume().equals(session.sessionId);
         if (reuse) {
             listener.output("(continuing " + turn.agent().name() + "'s live session " + session.sessionId + ")\n");
@@ -555,7 +608,8 @@ final class CliAgent implements AgentBackend {
             environment(turn).forEach((key, value) -> {
                 if (value == null) builder.environment().remove(key); else builder.environment().put(key, value);
             });
-            // Nothing may start a turn nobody asked for between the user's messages.
+            // Background Bash and Agent calls stay off (nothing of the main loop runs unattended). Workflows still run;
+            // LiveSession.Claude keeps the turn open until they end.
             builder.environment().put("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
             Process process;
             try {
@@ -575,7 +629,9 @@ final class CliAgent implements AgentBackend {
         try {
             return used.turn(turn, input, listener, cancel);
         } finally {
-            if (!used.alive() || cancel.cancelled()) {
+            // A CLI that still owes the turn work of its own (a workflow left running, a follow-up turn that never came) would
+            // answer into whoever talks to it next: end it now, and let the next turn resume its session in a fresh process.
+            if (!used.alive() || cancel.cancelled() || used.owes()) {
                 live.remove(agentId, used);
                 used.close();
             } else {
@@ -743,10 +799,21 @@ final class CliAgent implements AgentBackend {
             if (event == null) { stray(raw); return; }
             switch (Json.strOr(event, "", "type")) {
                 case "system" -> {
-                    if ("init".equals(Json.str(event, "subtype"))) {
-                        sessionId = Json.str(event, "session_id");
-                        model = Json.str(event, "model");
-                        l.doing("Starting" + (model == null ? "" : " " + model));
+                    switch (Json.strOr(event, "", "subtype")) {
+                        case "init" -> {
+                            sessionId = Json.str(event, "session_id");
+                            model = Json.str(event, "model");
+                            l.doing("Starting" + (model == null ? "" : " " + model));
+                        }
+                        case "task_started" -> taskStarted(event, l);
+                        case "task_progress" -> taskProgress(event, l);
+                        case "task_updated" -> {
+                            Workflow wf = workflows.get(Json.strOr(event, "", "task_id"));
+                            String status = Json.str(event, "patch", "status");
+                            if (wf != null && status != null) wf.status = status;
+                        }
+                        case "task_notification" -> taskNotification(event, l);
+                        default -> { }
                     }
                 }
                 case "rate_limit_event" -> {
@@ -780,9 +847,271 @@ final class CliAgent implements AgentBackend {
                     Double status = Json.num(event, "api_error_status");
                     apiStatus = status == null ? null : status.longValue();
                     if (sessionId == null) sessionId = Json.str(event, "session_id");
+                    // The model has answered, but a workflow it started still runs: the turn waits for it.
+                    for (Workflow wf : workflows.values()) {
+                        if (!wf.running()) continue;
+                        l.doing("Waiting for workflow " + wf.name);
+                        break;
+                    }
                 }
                 default -> { /* thinking_tokens, stream deltas and future events are ignored */ }
             }
+        }
+
+        // ── Workflows (Claude Code's Workflow tool, on ultracode) ─────────
+
+        /** One agent of a workflow, as its progress reports it. */
+        static final class WorkflowAgent {
+            long index, phase = -1, tokens, toolCalls, durationMs, attempt = 1;
+            /** When the agent actually started (0: only queued — Claude Code reports both as state "start"). */
+            long startedAt;
+            String label = "", model = "", state = "";
+        }
+
+        /** A workflow the agent started: what its progress and notifications said so far. */
+        static final class Workflow {
+            final String taskId;
+            String call, name, description, status = "running", summary, result;
+            /** Phases by their index (as the CLI numbers them), with their titles. */
+            final TreeMap<Long, String> phases = new TreeMap<>();
+            final LinkedHashMap<Long, WorkflowAgent> agents = new LinkedHashMap<>();
+            long tokens, toolUses, durationMs;
+            long shownDoing, shownTree, shownOutput;
+
+            Workflow(String taskId) { this.taskId = taskId; }
+
+            boolean running() { return "running".equals(status) || "pending".equals(status); }
+
+            int done() {
+                int n = 0;
+                for (WorkflowAgent a : agents.values()) if ("done".equals(agentState(a))) n++;
+                return n;
+            }
+
+            /** The title of the phase work is happening in: the latest running agent's, else the last phase. */
+            String currentPhase() {
+                WorkflowAgent running = null;
+                for (WorkflowAgent a : agents.values()) if (agentState(a).equals("running") || agentState(a).startsWith("retry")) running = a;
+                if (running != null && phases.containsKey(running.phase)) return phases.get(running.phase);
+                return phases.isEmpty() ? null : phases.lastEntry().getValue();
+            }
+        }
+
+        /** Workflows this stream saw start, by background task id. */
+        final Map<String, Workflow> workflows = new LinkedHashMap<>();
+
+        /** Throttles for the turn's status line, its tree in the process view and the condensed Live output line (ms). */
+        static long doingEvery = 1000, treeEvery = 2000, outputEvery = 5000;
+
+        /** The task id when a raw stdout line is a system/task_progress event, else null (cheap: most lines never parse twice). */
+        static String progressTask(String raw) {
+            if (raw == null || !raw.contains("task_progress")) return null;
+            Map<String, Object> event = Json.object(raw);
+            if (event == null || !"system".equals(Json.str(event, "type")) || !"task_progress".equals(Json.str(event, "subtype"))) return null;
+            return Json.strOr(event, "", "task_id");
+        }
+
+        /** A short Live output line about a workflow's progress, at most once every {@link #outputEvery} per workflow; null otherwise. */
+        String condensed(String taskId) {
+            Workflow wf = workflows.get(taskId);
+            if (wf == null) return null;
+            long now = System.currentTimeMillis();
+            if (now - wf.shownOutput < outputEvery) return null;
+            wf.shownOutput = now;
+            return "(workflow " + wf.name + ": " + (wf.description == null ? "" : wf.description) + " · " + wf.done() + "/" + wf.agents.size()
+                    + " agents · " + kilo(wf.tokens) + "k tokens)";
+        }
+
+        private Workflow workflow(Map<String, Object> event, boolean create) {
+            String id = Json.str(event, "task_id");
+            if (id == null) return null;
+            Workflow wf = workflows.get(id);
+            if (wf == null && create) {
+                wf = new Workflow(id);
+                wf.name = firstNonBlank(Json.str(event, "workflow_name"), "workflow");
+                workflows.put(id, wf);
+            }
+            if (wf != null && wf.call == null) wf.call = Json.str(event, "tool_use_id");
+            return wf;
+        }
+
+        private void taskStarted(Map<String, Object> event, Listener l) {
+            if (!"local_workflow".equals(Json.str(event, "task_type"))) return;
+            Workflow wf = workflow(event, true);
+            wf.name = firstNonBlank(Json.str(event, "workflow_name"), wf.name);
+            wf.description = firstNonBlank(Json.str(event, "description"), wf.description);
+            l.doing("Workflow " + wf.name + " running");
+        }
+
+        private void taskProgress(Map<String, Object> event, Listener l) {
+            Object progress = Json.at(event, "workflow_progress");
+            Workflow wf = workflow(event, progress instanceof List<?>);
+            if (wf == null) return;
+            if (wf.description == null) wf.description = Json.str(event, "summary");
+            usage(wf, event);
+            // Some progress events carry only the usage: the phases and agents known so far stay.
+            if (progress instanceof List<?> items) for (Object item : items) {
+                switch (Json.strOr(item, "", "type")) {
+                    case "workflow_phase" -> {
+                        Double index = Json.num(item, "index");
+                        if (index != null) wf.phases.put(index.longValue(), Json.strOr(item, "", "title"));
+                    }
+                    case "workflow_agent" -> {
+                        Double index = Json.num(item, "index");
+                        if (index == null) continue;
+                        WorkflowAgent a = wf.agents.computeIfAbsent(index.longValue(), k -> new WorkflowAgent());
+                        a.index = index.longValue();
+                        Double phase = Json.num(item, "phaseIndex"), tokens = Json.num(item, "tokens"), tools = Json.num(item, "toolCalls"),
+                                duration = Json.num(item, "durationMs"), attempt = Json.num(item, "attempt");
+                        if (phase != null) a.phase = phase.longValue();
+                        if (phase != null && !wf.phases.containsKey(phase.longValue()) && Json.str(item, "phaseTitle") != null)
+                            wf.phases.put(phase.longValue(), Json.str(item, "phaseTitle"));
+                        a.label = firstNonBlank(Json.str(item, "label"), a.label);
+                        a.model = firstNonBlank(Json.str(item, "model"), a.model);
+                        a.state = firstNonBlank(Json.str(item, "state"), a.state);
+                        if (tokens != null) a.tokens = tokens.longValue();
+                        if (tools != null) a.toolCalls = tools.longValue();
+                        if (duration != null) a.durationMs = duration.longValue();
+                        if (attempt != null) a.attempt = attempt.longValue();
+                        Double started = Json.num(item, "startedAt");
+                        if (started != null) a.startedAt = started.longValue();
+                    }
+                    default -> { }
+                }
+            }
+            long now = System.currentTimeMillis();
+            if (now - wf.shownDoing >= doingEvery) {
+                wf.shownDoing = now;
+                String phase = wf.currentPhase();
+                l.doing("Workflow " + wf.name + (phase == null || phase.isBlank() ? "" : " · " + phase) + " · " + wf.done() + "/" + wf.agents.size()
+                        + " agents · " + kilo(wf.tokens) + "k tokens");
+            }
+            if (now - wf.shownTree >= treeEvery && wf.call != null) {
+                wf.shownTree = now;
+                l.result(wf.call, tree(wf), null, false);
+            }
+        }
+
+        private void taskNotification(Map<String, Object> event, Listener l) {
+            Workflow wf = workflow(event, false);
+            if (wf == null) return;
+            String status = Json.strOr(event, "completed", "status");
+            wf.summary = Json.str(event, "summary");
+            usage(wf, event);
+            switch (status) {
+                case "completed" -> {
+                    wf.status = "completed";
+                    wf.result = outputResult(Json.str(event, "output_file"));
+                    if (wf.call != null) l.result(wf.call, tree(wf), null, false);
+                }
+                case "failed" -> {
+                    wf.status = "failed";
+                    if (wf.call != null) l.result(wf.call, tree(wf), null, true);
+                    String why = wf.summary == null || wf.summary.isBlank() ? "no reason given" : wf.summary;
+                    l.step("error", "Workflow " + wf.name + " failed: " + oneLine(why, 160), null, why, null);
+                }
+                default -> {
+                    // Stopped by an interrupt or killed: not the agent's failure, like a cut-off tool call.
+                    wf.status = "stopped";
+                    if (wf.call != null) l.result(wf.call, tree(wf), null, false);
+                }
+            }
+        }
+
+        private static void usage(Workflow wf, Map<String, Object> event) {
+            Double tokens = Json.num(event, "usage", "total_tokens"), tools = Json.num(event, "usage", "tool_uses"), duration = Json.num(event, "usage", "duration_ms");
+            if (tokens != null) wf.tokens = tokens.longValue();
+            if (tools != null) wf.toolUses = tools.longValue();
+            if (duration != null) wf.durationMs = duration.longValue();
+        }
+
+        /** A completed workflow's result from its output file (at most 64 KB read; its "result", clipped to 1500 characters). */
+        static String outputResult(String file) {
+            if (file == null || file.isBlank()) return null;
+            try {
+                Path path = Path.of(file);
+                if (!Files.isRegularFile(path)) return null;
+                byte[] bytes;
+                try (InputStream in = Files.newInputStream(path)) { bytes = in.readNBytes(64_000); }
+                Map<String, Object> output = Json.object(new String(bytes, StandardCharsets.UTF_8));
+                Object result = output == null ? null : output.get("result");
+                if (result == null) return null;
+                return clip(result instanceof String s ? s : Json.write(result), 1500);
+            } catch (IOException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        /**
+         * What a workflow agent's state reads as: queued, running, done, failed or retry n. Claude Code reports an agent
+         * waiting for its turn as state "start" like a running one, with no {@code startedAt}: that's what tells them apart.
+         */
+        static String agentState(WorkflowAgent a) {
+            String state = a.state == null ? "" : a.state.toLowerCase(Locale.ROOT);
+            return switch (state) {
+                case "done", "completed", "complete", "success", "succeeded" -> "done";
+                case "failed", "error", "errored" -> "failed";
+                case "queued", "pending", "waiting" -> "queued";
+                case "start", "progress" -> a.startedAt == 0 ? "queued" : (a.attempt > 1 ? "retry " + (a.attempt - 1) : "running");
+                default -> a.attempt > 1 ? "retry " + (a.attempt - 1) : "running";
+            };
+        }
+
+        /** "haiku" for claude-haiku-4-5-20251001; other models as given. */
+        static String shortModel(String model) {
+            if (model == null) return "";
+            String m = model.toLowerCase(Locale.ROOT);
+            for (String family : List.of("haiku", "sonnet", "opus", "fable")) if (m.contains(family)) return family;
+            return model;
+        }
+
+        static String kilo(long tokens) { return String.format(Locale.ROOT, "%.1f", tokens / 1000.0); }
+
+        private static String firstNonBlank(String a, String b) { return a != null && !a.isBlank() ? a : b; }
+
+        /**
+         * A workflow as plain text for its step's output: each phase with its agents, the result once it completed, and the
+         * totals last (a long output keeps its end).
+         */
+        static String tree(Workflow wf) {
+            StringBuilder b = new StringBuilder();
+            int lines = 0, hidden = 0;
+            List<Long> order = new ArrayList<>(wf.phases.keySet());
+            List<WorkflowAgent> unphased = new ArrayList<>();
+            for (WorkflowAgent a : wf.agents.values()) if (!wf.phases.containsKey(a.phase)) unphased.add(a);
+            for (int i = 0; i <= order.size(); i++) {
+                List<WorkflowAgent> in = new ArrayList<>();
+                if (i < order.size()) {
+                    for (WorkflowAgent a : wf.agents.values()) if (a.phase == order.get(i)) in.add(a);
+                    int done = 0;
+                    for (WorkflowAgent a : in) if (agentState(a).equals("done")) done++;
+                    String title = wf.phases.get(order.get(i));
+                    b.append("Phase ").append(i + 1).append(title == null || title.isBlank() ? "" : " · " + title)
+                            .append(" — ").append(done).append(" of ").append(in.size()).append(" done\n");
+                } else {
+                    if (unphased.isEmpty()) break;
+                    in = unphased;
+                    if (!order.isEmpty()) b.append("Other agents\n");
+                }
+                for (WorkflowAgent a : in) {
+                    if (lines >= 60) { hidden++; continue; }
+                    lines++;
+                    String state = agentState(a);
+                    b.append("  ").append(String.format(Locale.ROOT, "%-9s", state)).append(a.label.isBlank() ? "agent " + a.index : a.label);
+                    if (!state.equals("queued")) {
+                        if (!a.model.isBlank()) b.append(" · ").append(shortModel(a.model));
+                        b.append(" · ").append(kilo(a.tokens)).append("k tokens · ").append(a.toolCalls).append(a.toolCalls == 1 ? " tool" : " tools");
+                        if (!state.equals("running") && a.durationMs > 0) b.append(" · ").append(AgentProcess.duration(a.durationMs / 1000));
+                    }
+                    b.append('\n');
+                }
+            }
+            if (hidden > 0) b.append("… ").append(hidden).append(hidden == 1 ? " more agent\n" : " more agents\n");
+            if (wf.result != null && !wf.result.isBlank()) b.append("Result: ").append(wf.result.strip()).append('\n');
+            b.append("Workflow ").append(wf.name).append(": ").append(wf.description == null ? "" : wf.description).append(" — ").append(wf.status)
+                    .append(" · ").append(kilo(wf.tokens)).append("k tokens · ").append(wf.toolUses).append(wf.toolUses == 1 ? " tool call" : " tool calls")
+                    .append(" · ").append(AgentProcess.duration(wf.durationMs / 1000));
+            return b.toString();
         }
 
         private void assistantBlock(Object block, Listener l) {
@@ -827,6 +1156,8 @@ final class CliAgent implements AgentBackend {
                 case "Write" -> { l.doing("Writing " + shown); l.step("edit", "Wrote " + shown, abs, null, call); }
                 case "Bash" -> {
                     String full = Json.strOr(input, "", "command"), command = oneLine(full, 240);
+                    HelpDesk.Label ask = HelpDesk.stepFor(full);
+                    if (ask != null) { l.doing(ask.doing()); l.step("ask", ask.title(), null, full, call); return; }
                     l.doing("Running " + clip(command, 60));
                     l.step("command", command, null, fuller(command, full), call);
                 }
@@ -834,6 +1165,17 @@ final class CliAgent implements AgentBackend {
                     String description = Json.str(input, "description");
                     l.doing("Delegating " + clip(description, 50));
                     l.step("task", "Subagent: " + oneLine(description == null ? "" : description, 160), null, Json.str(input, "prompt"), call);
+                }
+                case "Workflow" -> {
+                    String path = Json.str(input, "scriptPath");
+                    String script = "inline script";
+                    try {
+                        if (path != null && !path.isBlank() && Path.of(path).getFileName() != null) script = Path.of(path).getFileName().toString().replaceFirst("\\.m?js$", "");
+                    } catch (InvalidPathException ignored) {
+                        // keep the generic name
+                    }
+                    l.doing("Starting workflow " + script);
+                    l.step("workflow", "Workflow " + script, null, path, call);
                 }
                 case "WebFetch" -> {
                     String url = Json.strOr(input, "", "url"), detail = "Fetched " + clip(url, 160);
@@ -897,6 +1239,8 @@ final class CliAgent implements AgentBackend {
                 case "write_file" -> { l.doing("Writing " + shown); l.step("edit", "Wrote " + shown, abs, null, call); }
                 case "run_shell_command" -> {
                     String full = Json.strOr(input, "", "command"), command = oneLine(full, 240);
+                    HelpDesk.Label ask = HelpDesk.stepFor(full);
+                    if (ask != null) { l.doing(ask.doing()); l.step("ask", ask.title(), null, full, call); return; }
                     l.doing("Running " + clip(command, 60));
                     l.step("command", command, null, fuller(command, full), call);
                 }
@@ -1011,8 +1355,9 @@ final class CliAgent implements AgentBackend {
                 case "bash" -> {
                     String full = Json.strOr(input, "", "command"), command = oneLine(full, 240);
                     Double exit = Json.num(state, "metadata", "exit");
-                    l.doing("Running " + clip(command, 60));
-                    l.step("command", command, null, fuller(command, full), call);
+                    HelpDesk.Label ask = HelpDesk.stepFor(full);
+                    if (ask != null) { l.doing(ask.doing()); l.step("ask", ask.title(), null, full, call); }
+                    else { l.doing("Running " + clip(command, 60)); l.step("command", command, null, fuller(command, full), call); }
                     l.result(call, output, exit == null ? null : exit.intValue(), false);
                 }
                 case "task" -> {
@@ -1078,7 +1423,10 @@ final class CliAgent implements AgentBackend {
 
         private void started(Map<String, Object> item, Listener l) {
             switch (Json.strOr(item, "", "type")) {
-                case "command_execution" -> l.doing("Running " + clip(oneLine(stripShell(Json.str(item, "command")), 200), 60));
+                case "command_execution" -> {
+                    HelpDesk.Label ask = HelpDesk.stepFor(stripShell(Json.str(item, "command")));
+                    l.doing(ask != null ? ask.doing() : "Running " + clip(oneLine(stripShell(Json.str(item, "command")), 200), 60));
+                }
                 case "file_change" -> {
                     String path = Json.str(item, "changes", 0, "path");
                     l.doing("Editing " + display(dir, path));
@@ -1103,7 +1451,9 @@ final class CliAgent implements AgentBackend {
                     String full = stripShell(Json.str(item, "command")), command = oneLine(full, 240);
                     Double exit = Json.num(item, "exit_code");
                     String call = Json.str(item, "id");
-                    l.step("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null, fuller(command, full), call);
+                    HelpDesk.Label ask = HelpDesk.stepFor(full);
+                    if (ask != null) l.step("ask", ask.title(), null, full, call);
+                    else l.step("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null, fuller(command, full), call);
                     l.result(call, Json.str(item, "aggregated_output"), exit == null ? null : exit.intValue(), false);
                 }
                 case "file_change" -> {

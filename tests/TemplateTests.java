@@ -17,6 +17,7 @@ public class TemplateTests {
         placeholders();
         replacing();
         adding();
+        communication();
         olderFiles();
         folder();
         try (RemoteTests.Rig rig = new RemoteTests.Rig()) {
@@ -187,6 +188,52 @@ public class TemplateTests {
         } catch (IllegalArgumentException e) {
             check(e.getMessage().contains("30 agents") && e.getMessage().contains("room for 4"), "the limit says how much room is left: " + e.getMessage());
         }
+    }
+
+    /** Communication through templates: talk flags and peers are captured by key, survive the JSON, and apply to fresh ids. */
+    static void communication() {
+        BubbleLayout source = new BubbleLayout();
+        List<Team.Agent> agents = team(source);
+        source.setConnection(source.byId("b-lead"), source.byId("b-ui"), BubbleLayout.Link.BOTH);
+        source.setConnection(source.byId("b-ui"), source.byId("b-core"), BubbleLayout.Link.TALK);
+        source.setConnection(source.byId("b-core"), source.byId("b-util"), BubbleLayout.Link.BOTH);
+        TeamTemplates.Template t = TeamTemplates.capture("c1", "Talking", 1, agents, source, "nilmod", false);
+        String json = TeamTemplates.encode(t);
+        TeamTemplates.Template back = TeamTemplates.decode("c1", json);
+        TeamTemplates.Bubble ui = bubbleNamed(back, "UI team"), util = bubbleNamed(back, "Utils"), core = bubbleNamed(back, "Nilmod core");
+        check(ui.talk().equals(List.of(bubbleNamed(back, "Lead").key())) && util.talk().equals(List.of(core.key())) && bubbleNamed(back, "Lead").talk().isEmpty(), "talk by key: " + json);
+        check(back.peers().size() == 1 && new HashSet<>(back.peers().getFirst()).equals(Set.of(ui.key(), core.key())), "peers by key: " + back.peers());
+        check(TeamTemplates.encode(TeamTemplates.capture("c2", "Plain", 1, team(new BubbleLayout()), plainLayout(), "nilmod", false)).indexOf("talk") < 0
+                && !json.contains("\"talk\":[]"), "no talk or peers fields without communication");
+
+        BubbleLayout into = new BubbleLayout();
+        BubbleLayout current = new BubbleLayout();
+        List<Team.Agent> starter = Team.defaults();
+        current.seed(starter);
+        TeamTemplates.Applied a = TeamTemplates.apply(back, TeamTemplates.Mode.REPLACE, current.syncAgents(starter), current, into, "x", new Point2D.Float(0, 0));
+        BubbleLayout.Bubble lead = bubbleNamed(into, "Lead"), ui2 = bubbleNamed(into, "UI team"), core2 = bubbleNamed(into, "Nilmod core"), util2 = bubbleNamed(into, "Utils");
+        check(a.mainBubble().equals(lead.id) && ui2.talk.equals(Set.of(lead.id)) && util2.talk.equals(Set.of(core2.id)), "talk remapped to fresh ids");
+        check(into.peers.equals(Set.of(BubbleLayout.pair(ui2.id, core2.id))) && into.connection(ui2, core2).mode() == BubbleLayout.Link.TALK, "peers remapped: " + into.peers);
+        BubbleLayout copied = new BubbleLayout();
+        TeamTemplates.copy(into, copied);
+        check(copied.peers.equals(into.peers) && bubbleNamed(copied, "Utils").talk.equals(util2.talk), "copy keeps communication");
+
+        BubbleLayout added = new BubbleLayout();
+        BubbleLayout existing = new BubbleLayout();
+        List<Team.Agent> mine = team(existing);
+        TeamTemplates.Applied more = TeamTemplates.apply(back, TeamTemplates.Mode.ADD, mine, existing, added, "nilmod", new Point2D.Float(0, 0));
+        BubbleLayout.Bubble addedMain = added.byId(more.mainBubble());
+        check(addedMain.parents.equals(List.of("b-lead")) && addedMain.talk.isEmpty(), "an added template's main hangs under the root by hierarchy only: " + addedMain.talk);
+
+        String old = json.replaceAll(",\"talk\":\\[[^\\]]*\\]", "").replaceAll(",\"peers\":\\[.*\\]\\}", "}");
+        TeamTemplates.Template plain = TeamTemplates.decode("c3", old);
+        check(plain != null && plain.peers().isEmpty() && plain.bubbles().stream().allMatch(b -> b.talk().isEmpty()), "templates without the fields load: " + old);
+    }
+
+    static BubbleLayout plainLayout() {
+        BubbleLayout layout = new BubbleLayout();
+        team(layout);
+        return layout;
     }
 
     /** Files from other (older or hand-written) versions still load and apply. */

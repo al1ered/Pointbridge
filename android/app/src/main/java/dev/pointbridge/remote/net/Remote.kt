@@ -72,6 +72,10 @@ class Remote(private val context: Context) {
     private val _events = MutableSharedFlow<RemoteEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<RemoteEvent> = _events
 
+    private val _askEnded = MutableSharedFlow<AskEnded>(extraBufferCapacity = 16)
+    /** Questions between agents as they end (the `ask` event), for the answer's return pulse on the canvas. */
+    val askEnded: SharedFlow<AskEnded> = _askEnded
+
     private val chats = ConcurrentHashMap<String, MutableStateFlow<ChatHistory>>()
 
     // Agent turns (REMOTE.md, Agent process): the steps the phone has of each, and the ones running now.
@@ -303,6 +307,7 @@ class Remote(private val context: Context) {
                 _events.tryEmit(RemoteEvent.Messages(key, messages))
             }
             "process" -> onProcess(json)
+            "ask" -> _askEnded.tryEmit(Parse.askEnded(json))
             "activity" -> if (liveLoaded) {
                 val rows = Parse.activityRows(json)
                 _activity.update { old -> (old + rows.filter { r -> old.isEmpty() || r.seq > old.last().seq }).takeLast(1500) }

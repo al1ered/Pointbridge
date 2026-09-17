@@ -1,0 +1,704 @@
+{
+ "instance": "e28225c326a8",
+ "project": {
+  "id": "239fc71e028a",
+  "name": "pointbridge",
+  "path": "/home/dev/demo",
+  "branch": "master"
+ },
+ "projects": [
+  {
+   "id": "239fc71e028a",
+   "path": "/home/dev/demo",
+   "name": "pointbridge",
+   "current": true,
+   "opened": 0,
+   "tool": null
+  }
+ ],
+ "run": {
+  "busy": false,
+  "status": "Ready",
+  "startedAt": 0,
+  "isolated": false,
+  "jobs": []
+ },
+ "settings": {
+  "theme": "pointbridge-dark",
+  "backdrop": "gravity",
+  "sounds": "normal",
+  "reducedMotion": false,
+  "isolateRuns": true,
+  "discussionRounds": 1,
+  "processView": "collapsed"
+ },
+ "processes": [],
+ "asks": [
+  {
+   "id": 12,
+   "from": "ui-dev",
+   "fromBubble": "b2",
+   "to": "qa",
+   "toBubble": "b4",
+   "by": "qa",
+   "question": "Which endpoint returns the chunk list?",
+   "state": "answering",
+   "startedAt": 1000,
+   "process": "9f2c1d0a7b3e4f55"
+  }
+ ],
+ "providers": [
+  {
+   "id": "claude",
+   "label": "Claude Code",
+   "icon": "claude",
+   "modelHint": "Default (e.g. opus, sonnet)",
+   "models": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "Fable",
+     "value": "fable"
+    },
+    {
+     "label": "Opus",
+     "value": "opus"
+    },
+    {
+     "label": "Sonnet",
+     "value": "sonnet"
+    },
+    {
+     "label": "Haiku",
+     "value": "haiku"
+    }
+   ],
+   "efforts": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "Low",
+     "value": "low"
+    },
+    {
+     "label": "Medium",
+     "value": "medium"
+    },
+    {
+     "label": "High",
+     "value": "high"
+    },
+    {
+     "label": "XHigh",
+     "value": "xhigh"
+    },
+    {
+     "label": "Max",
+     "value": "max"
+    },
+    {
+     "label": "Ultracode",
+     "value": "ultracode"
+    }
+   ]
+  },
+  {
+   "id": "codex",
+   "label": "Codex",
+   "icon": "openai",
+   "modelHint": "Default model",
+   "models": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "GPT-6 Astra",
+     "value": "gpt-6-astra"
+    },
+    {
+     "label": "GPT-5.6 Sol",
+     "value": "gpt-5.6-sol"
+    },
+    {
+     "label": "GPT-5.6 Terra",
+     "value": "gpt-5.6-terra"
+    },
+    {
+     "label": "GPT-5.6 Luna",
+     "value": "gpt-5.6-luna"
+    },
+    {
+     "label": "GPT-5.5",
+     "value": "gpt-5.5"
+    }
+   ],
+   "efforts": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "Low",
+     "value": "low"
+    },
+    {
+     "label": "Medium",
+     "value": "medium"
+    },
+    {
+     "label": "High",
+     "value": "high"
+    },
+    {
+     "label": "XHigh",
+     "value": "xhigh"
+    },
+    {
+     "label": "Max",
+     "value": "max"
+    }
+   ]
+  },
+  {
+   "id": "opencode",
+   "label": "opencode",
+   "icon": "opencode",
+   "modelHint": "Default (provider/model)",
+   "models": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "Big Pickle",
+     "value": "opencode/big-pickle"
+    },
+    {
+     "label": "MiMo V2.5 Free",
+     "value": "opencode/mimo-v2.5-free"
+    }
+   ],
+   "efforts": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "Low",
+     "value": "low"
+    },
+    {
+     "label": "Medium",
+     "value": "medium"
+    },
+    {
+     "label": "High",
+     "value": "high"
+    },
+    {
+     "label": "Max",
+     "value": "max"
+    }
+   ]
+  },
+  {
+   "id": "qwen",
+   "label": "Qwen Code",
+   "icon": "qwen",
+   "modelHint": "Default (from Qwen settings)",
+   "models": [
+    {
+     "label": "Default",
+     "value": ""
+    },
+    {
+     "label": "Qwen3.6 Plus",
+     "value": "qwen3.6-plus"
+    },
+    {
+     "label": "Qwen3.7 Plus",
+     "value": "qwen3.7-plus"
+    },
+    {
+     "label": "Qwen3.7 Max",
+     "value": "qwen3.7-max"
+    }
+   ],
+   "efforts": [
+    {
+     "label": "Default",
+     "value": ""
+    }
+   ]
+  }
+ ],
+ "screen": {
+  "enabled": false,
+  "ready": false,
+  "live": false,
+  "viewers": 0,
+  "control": false,
+  "width": 0,
+  "height": 0,
+  "pointerSpeed": "normal",
+  "reason": "Screen sharing is off on the laptop"
+ },
+ "terminals": {
+  "enabled": false,
+  "sessions": []
+ },
+ "team": {
+  "rootId": "b1",
+  "unsaved": true,
+  "agents": [
+   {
+    "id": "lead",
+    "name": "Project lead",
+    "provider": "claude",
+    "model": "claude-fable-5-1",
+    "role": "Turns requests into a plan and splits it across teams.",
+    "parent": "",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "claude",
+    "status": null,
+    "doing": null,
+    "x": -14.0,
+    "y": 0.0
+   },
+   {
+    "id": "planner",
+    "name": "Planner",
+    "provider": "codex",
+    "model": "",
+    "role": "Challenges the plan and balances workloads.",
+    "parent": "lead",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "openai",
+    "status": null,
+    "doing": null,
+    "x": 14.0,
+    "y": 0.0
+   },
+   {
+    "id": "ui",
+    "name": "UI lead",
+    "provider": "claude",
+    "model": "opus",
+    "role": "Owns the interface.",
+    "parent": "lead",
+    "effort": "ultracode",
+    "args": "--dangerously-skip-permissions --strict-mcp-config --settings '{\"advisorModel\":\"\",\"workflowKeywordTriggerEnabled\":false,\"workflowSizeGuideline\":\"small\",\"permissions\":{\"deny\":[\"Workflow\"]}}'",
+    "routes": false,
+    "warning": "Ultracode needs Claude Code's Workflow tool, but these arguments deny it. Remove \"Workflow\" from permissions.deny in --settings.",
+    "icon": "claude",
+    "status": null,
+    "doing": null,
+    "x": -190.0,
+    "y": 150.0
+   },
+   {
+    "id": "ui-dev",
+    "name": "UI engineer",
+    "provider": "codex",
+    "model": "",
+    "role": "Implements panels and widgets.",
+    "parent": "ui",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "openai",
+    "status": null,
+    "doing": null,
+    "x": -150.0,
+    "y": 150.0
+   },
+   {
+    "id": "ui-motion",
+    "name": "Motion",
+    "provider": "claude",
+    "model": "",
+    "role": "Animations and micro-interactions.",
+    "parent": "ui",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "claude",
+    "status": null,
+    "doing": null,
+    "x": -170.0,
+    "y": 180.0
+   },
+   {
+    "id": "core",
+    "name": "Core lead",
+    "provider": "codex",
+    "model": "",
+    "role": "Owns runners, worktrees and persistence.",
+    "parent": "lead",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "openai",
+    "status": null,
+    "doing": null,
+    "x": 170.0,
+    "y": 160.0
+   },
+   {
+    "id": "core-dev",
+    "name": "Runner engineer",
+    "provider": "claude",
+    "model": "",
+    "role": "Headless CLI adapters.",
+    "parent": "core",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "claude",
+    "status": null,
+    "doing": null,
+    "x": 200.0,
+    "y": 160.0
+   },
+   {
+    "id": "qa",
+    "name": "QA lead",
+    "provider": "claude",
+    "model": "",
+    "role": "Owns the test plan and signs off on releases.",
+    "parent": "core",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "claude",
+    "status": null,
+    "doing": null,
+    "x": 170.0,
+    "y": 320.0
+   },
+   {
+    "id": "qa-dev",
+    "name": "Test engineer",
+    "provider": "codex",
+    "model": "",
+    "role": "Writes regression tests for the runners.",
+    "parent": "qa",
+    "effort": "",
+    "args": "",
+    "routes": false,
+    "warning": null,
+    "icon": "openai",
+    "status": null,
+    "doing": null,
+    "x": 200.0,
+    "y": 320.0
+   }
+  ],
+  "bubbles": [
+   {
+    "id": "b1",
+    "name": "Management",
+    "parent": "",
+    "parents": [],
+    "talk": [],
+    "lead": "lead",
+    "members": [
+     "lead",
+     "planner"
+    ],
+    "x": 0.0,
+    "y": 0.0
+   },
+   {
+    "id": "b2",
+    "name": "UI team",
+    "parent": "b1",
+    "parents": [
+     "b1"
+    ],
+    "talk": [
+     "b1"
+    ],
+    "lead": "ui",
+    "members": [
+     "ui",
+     "ui-dev",
+     "ui-motion"
+    ],
+    "x": -170.0,
+    "y": 160.0
+   },
+   {
+    "id": "b3",
+    "name": "Core team",
+    "parent": "b1",
+    "parents": [
+     "b1"
+    ],
+    "talk": [],
+    "lead": "core",
+    "members": [
+     "core",
+     "core-dev"
+    ],
+    "x": 185.0,
+    "y": 160.0
+   },
+   {
+    "id": "b4",
+    "name": "QA",
+    "parent": "b3",
+    "parents": [
+     "b3"
+    ],
+    "talk": [],
+    "lead": "qa",
+    "members": [
+     "qa",
+     "qa-dev"
+    ],
+    "x": 185.0,
+    "y": 320.0
+   }
+  ],
+  "peers": [
+   [
+    "b2",
+    "b3"
+   ],
+   [
+    "b1",
+    "b4"
+   ]
+  ]
+ },
+ "chats": [
+  {
+   "key": "bubble:b1",
+   "title": "Management",
+   "group": true,
+   "bubble": "b1",
+   "agent": null,
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:lead",
+   "title": "Project lead",
+   "group": false,
+   "bubble": "b1",
+   "agent": "lead",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:planner",
+   "title": "Planner",
+   "group": false,
+   "bubble": "b1",
+   "agent": "planner",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "bubble:b2",
+   "title": "UI team",
+   "group": true,
+   "bubble": "b2",
+   "agent": null,
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:ui",
+   "title": "UI lead",
+   "group": false,
+   "bubble": "b2",
+   "agent": "ui",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:ui-dev",
+   "title": "UI engineer",
+   "group": false,
+   "bubble": "b2",
+   "agent": "ui-dev",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:ui-motion",
+   "title": "Motion",
+   "group": false,
+   "bubble": "b2",
+   "agent": "ui-motion",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "bubble:b3",
+   "title": "Core team",
+   "group": true,
+   "bubble": "b3",
+   "agent": null,
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:core",
+   "title": "Core lead",
+   "group": false,
+   "bubble": "b3",
+   "agent": "core",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:core-dev",
+   "title": "Runner engineer",
+   "group": false,
+   "bubble": "b3",
+   "agent": "core-dev",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "bubble:b4",
+   "title": "QA",
+   "group": true,
+   "bubble": "b4",
+   "agent": null,
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:qa",
+   "title": "QA lead",
+   "group": false,
+   "bubble": "b4",
+   "agent": "qa",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  },
+  {
+   "key": "agent:qa-dev",
+   "title": "Test engineer",
+   "group": false,
+   "bubble": "b4",
+   "agent": "qa-dev",
+   "count": 0,
+   "lastSeq": -1,
+   "epoch": 0,
+   "team": null,
+   "typing": [],
+   "working": false,
+   "last": null
+  }
+ ],
+ "build": {
+  "tool": "gradle",
+  "jdk": "/usr/lib/jvm/java-26-jdk",
+  "prefix": "./gradlew",
+  "configs": [
+   {
+    "id": "build",
+    "name": "Build",
+    "command": "./gradlew build",
+    "custom": false
+   },
+   {
+    "id": "runClient",
+    "name": "Run client",
+    "command": "./gradlew runClient",
+    "custom": false
+   },
+   {
+    "id": "deploy",
+    "name": "Deploy",
+    "command": "./gradlew deploy",
+    "custom": false
+   }
+  ],
+  "running": null,
+  "last": null
+ },
+ "templates": [],
+ "changes": null
+}

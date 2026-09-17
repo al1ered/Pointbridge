@@ -40,6 +40,12 @@ abstract class LiveSession {
     /** Ends the process (its session stays resumable). */
     abstract void close();
 
+    /**
+     * The CLI still owes the turn that just ended work of its own (a workflow running, or the turn it starts after one): its
+     * output would land on whoever talks to it next, so it is closed instead of kept for the next turn.
+     */
+    boolean owes() { return false; }
+
     // ── Codex: codex app-server (JSON-RPC over stdio) ─────────────────────
 
     /**
@@ -208,7 +214,10 @@ abstract class LiveSession {
 
         private static void started(Current c, Map<String, Object> item) {
             switch (Json.strOr(item, "", "type")) {
-                case "commandExecution" -> c.listener.doing("Running " + CliAgent.clip(CliAgent.oneLine(CliAgent.stripShell(Json.str(item, "command")), 200), 60));
+                case "commandExecution" -> {
+                    HelpDesk.Label ask = HelpDesk.stepFor(CliAgent.stripShell(Json.str(item, "command")));
+                    c.listener.doing(ask != null ? ask.doing() : "Running " + CliAgent.clip(CliAgent.oneLine(CliAgent.stripShell(Json.str(item, "command")), 200), 60));
+                }
                 case "fileChange" -> c.listener.doing("Editing " + CliAgent.display(c.dir, Json.str(item, "changes", 0, "path")));
                 case "reasoning" -> c.listener.doing("Thinking");
                 case "agentMessage" -> c.listener.doing("Writing");
@@ -234,7 +243,9 @@ abstract class LiveSession {
                     String full = CliAgent.stripShell(Json.str(item, "command")), command = CliAgent.oneLine(full, 240);
                     Double exit = Json.num(item, "exitCode");
                     String call = Json.str(item, "id");
-                    l.step("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null, CliAgent.fuller(command, full), call);
+                    HelpDesk.Label ask = HelpDesk.stepFor(full);
+                    if (ask != null) l.step("ask", ask.title(), null, full, call);
+                    else l.step("command", command + (exit != null && exit != 0 ? " (exit " + exit.longValue() + ")" : ""), null, CliAgent.fuller(command, full), call);
                     l.result(call, Json.str(item, "aggregatedOutput"), exit == null ? null : exit.intValue(), false);
                 }
                 case "fileChange" -> {
@@ -475,13 +486,25 @@ abstract class LiveSession {
      * step; {@code --replay-user-messages} echoes each message when the model takes it, which tells a turn that ended before
      * a late message was read (Claude then runs another turn for it, and the reply is both parts) from one that read them all.
      * Interrupting sends the {@code interrupt} control request: the turn ends with "[Request interrupted by user]" and the
-     * process waits for the next message. Background tasks are off, so nothing starts a turn nobody asked for.
+     * process waits for the next message. Background Bash/Agent tasks are off; a workflow keeps the turn open until it and the
+     * answer after it are done.
+     *
+     * <p>Workflows: Claude Code answers {@code result} as soon as the model stops talking, while a workflow it started runs on
+     * ({@code background_tasks_changed} lists it), and when a workflow completes or fails it starts a turn of its own
+     * ({@code task_notification}, then {@code system/init}) to answer with the result. The turn stays open until no top-level
+     * task runs, every such follow-up turn has answered and every delivered message has been answered; replies given before
+     * then go to {@link AgentBackend.Listener#interim} at once, and the turn returns the answers given after the last task
+     * ended.
      */
     static final class Claude extends LiveSession {
         /** How long a turn that ended with a message still unread waits for the turn Claude starts for it. */
         static long lateMessageMillis = 5_000;
         /** How long an interrupt may take before the process is killed (the session stays resumable). */
         static long interruptMillis = 6_000;
+        /** How long a turn waits for the turn Claude Code starts by itself after a workflow completed or failed. */
+        static long noticeMillis = 10_000;
+        /** The runaway guard for one turn's output (tests lower it); workflow progress lines don't count. */
+        static long outputCap = CliAgent.OUTPUT_CAP;
 
         private final Process process;
         private final Writer stdin;
@@ -491,15 +514,30 @@ abstract class LiveSession {
         /** The turn in progress, or null. Guarded by {@link #lock}. */
         private Current current;
         private volatile int exitCode;
+        /** The last turn ended while a workflow ran or a follow-up turn was still owed: this process can't take another turn. */
+        private volatile boolean owes;
+
+        /** A result's text, and whether nothing ran or was about to answer when it came (it then belongs to the final reply). */
+        private record Reply(String text, boolean settled) {}
 
         private static final class Current {
             final CliAgent.ClaudeStream stream;
             final AgentBackend.Listener listener;
-            /** Replies of the results so far (one per Claude turn: a late message gets its own). */
-            final List<String> replies = new ArrayList<>();
+            /** Replies of the results so far (one per Claude turn: a late message, or a workflow's follow-up, gets its own). */
+            final List<Reply> replies = new ArrayList<>();
+            /** Top-level background tasks (workflows) still running: task id → description. */
+            final Map<String, String> tasks = new LinkedHashMap<>();
             int written, replayed;
             boolean replaySeen, interrupting, finished, overflow, ended;
+            /** A model turn is in progress: set by writing a message, by each system/init and by replays; cleared by result. */
+            boolean modelBusy = true;
+            /** A completed or failed task_notification whose follow-up turn (system/init) hasn't come yet. */
+            boolean pendingNotice;
+            /** The task list just went empty and its notification hasn't come yet: a result in between isn't the final answer. */
+            boolean justEmptied;
             long total, interruptAt, waitingSince;
+            /** When nothing ran any more with a notice pending and the model idle: waiting for Claude Code's own follow-up turn (0: not waiting). */
+            long settledAt;
 
             Current(CliAgent.ClaudeStream stream, AgentBackend.Listener listener) {
                 this.stream = stream;
@@ -525,9 +563,15 @@ abstract class LiveSession {
 
         @Override boolean alive() { return process.isAlive(); }
 
+        /**
+         * A turn is in progress, including one that waits for its workflows. This must stay true while it waits: running
+         * turns are never closed for being idle or replaced ({@link CliAgent}), and closing the process would kill them.
+         */
         @Override boolean running() {
             synchronized (lock) { return current != null && !current.finished; }
         }
+
+        @Override boolean owes() { return owes; }
 
         private void read() {
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -549,41 +593,128 @@ abstract class LiveSession {
         private void line(String raw) {
             Map<String, Object> event = Json.object(raw);
             String type = event == null ? "" : Json.strOr(event, "", "type");
-            if ("system".equals(type) && "init".equals(Json.str(event, "subtype"))) {
+            String subtype = "system".equals(type) ? Json.strOr(event, "", "subtype") : "";
+            if ("init".equals(subtype)) {
                 String id = Json.str(event, "session_id");
                 if (id != null) sessionId = id;
             }
             Current c;
             synchronized (lock) { c = current; }
-            // Between turns nobody listens; background work is off, so Claude has nothing to say then.
+            // Between turns nobody listens: a turn stays open while its workflows run, so nothing arrives then.
             if (c == null) return;
-            c.total += raw.length() + 1;
-            if (c.total > CliAgent.OUTPUT_CAP) {
-                synchronized (lock) { c.overflow = true; }
-                CliAgent.terminate(process);
-                return;
+            // A workflow's progress repeats its whole state several times a second: it counts toward neither the cap nor the
+            // raw output, which gets a short line about it now and then instead.
+            boolean progress = "task_progress".equals(subtype);
+            if (!progress) {
+                c.total += raw.length() + 1;
+                if (c.total > outputCap) {
+                    synchronized (lock) { c.overflow = true; }
+                    CliAgent.terminate(process);
+                    return;
+                }
+                c.listener.output((raw.length() > 4000 ? raw.substring(0, 4000) + " …" : raw) + "\n");
             }
-            c.listener.output((raw.length() > 4000 ? raw.substring(0, 4000) + " …" : raw) + "\n");
             if ("user".equals(type) && Json.bool(event, "isReplay")) {
                 // The echo of a message we wrote: the model has it now. It isn't a step.
-                synchronized (lock) { c.replaySeen = true; c.replayed++; c.waitingSince = 0; }
+                synchronized (lock) { c.replaySeen = true; c.replayed++; c.waitingSince = 0; c.modelBusy = true; }
                 return;
             }
-            if ("system".equals(type) && "init".equals(Json.str(event, "subtype"))) {
-                synchronized (lock) { c.waitingSince = 0; }
+            if ("init".equals(subtype)) {
+                synchronized (lock) { c.waitingSince = 0; c.modelBusy = true; c.pendingNotice = false; c.justEmptied = false; c.settledAt = 0; }
             }
             c.stream.line(raw, c.listener);
+            String taskId = Json.str(event, "task_id");
+            switch (subtype) {
+                case "task_progress" -> {
+                    String condensed = taskId == null ? null : c.stream.condensed(taskId);
+                    if (condensed != null) c.listener.output(condensed + "\n");
+                    return;
+                }
+                case "background_tasks_changed" -> {
+                    synchronized (lock) {
+                        boolean had = !c.tasks.isEmpty();
+                        c.tasks.clear();
+                        for (Object task : Json.list(event, "tasks")) {
+                            String id = Json.str(task, "task_id");
+                            if (id != null) c.tasks.put(id, Json.strOr(task, "", "description"));
+                        }
+                        // The task's own notification follows this: until it comes, a result is no more final than one given
+                        // with the task still listed (it may be the "launched …" line, with the real answer still to come).
+                        if (had && c.tasks.isEmpty()) c.justEmptied = true;
+                        settle(c, false);
+                    }
+                    return;
+                }
+                case "task_started" -> {
+                    // A workflow agent's own shell commands are its business, not tasks of this turn.
+                    if (taskId != null && !Json.bool(event, "owned_by_subagent"))
+                        synchronized (lock) { c.tasks.put(taskId, Json.strOr(event, "", "description")); }
+                    return;
+                }
+                case "task_notification" -> {
+                    String status = Json.strOr(event, "", "status");
+                    synchronized (lock) {
+                        if (taskId != null) c.tasks.remove(taskId);
+                        c.justEmptied = false;
+                        // Claude Code starts a turn of its own to answer a completed or failed task (not a stopped one).
+                        if (status.equals("completed") || status.equals("failed")) c.pendingNotice = true;
+                        settle(c, true);
+                    }
+                    return;
+                }
+                default -> { }
+            }
             if (!"result".equals(type)) return;
             String text = Json.str(event, "result");
+            String interim = null;
             synchronized (lock) {
-                if (!Json.bool(event, "is_error") && text != null && !text.isBlank()) c.replies.add(text.strip());
-                // A message delivered too late for this Claude turn gets one of its own right after: wait for it.
-                if (!c.interrupting && c.replaySeen && c.replayed < c.written) {
-                    c.waitingSince = System.currentTimeMillis();
+                c.modelBusy = false;
+                boolean settled = c.tasks.isEmpty() && !c.pendingNotice && !c.justEmptied;
+                if (!Json.bool(event, "is_error") && text != null && !text.isBlank()) {
+                    c.replies.add(new Reply(text.strip(), settled));
+                    if (!settled) interim = text.strip();
+                }
+                long now = System.currentTimeMillis();
+                if (c.interrupting) {
+                    // An interrupt stops the workflows too; their stopped notices may come after the result.
+                    if (c.tasks.isEmpty()) { c.finished = true; lock.notifyAll(); }
+                } else if (!c.tasks.isEmpty()) {
+                    // A workflow still runs: the turn waits for it (and the turn Claude Code starts when it ends). This comes
+                    // before the late-message wait on purpose: that wait has a 5-second fuse, and ending a turn whose workflow
+                    // still runs would let the idle closer kill the workflow and return "launched …" as the turn's answer.
+                } else if (c.pendingNotice || c.justEmptied) {
+                    c.settledAt = now;
+                } else if (c.replaySeen && c.replayed < c.written) {
+                    // A message delivered too late for this Claude turn gets one of its own right after: wait for it.
+                    c.waitingSince = now;
                 } else {
                     c.finished = true;
                     lock.notifyAll();
                 }
+            }
+            if (interim != null) c.listener.interim(interim);
+        }
+
+        /**
+         * The model is idle and no task runs (holds {@link #lock}): an interrupt stopped them, which gives no result, so the
+         * turn ends; a completed or failed one gets Claude Code's follow-up turn, which the turn waits for (up to
+         * {@link #noticeMillis}). A task's own notice ({@code notice}) that needs no follow-up (one stopped from elsewhere)
+         * ends the turn with what it has; the task list emptying alone doesn't, since the notice follows it.
+         */
+        private void settle(Current c, boolean notice) {
+            if (c.modelBusy || !c.tasks.isEmpty() || c.finished) return;
+            if (c.interrupting) {
+                c.finished = true;
+                lock.notifyAll();
+            } else if (c.pendingNotice) {
+                if (c.settledAt == 0) c.settledAt = System.currentTimeMillis();
+            } else if (notice && c.waitingSince == 0) {
+                c.finished = true;
+                lock.notifyAll();
+            } else if (c.settledAt == 0 && c.waitingSince == 0 && !c.replies.isEmpty()) {
+                // Everything has gone quiet after an answer with no notice to wait for (a task that left the list without one):
+                // no other timer is armed here, so borrow the notice's, or the turn would hold its slots for ever.
+                c.settledAt = System.currentTimeMillis();
             }
         }
 
@@ -635,9 +766,19 @@ abstract class LiveSession {
                         long now = System.currentTimeMillis();
                         if (cancel.cancelled()) break;
                         if (now > deadline) { timedOut = true; break; }
-                        if (c.waitingSince > 0 && now - c.waitingSince > lateMessageMillis) c.finished = true;
+                        // The late message's turn never came. A workflow or a notice waiting for its follow-up turn keeps the
+                        // turn open anyway: ending it here would kill the workflow with the process.
+                        if (c.waitingSince > 0 && now - c.waitingSince > lateMessageMillis
+                                && c.tasks.isEmpty() && !c.pendingNotice && !c.justEmptied && c.settledAt == 0) c.finished = true;
+                        // A workflow's follow-up turn that never comes ends the turn with what it has.
+                        if (c.settledAt > 0 && now - c.settledAt > noticeMillis) c.finished = true;
                         if (c.interruptAt > 0 && now - c.interruptAt > interruptMillis) { c.interruptAt = 0; CliAgent.terminate(process); }
                     }
+                    // Anything still running (or a follow-up turn still to come) would answer into the next turn: say so, so
+                    // this process is closed rather than reused, which also stops an abandoned workflow burning tokens.
+                    // justEmptied isn't one of these: it either becomes a notice (counted above) or belongs to an interrupt,
+                    // which the CLI owes nothing for.
+                    owes = !c.tasks.isEmpty() || c.pendingNotice || c.settledAt > 0;
                     c.finished = true;
                     if (current == c) current = null;
                 }
@@ -652,8 +793,12 @@ abstract class LiveSession {
             if (cancel.cancelled()) throw new AgentBackend.Stopped();
             if (sessionId != null) listener.session(sessionId);
             if (c.interrupting) throw new AgentBackend.Interrupted();
-            if (c.overflow) throw new IOException("Output exceeded " + CliAgent.OUTPUT_CAP / 1_000_000 + " MB; the turn was stopped.");
-            if (!c.replies.isEmpty()) return String.join("\n\n", c.replies);
+            if (c.overflow) throw new IOException("Output exceeded " + outputCap / 1_000_000 + " MB; the turn was stopped.");
+            // The answers given once nothing ran any more; a turn that never settled keeps its last answer.
+            List<String> settled = new ArrayList<>();
+            for (Reply reply : c.replies) if (reply.settled()) settled.add(reply.text());
+            if (!settled.isEmpty()) return String.join("\n\n", settled);
+            if (!c.replies.isEmpty()) return c.replies.getLast().text();
             if (c.ended) {
                 // The process ended mid-turn: its output and stderr say why (a session that can't be resumed, a limit, a crash).
                 try {
@@ -673,6 +818,8 @@ abstract class LiveSession {
                 if (c == null || c.finished || c.interrupting || !process.isAlive()) return false;
                 if (!write(user(text))) return false;
                 c.written++;
+                // The model takes it up now: an interrupt before its replay isn't one of an idle model.
+                c.modelBusy = true;
                 return true;
             }
         }

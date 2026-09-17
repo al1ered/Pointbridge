@@ -118,6 +118,8 @@ final class LivePanel {
             case "message" -> "Note";
             case "think" -> "Think";
             case "task" -> "Job";
+            case "workflow" -> "Flow";
+            case "ask" -> "Ask";
             case "report" -> "Report";
             case "handoff" -> "Handoff";
             case "error" -> "Error";
@@ -125,7 +127,7 @@ final class LivePanel {
         };
     }
 
-    private static final String[] KIND_TAGS = {"Read", "Edit", "Run", "Search", "Note", "Think", "Job", "Report", "Handoff", "Error"};
+    private static final String[] KIND_TAGS = {"Read", "Edit", "Run", "Search", "Note", "Think", "Job", "Flow", "Ask", "Report", "Handoff", "Error"};
 
     static String kindLabel(String kind) {
         return switch (kind == null ? "" : kind) {
@@ -136,6 +138,8 @@ final class LivePanel {
             case "message" -> "Message";
             case "think" -> "Thinking";
             case "task" -> "Task";
+            case "workflow" -> "Workflow";
+            case "ask" -> "Question";
             case "report" -> "Report";
             case "handoff" -> "Handoff";
             case "error" -> "Error";

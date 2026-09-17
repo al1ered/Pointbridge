@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -122,6 +123,45 @@ final class Providers {
                 if (p != null && p.isAlive()) p.destroyForcibly();
             }
         });
+    }
+
+    /**
+     * A sentence the agent editor shows under Effort when the settings can't work as chosen, or null: ultracode needs Claude
+     * Code's Workflow tool (extra arguments that deny it make the agent say it can't run workflows), and Haiku has no
+     * ultracode. Unreadable arguments give null (the editor reports those itself).
+     */
+    static String effortWarning(String provider, String model, String effort, String args) {
+        if (!"claude".equals(provider) || !"ultracode".equals(effort == null ? "" : effort.strip())) return null;
+        List<String> words;
+        try {
+            words = CliAgent.splitArgs(args);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (deniesWorkflow(words))
+            return "Ultracode needs Claude Code's Workflow tool, but these arguments deny it. Remove \"Workflow\" from permissions.deny in --settings.";
+        if (model != null && model.toLowerCase(Locale.ROOT).contains("haiku")) return "Haiku can't run ultracode; Claude Code falls back to its normal effort.";
+        return null;
+    }
+
+    /** Whether split extra arguments deny the Workflow tool: in --settings JSON's permissions.deny, or in --disallowedTools. */
+    static boolean deniesWorkflow(List<String> words) {
+        for (int i = 0; i < words.size(); i++) {
+            String w = words.get(i);
+            String settings = w.equals("--settings") && i + 1 < words.size() ? words.get(i + 1) : w.startsWith("--settings=") ? w.substring(11) : null;
+            if (settings != null && settings.strip().startsWith("{")) {
+                Map<String, Object> parsed = Json.object(settings.strip());
+                for (Object rule : Json.list(parsed, "permissions", "deny"))
+                    if (rule instanceof String r && (r.strip().equals("Workflow") || r.strip().startsWith("Workflow("))) return true;
+            }
+            if (w.equals("--disallowedTools") || w.equals("--disallowed-tools")) {
+                for (int j = i + 1; j < words.size() && !words.get(j).startsWith("-"); j++)
+                    for (String tool : words.get(j).split("[,\\s]+")) if (tool.equals("Workflow") || tool.startsWith("Workflow(")) return true;
+            } else if (w.startsWith("--disallowedTools=") || w.startsWith("--disallowed-tools=")) {
+                for (String tool : w.substring(w.indexOf('=') + 1).split("[,\\s]+")) if (tool.equals("Workflow") || tool.startsWith("Workflow(")) return true;
+            }
+        }
+        return false;
     }
 
     static Provider byId(String id) {

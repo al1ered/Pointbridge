@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -61,6 +62,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.ColorFilter
 import dev.pointbridge.remote.R
 import dev.pointbridge.remote.net.Snapshot
+import dev.pointbridge.remote.net.Team
 import dev.pointbridge.remote.ui.Dialog
 import dev.pointbridge.remote.ui.Nav
 import dev.pointbridge.remote.ui.common.Icon
@@ -91,6 +93,7 @@ fun NodesScreen(nav: Nav) {
     controller.palette = pal
     val snapshot by nav.remote.snapshot.collectAsState()
     LaunchedEffect(snapshot) { snapshot?.let(controller::onSnapshot) }
+    LaunchedEffect(controller) { nav.remote.askEnded.collect { controller.onAskEnded(it) } }
     val statusTop = with(density) { WindowInsets.statusBars.getTop(this).toDp().value }
     controller.topChrome = statusTop + 64f
     controller.bottomChrome = 84f
@@ -159,6 +162,7 @@ private suspend fun PointerInputScope.gestures(c: CanvasController, nav: Nav, vi
         if (c.menu == null) {
             c.pressedAgent = c.hitAgent(sx, sy)
             c.pressedBubble = if (c.pressedAgent == null) c.hitBubble(sx, sy) else null
+            c.pressedLink = if (c.pressedAgent == null && c.pressedBubble == null) c.hitLink(sx, sy) else null
             c.wake()
         }
         val tracker = VelocityTracker()
@@ -218,6 +222,7 @@ private suspend fun PointerInputScope.gestures(c: CanvasController, nav: Nav, vi
                 }
                 c.pressedAgent = null
                 c.pressedBubble = null
+                c.pressedLink = null
                 c.wake()
                 break
             }
@@ -228,7 +233,7 @@ private suspend fun PointerInputScope.gestures(c: CanvasController, nav: Nav, vi
                 lastX = cx; lastY = cy; lastSpan = span; lastCount = pressed.size
                 if (pressed.size > 1 && (mode == Gesture.PENDING || mode == Gesture.PAN)) {
                     mode = Gesture.PINCH
-                    c.pressedAgent = null; c.pressedBubble = null
+                    c.pressedAgent = null; c.pressedBubble = null; c.pressedLink = null
                 }
             }
             when (mode) {
@@ -237,7 +242,7 @@ private suspend fun PointerInputScope.gestures(c: CanvasController, nav: Nav, vi
                     else if (onMenu) mode = Gesture.DONE
                     else {
                         mode = Gesture.PAN
-                        c.pressedAgent = null; c.pressedBubble = null
+                        c.pressedAgent = null; c.pressedBubble = null; c.pressedLink = null
                         lastX = cx; lastY = cy
                     }
                 }
@@ -276,6 +281,12 @@ private fun tap(c: CanvasController, nav: Nav, x: Float, y: Float, twice: Boolea
         c.openMenu(bubbleMenu(nav, c, snap, bubble))
         return
     }
+    val link = c.hitLink(x, y)
+    if (link != null) {
+        c.selection.clear()
+        c.openMenu(linkMenu(nav, snap, link, x, y))
+        return
+    }
     c.selection.clear()
     if (twice) c.fit(true)
 }
@@ -302,6 +313,12 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
             toggle = lead, enabled = home.members.size > 1,
             onToggle = { on -> nav.run("/v1/agent/lead", JSONObject().put("id", id).put("lead", on)) },
         ) {}
+        items += MenuItem(R.drawable.ic_network, "Connections…") { nav.dialog = Dialog.Connections(home.id) }
+    }
+    // Questions from other bubbles this agent is answering now (REMOTE.md, Asking for help).
+    for (ask in snap.asks.filter { it.by == id }) {
+        val asker = team.agent(ask.from)?.name ?: "a teammate"
+        items += MenuItem(R.drawable.ic_square, "Stop answering $asker") { nav.run("/v1/ask/stop", JSONObject().put("id", ask.id), quiet = true) }
     }
     if (home != null && home.members.size > 1) {
         items += MenuItem(R.drawable.ic_ungroup, "Move to new bubble") {
@@ -332,9 +349,9 @@ private fun bubbleMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String
     items += MenuItem(R.drawable.ic_message_square, "Open group chat") { nav.openChat("bubble:$id") }
     items += MenuItem(R.drawable.ic_user_plus, "Add agent to bubble") { nav.dialog = Dialog.AddAgent(id) }
     items += MenuItem(R.drawable.ic_pencil, "Rename") { nav.dialog = Dialog.RenameBubble(id) }
+    items += MenuItem(0, "", action = null)
+    items += MenuItem(R.drawable.ic_network, "Connections…") { nav.dialog = Dialog.Connections(id) }
     if (main?.id != id) {
-        items += MenuItem(0, "", action = null)
-        items += MenuItem(R.drawable.ic_network, "Controlled by…") { nav.dialog = Dialog.ChooseParent(id) }
         items += MenuItem(R.drawable.ic_crown, "Make main bubble") { nav.run("/v1/bubble/main", JSONObject().put("id", id)) }
         if (b.parents.isNotEmpty())
             items += MenuItem(R.drawable.ic_ungroup, if (b.parents.size > 1) "Detach from all controllers" else "Detach from controller") {
@@ -344,6 +361,61 @@ private fun bubbleMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String
     val n = b.members.size
     val subtitle = "$n " + (if (n == 1) "agent" else "agents") + if (main?.id == id) "  Main bubble" else ""
     return Menu(id, 0f, 0f, b.name, subtitle, items, null)
+}
+
+/** A connection's menu (CanvasView's link menu): switch its mode, reverse it or remove it. */
+private fun linkMenu(nav: Nav, snap: Snapshot, link: Team.Connection, x: Float, y: Float): Menu {
+    val team = snap.team
+    val a = team.bubble(link.a)
+    val b = team.bubble(link.b)
+    val an = a?.name ?: "?"
+    val bn = b?.name ?: "?"
+    fun set(from: String, to: String, mode: Team.LinkMode?) = nav.run(
+        "/v1/bubble/link",
+        JSONObject().put("a", from).put("b", to).put("mode", mode?.wire ?: JSONObject.NULL),
+    )
+    // Directions are checked with this connection taken away, as the PC replaces it.
+    val apart = team.without(link.a, link.b)
+    fun refused(child: String, controller: String): String? = apart.whyNotParent(child, controller)
+    val items = ArrayList<MenuItem>()
+    if (link.mode.controls) {
+        items += MenuItem(R.drawable.ic_network, "Hierarchy", toggle = link.mode == Team.LinkMode.HIERARCHY, radio = true,
+            onToggle = { set(link.a, link.b, Team.LinkMode.HIERARCHY) }) {}
+        items += MenuItem(R.drawable.ic_messages_square, "Hierarchy + communication", toggle = link.mode == Team.LinkMode.BOTH, radio = true,
+            onToggle = { set(link.a, link.b, Team.LinkMode.BOTH) }) {}
+        items += MenuItem(R.drawable.ic_message_square, "Communication only", toggle = false, radio = true,
+            onToggle = { set(link.a, link.b, Team.LinkMode.TALK) }) {}
+        items += MenuItem(0, "", action = null)
+        val why = refused(link.a, link.b)
+        items += MenuItem(R.drawable.ic_arrow_up_down, "Reverse: “$bn” controls “$an”", enabled = why == null) {
+            if (why != null) nav.toast(why, dev.pointbridge.remote.ui.ToastKind.WARN) else set(link.b, link.a, link.mode)
+        }
+    } else {
+        items += MenuItem(R.drawable.ic_message_square, "Communication only", toggle = true, radio = true, onToggle = {}) {}
+        val aControls = refused(link.b, link.a)
+        items += MenuItem(R.drawable.ic_network, "“$an” controls “$bn” (keeps communication)", enabled = aControls == null) {
+            if (aControls != null) nav.toast(aControls, dev.pointbridge.remote.ui.ToastKind.WARN) else set(link.a, link.b, Team.LinkMode.BOTH)
+        }
+        val bControls = refused(link.a, link.b)
+        items += MenuItem(R.drawable.ic_network, "“$bn” controls “$an” (keeps communication)", enabled = bControls == null) {
+            if (bControls != null) nav.toast(bControls, dev.pointbridge.remote.ui.ToastKind.WARN) else set(link.b, link.a, Team.LinkMode.BOTH)
+        }
+    }
+    items += MenuItem(0, "", action = null)
+    items += MenuItem(R.drawable.ic_trash_2, "Remove connection", danger = true) { set(link.a, link.b, null) }
+    val asks = snap.asks.filter { link.joins(it.fromBubble, it.toBubble) }
+    if (asks.isNotEmpty()) {
+        items += MenuItem(0, "", action = null)
+        val now = System.currentTimeMillis()
+        for (ask in asks) {
+            val from = team.agent(ask.from)?.name ?: ask.from
+            val by = team.agent(ask.by)?.name ?: ask.by
+            val secs = ((now - ask.startedAt) / 1000).coerceAtLeast(0)
+            items += MenuItem(R.drawable.ic_messages_square, "$from asking $by · " + dev.pointbridge.remote.net.Processes.duration(secs), enabled = false, info = true) {}
+        }
+    }
+    val title = if (link.mode.controls) "$an → $bn" else "$an ↔ $bn"
+    return Menu(null, x, y, title, link.mode.label, items, null, gap = 14f, link = link, width = 330f)
 }
 
 private fun canvasMenu(nav: Nav, c: CanvasController, x: Float, y: Float): Menu {
@@ -532,32 +604,42 @@ private fun MenuBody(c: CanvasController, m: Menu, glass: Boolean, live: Boolean
 @Composable
 private fun MenuRow(c: CanvasController, item: MenuItem, glass: Boolean, live: Boolean, p: Palette) {
     if (item.toggle != null) {
-        ToggleRow(item, glass, live, p)
+        ToggleRow(c, item, glass, live, p)
         return
     }
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val plate = when {
-        !pressed -> Color.Transparent
+        !pressed || item.info -> Color.Transparent
         glass -> (if (item.danger) p.red else Color.White).copy(alpha = if (item.danger) .16f else .09f)
         else -> if (item.danger) p.dangerPlate else p.c(0xff2a2a2a)
     }
     val colour = if (item.danger) (if (pressed) p.dangerText else p.red) else if (pressed) p.text else p.c(0xffd6d6d6)
     Row(
         Modifier.fillMaxWidth().height(K.ITEM.dp).padding(horizontal = K.MENU_PAD.dp).clip(RoundedCornerShape(8.dp)).background(plate)
-            .then(if (live) Modifier.clickable(source, null) { c.closeMenu(); item.action?.invoke() } else Modifier)
+            .then(
+                when {
+                    !live || item.info -> Modifier
+                    // A disabled row stays open and says why (its action shows the reason).
+                    !item.enabled -> Modifier.clickable(source, null) { item.action?.invoke() }
+                    else -> Modifier.clickable(source, null) { c.closeMenu(); item.action?.invoke() }
+                },
+            )
+            .graphicsLayer { alpha = if (item.enabled || item.info) 1f else .45f }
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(item.icon, if (item.danger) colour else if (pressed) p.text else p.text2, 19.dp)
+        Icon(item.icon, if (item.danger) colour else if (pressed) p.text else if (item.info) p.text3 else p.text2, 19.dp)
         Spacer(Modifier.width(13.dp))
-        Txt(item.label, Size.body, colour)
+        // Long labels (a link menu's “A” controls “B” (keeps communication)) take a second, smaller line rather than a cut.
+        val long = item.label.length > 32
+        Txt(item.label, if (item.info || long) Size.secondary else Size.body, if (item.info) p.text3 else colour, maxLines = if (long) 2 else 1, lineHeight = if (long) 16.sp else androidx.compose.ui.unit.TextUnit.Unspecified)
     }
 }
 
 /** A menu row with a switch; it stays open so the switch can be seen flipping. */
 @Composable
-private fun ToggleRow(item: MenuItem, glass: Boolean, live: Boolean, p: Palette) {
+private fun ToggleRow(c: CanvasController, item: MenuItem, glass: Boolean, live: Boolean, p: Palette) {
     var on by remember(item) { androidx.compose.runtime.mutableStateOf(item.toggle == true) }
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
@@ -565,7 +647,14 @@ private fun ToggleRow(item: MenuItem, glass: Boolean, live: Boolean, p: Palette)
     val plate = if (pressed && item.enabled) (if (glass) Color.White.copy(alpha = .09f) else p.c(0xff2a2a2a)) else Color.Transparent
     Row(
         Modifier.fillMaxWidth().height(K.ITEM.dp).padding(horizontal = K.MENU_PAD.dp).clip(RoundedCornerShape(8.dp)).background(plate)
-            .then(if (live && item.enabled) Modifier.clickable(source, null) { on = !on; item.onToggle?.invoke(on) } else Modifier)
+            .then(
+                when {
+                    !live || !item.enabled -> Modifier
+                    // One of several choices: picking another one applies it and closes the menu; the chosen one stays put.
+                    item.radio -> Modifier.clickable(source, null) { if (!on) { on = true; c.closeMenu(); item.onToggle?.invoke(true) } }
+                    else -> Modifier.clickable(source, null) { on = !on; item.onToggle?.invoke(on) }
+                },
+            )
             .graphicsLayer { alpha = if (item.enabled) 1f else .45f }
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,

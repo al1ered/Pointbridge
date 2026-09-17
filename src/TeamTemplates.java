@@ -23,10 +23,23 @@ final class TeamTemplates {
         Agent(String key, String name, String provider, String model, String effort, String role, String args, float x, float y) { this(key, name, provider, model, effort, role, args, x, y, false); }
     }
 
-    /** A bubble: members and controllers are keys within the template. */
-    record Bubble(String key, String name, List<String> members, List<String> parents, boolean main, float x, float y) {}
+    /** A bubble: members and controllers are keys within the template; {@code talk} the controllers it also communicates with. */
+    record Bubble(String key, String name, List<String> members, List<String> parents, boolean main, float x, float y, List<String> talk) {
+        Bubble {
+            talk = talk == null ? List.of() : List.copyOf(talk);
+        }
 
-    record Template(String id, String name, long created, String project, List<Agent> agents, List<Bubble> bubbles) {}
+        Bubble(String key, String name, List<String> members, List<String> parents, boolean main, float x, float y) { this(key, name, members, parents, main, x, y, List.of()); }
+    }
+
+    /** {@code peers}: communication-only connections as pairs of bubble keys. */
+    record Template(String id, String name, long created, String project, List<Agent> agents, List<Bubble> bubbles, List<List<String>> peers) {
+        Template {
+            peers = peers == null ? List.of() : peers.stream().map(List::copyOf).toList();
+        }
+
+        Template(String id, String name, long created, String project, List<Agent> agents, List<Bubble> bubbles) { this(id, name, created, project, agents, bubbles, List.of()); }
+    }
 
     /** What applying produced, for the toast and the canvas. */
     record Applied(List<Team.Agent> agents, List<String> agentIds, List<String> bubbleIds, String mainBubble) {}
@@ -119,7 +132,7 @@ final class TeamTemplates {
     synchronized Template rename(String id, String name) throws IOException {
         Template t = byId(id);
         if (t == null) throw new IOException("That template no longer exists.");
-        return write(new Template(t.id(), name.strip(), t.created(), t.project(), t.agents(), t.bubbles()));
+        return write(new Template(t.id(), name.strip(), t.created(), t.project(), t.agents(), t.bubbles(), t.peers()));
     }
 
     synchronized void delete(String id) throws IOException {
@@ -180,13 +193,25 @@ final class TeamTemplates {
             List<String> members = new ArrayList<>();
             for (String m : b.members) if (keys.containsKey(m)) members.add(keys.get(m));
             if (members.isEmpty()) continue;
-            List<String> parents = new ArrayList<>();
-            for (String p : b.parents) if (bubbleKeys.containsKey(p)) parents.add(bubbleKeys.get(p));
+            List<String> parents = new ArrayList<>(), talk = new ArrayList<>();
+            for (String p : b.parents) if (bubbleKeys.containsKey(p)) {
+                parents.add(bubbleKeys.get(p));
+                if (b.talk.contains(p)) talk.add(bubbleKeys.get(p));
+            }
             Point2D.Float anchor = layout.anchor(b);
             outBubbles.add(new Bubble(bubbleKeys.get(b.id), generic.apply(b.name), members, b == root ? List.of() : parents, b == root,
-                    round(anchor.x - cx), round(anchor.y - cy)));
+                    round(anchor.x - cx), round(anchor.y - cy), b == root ? List.of() : talk));
         }
-        return new Template(id, name.strip(), created, project, outAgents, outBubbles);
+        Set<String> kept = new HashSet<>();
+        for (Bubble b : outBubbles) kept.add(b.key());
+        List<List<String>> peers = new ArrayList<>();
+        for (String pair : layout.peers) {
+            int bar = pair.indexOf('|');
+            if (bar <= 0) continue;
+            String x = bubbleKeys.get(pair.substring(0, bar)), y = bubbleKeys.get(pair.substring(bar + 1));
+            if (x != null && y != null && kept.contains(x) && kept.contains(y)) peers.add(List.of(x, y));
+        }
+        return new Template(id, name.strip(), created, project, outAgents, outBubbles, peers);
     }
 
     private static float round(float v) { return Math.round(v * 10) / 10f; }
@@ -267,6 +292,7 @@ final class TeamTemplates {
             if (mode == Mode.ADD) name = AgentClipboard.uniqueName(name, takenBubbles);
             BubbleLayout.Bubble created = new BubbleLayout.Bubble(id, name, members);
             for (String p : b.parents()) if (bubbleIds.containsKey(p) && !p.equals(b.key())) created.parents.add(bubbleIds.get(p));
+            for (String p : b.talk()) if (bubbleIds.containsKey(p) && !p.equals(b.key())) created.talk.add(bubbleIds.get(p));
             created.x = ox + b.x();
             created.y = oy + b.y();
             into.bubbles.add(created);
@@ -296,6 +322,11 @@ final class TeamTemplates {
         // Keep the graph a DAG under one main bubble: the template's main bubble has no controllers of its own.
         BubbleLayout.Bubble mainBubble = into.byId(templateMain);
         mainBubble.parents.clear();
+        mainBubble.talk.clear(); // under the current main bubble (ADD) it hangs by hierarchy only
+        for (List<String> pair : t.peers()) {
+            String x = pair.size() == 2 ? bubbleIds.get(pair.get(0)) : null, y = pair.size() == 2 ? bubbleIds.get(pair.get(1)) : null;
+            if (x != null && y != null && !x.equals(y) && newBubbles.contains(x) && newBubbles.contains(y)) into.peers.add(BubbleLayout.pair(x, y));
+        }
         if (mode == Mode.REPLACE || previousRoot == null) into.rootId = templateMain;
         else {
             mainBubble.parents.add(previousRoot);
@@ -320,10 +351,12 @@ final class TeamTemplates {
         for (BubbleLayout.Bubble b : source.bubbles) {
             BubbleLayout.Bubble c = new BubbleLayout.Bubble(b.id, b.name, b.members);
             c.parents.addAll(b.parents);
+            c.talk.addAll(b.talk);
             c.x = b.x;
             c.y = b.y;
             target.bubbles.add(c);
         }
+        target.peers.addAll(source.peers);
         target.rootId = source.rootId;
         target.markHierarchyLoaded();
     }
@@ -345,9 +378,21 @@ final class TeamTemplates {
             for (String m : b.members()) out.value(m);
             out.endArray().key("parents").beginArray();
             for (String p : b.parents()) out.value(p);
-            out.endArray().key("x").value(b.x()).key("y").value(b.y()).end();
+            out.endArray();
+            if (!b.talk().isEmpty()) {
+                out.key("talk").beginArray();
+                for (String p : b.talk()) out.value(p);
+                out.endArray();
+            }
+            out.key("x").value(b.x()).key("y").value(b.y()).end();
         }
-        return out.endArray().end().toString() + "\n";
+        out.endArray();
+        if (!t.peers().isEmpty()) {
+            out.key("peers").beginArray();
+            for (List<String> pair : t.peers()) out.beginArray().value(pair.get(0)).value(pair.get(1)).endArray();
+            out.endArray();
+        }
+        return out.end().toString() + "\n";
     }
 
     /**
@@ -390,8 +435,15 @@ final class TeamTemplates {
             String single = Json.str(item, "parent");
             if (parents.isEmpty() && single != null && !single.isBlank()) parents = List.of(single);
             Double x = Json.num(item, "x"), y = Json.num(item, "y");
+            List<String> talk = new ArrayList<>(strings(Json.list(item, "talk")));
+            talk.retainAll(parents);
             bubbles.add(new Bubble(Json.strOr(item, "b" + (bubbles.size() + 1), "key"), Json.strOr(item, "Team", "name"), members, parents,
-                    Json.bool(item, "main"), x == null ? Float.NaN : x.floatValue(), y == null ? Float.NaN : y.floatValue()));
+                    Json.bool(item, "main"), x == null ? Float.NaN : x.floatValue(), y == null ? Float.NaN : y.floatValue(), talk));
+        }
+        List<List<String>> peers = new ArrayList<>();
+        for (Object item : Json.list(o, "peers")) {
+            List<String> pair = item instanceof List<?> ? strings(Json.list(item)) : List.of();
+            if (pair.size() == 2 && peers.size() < BubbleLayout.MAX_PEERS) peers.add(pair);
         }
         if (bubbles.isEmpty() && !agentParents.isEmpty()) bubbles = bubblesFromReportingLines(agents, agentParents);
         List<Bubble> placed = new ArrayList<>();
@@ -400,9 +452,9 @@ final class TeamTemplates {
             float sx = 0, sy = 0;
             int n = 0;
             for (Agent a : agents) if (b.members().contains(a.key())) { sx += a.x(); sy += a.y(); n++; }
-            placed.add(new Bubble(b.key(), b.name(), b.members(), b.parents(), b.main(), n == 0 ? 0 : sx / n, n == 0 ? 0 : sy / n));
+            placed.add(new Bubble(b.key(), b.name(), b.members(), b.parents(), b.main(), n == 0 ? 0 : sx / n, n == 0 ? 0 : sy / n, b.talk()));
         }
-        return new Template(id, name, created == null ? 0 : created.longValue(), Json.str(o, "project"), agents, placed);
+        return new Template(id, name, created == null ? 0 : created.longValue(), Json.str(o, "project"), agents, placed, peers);
     }
 
     /** An agents-only file: one bubble per agent, each under its manager's bubble; the agent without a manager leads the main one. */

@@ -50,8 +50,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.pointbridge.remote.R
 import dev.pointbridge.remote.net.Choice
+import dev.pointbridge.remote.net.ConnectionDraft
+import dev.pointbridge.remote.net.Team
 import dev.pointbridge.remote.net.Pairing
 import dev.pointbridge.remote.net.Provider
 import dev.pointbridge.remote.net.Remote
@@ -94,7 +97,7 @@ fun DialogHost(nav: Nav) {
                     is Dialog.EditAgent -> AgentEditor(nav, dialog.id, null)
                     is Dialog.AddAgent -> AgentEditor(nav, null, dialog.bubble)
                     is Dialog.RenameBubble -> RenameBubble(nav, dialog.id)
-                    is Dialog.ChooseParent -> ChooseParent(nav, dialog.id)
+                    is Dialog.Connections -> Connections(nav, dialog.id)
                     is Dialog.GroupAgents -> GroupAgents(nav, dialog.ids)
                     is Dialog.Confirm -> Card(dialog.title, dialog.text, dialog.action, nav, danger = dialog.danger, onSubmit = { dialog.onConfirm(); true }) {}
                     is Dialog.PairLink -> PairLink(nav, dialog.uri)
@@ -274,6 +277,19 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
             Label("Effort")
             Chips(provider.efforts, effort) { effort = it }
         }
+        // The PC's note on the saved settings (REMOTE.md, agents[].warning); hidden while those fields are being changed,
+        // since it describes what is saved and nothing works it out here.
+        val warning = agent?.warning?.takeIf {
+            provider.id == agent.provider && model.trim() == agent.model && effort == agent.effort && args.trim() == agent.args.trim()
+        }
+        if (warning != null) {
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.Top) {
+                dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_triangle_alert, pal.amber, 14.dp, Modifier.padding(top = 1.dp))
+                Spacer(Modifier.width(7.dp))
+                Txt(warning, Size.tiny, dev.pointbridge.remote.ui.common.lerp(pal.amber, pal.text2, .25f), maxLines = 4, lineHeight = 15.sp)
+            }
+        }
         Spacer(Modifier.height(16.dp))
         Label("Role")
         Field(role, { role = it }, singleLine = false, minHeight = 104.dp, placeholder = "What this agent is responsible for")
@@ -350,42 +366,81 @@ private fun GroupAgents(nav: Nav, ids: List<String>) {
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
 }
 
-/** Which bubbles control a team. Several can: a shared utility team takes jobs from each of them. */
+/**
+ * The Connections dialog (the desktop's Overlays.connections): tick the bubbles connected to [id] and pick how each
+ * connects. Hierarchy hands jobs down, communication lets both sides' agents ask each other for help, Both does both.
+ */
 @Composable
-private fun ChooseParent(nav: Nav, id: String) {
+private fun Connections(nav: Nav, id: String) {
     val snapshot by nav.remote.snapshot.collectAsState()
     val team = snapshot?.team ?: return
-    val child = team.bubble(id) ?: return
-    val below = remember(team) { team.below(id) }
-    val choices = team.bubbles.filter { it.id != id }
-    val chosen = remember { androidx.compose.runtime.mutableStateListOf<String>().apply { addAll(child.parents.filter { p -> choices.any { it.id == p } }) } }
-    Card("Controlled by", "Each team you pick can hand jobs to “${child.name}”. Pick several for a shared team.", "Save", nav, onSubmit = {
-        nav.run("/v1/bubble/parents", JSONObject().put("id", id).put("parents", org.json.JSONArray(chosen.toList())))
+    val bubble = team.bubble(id) ?: return
+    var draft by remember { mutableStateOf(ConnectionDraft.of(team, id)) }
+    // A disabled choice was tapped: its reason shows in that row's detail line for a moment.
+    var flash by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(flash) { if (flash != null) { kotlinx.coroutines.delay(3000); flash = null } }
+    val others = team.bubbles.filter { it.id != id }
+    Card("Connections", "Tick a bubble to connect it to “${bubble.name}”, then choose how. Hierarchy hands jobs down; communication lets both sides' agents ask each other for help.", "Save", nav, onSubmit = {
+        if (draft.changed(team)) nav.run("/v1/bubble/connections", draft.body(team))
         true
     }) {
-        if (choices.isEmpty()) Txt("Create another bubble first.", Size.secondary, pal.text3)
-        choices.forEach { b ->
-            val on = b.id in chosen
-            val loop = b.id in below
-            val shape = RoundedCornerShape(10.dp)
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 6.dp).height(52.dp).clip(shape)
-                    .background(if (on) pal.c(0xff303030) else pal.c(0xff1b1b1b))
-                    .alpha(if (loop) .45f else 1f)
-                    .pressable(enabled = !loop, pressedScale = .98f) { if (on) chosen.remove(b.id) else chosen.add(b.id) }
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val boxShape = RoundedCornerShape(5.dp)
-                Box(Modifier.size(20.dp).clip(boxShape).background(if (on) pal.c(0xffe6e6e6) else pal.c(0xff3a3a3a)), contentAlignment = Alignment.Center) {
-                    if (on) dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_check, pal.c(0xff0a0a0a), 14.dp)
+        if (others.isEmpty()) Txt("Create another bubble first.", Size.secondary, pal.text3)
+        others.forEach { b ->
+            ConnectionRow(team, draft, b, flash?.takeIf { it.first == b.id }?.second, onChange = { draft = it }, onRefused = { flash = b.id to it })
+        }
+    }
+}
+
+@Composable
+private fun ConnectionRow(team: Team, draft: ConnectionDraft, b: dev.pointbridge.remote.net.Bubble, flash: String?, onChange: (ConnectionDraft) -> Unit, onRefused: (String) -> Unit) {
+    val p = pal
+    val row = draft.rows[b.id]?.takeIf { it.on }
+    val on = row != null
+    val shape = RoundedCornerShape(10.dp)
+    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp).heightIn(min = 52.dp).clip(shape).background(if (on) p.c(0xff303030) else p.c(0xff1b1b1b))) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).pressable(pressedScale = .98f) { onChange(draft.tick(team, b.id)) }.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val boxShape = RoundedCornerShape(5.dp)
+            Box(Modifier.size(20.dp).clip(boxShape).background(if (on) p.c(0xffe6e6e6) else p.c(0xff3a3a3a)), contentAlignment = Alignment.Center) {
+                if (on) dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_check, p.c(0xff0a0a0a), 14.dp)
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Txt(b.name, Size.body, if (on) p.text else p.text2)
+                val detail = if (flash != null) ConnectionDraft.Detail(flash, true) else draft.detail(team, b.id)
+                if (detail != null) {
+                    Spacer(Modifier.height(1.dp))
+                    Txt(detail.text, Size.tiny, if (detail.warn) dev.pointbridge.remote.ui.common.lerp(p.amber, p.text3, .45f) else p.text3, maxLines = 2)
                 }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Txt(b.name, Size.body, if (on) pal.text else pal.text2)
-                    if (loop) Txt("Already takes jobs from “${child.name}”", Size.tiny, pal.text3)
+            }
+            if (!on) Txt("${b.members.size} " + if (b.members.size == 1) "agent" else "agents", Size.small, p.text3)
+        }
+        if (row != null) {
+            Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf(Team.LinkMode.HIERARCHY to "Hierarchy", Team.LinkMode.BOTH to "Both", Team.LinkMode.TALK to "Talk").forEach { (mode, label) ->
+                    val selected = row.mode == mode
+                    val reason = draft.reason(team, b.id, mode)
+                    Box(
+                        Modifier.weight(1f).height(30.dp).clip(RoundedCornerShape(8.dp)).background(if (selected) p.c(0xffe6e6e6) else p.c(0xff2a2a2a))
+                            .alpha(if (reason != null) .45f else 1f)
+                            .pressable(pressedScale = .97f) { if (reason != null) onRefused(reason) else if (!selected) onChange(draft.choose(team, b.id, mode)) },
+                        contentAlignment = Alignment.Center,
+                    ) { Txt(label, 12.sp, if (selected) p.c(0xff0a0a0a) else p.text2, FontWeight.Medium) }
                 }
-                Txt("${b.members.size} " + if (b.members.size == 1) "agent" else "agents", Size.small, pal.text3)
+                if (row.mode.controls) {
+                    val reason = draft.swapReason(team, b.id)
+                    Box(
+                        Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(p.c(0xff2a2a2a)).alpha(if (reason != null) .45f else 1f)
+                            .pressable(pressedScale = .95f) { if (reason != null) onRefused(reason) else onChange(draft.swap(team, b.id)) },
+                        contentAlignment = Alignment.Center,
+                    ) { dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_arrow_up_down, p.text2, 15.dp) }
+                } else {
+                    // The swap button's room is kept on a Communication row too, so the three mode pills never resize or
+                    // slide out from under the finger that just changed the mode.
+                    Spacer(Modifier.size(30.dp))
+                }
             }
         }
     }

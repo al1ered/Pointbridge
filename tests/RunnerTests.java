@@ -3,6 +3,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Function;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Runner engine without a window: JSON, CLI stream parsing, plan parsing and full meetings against fakes. */
 public class RunnerTests {
@@ -16,6 +17,7 @@ public class RunnerTests {
         qwenStream();
         limits();
         commands();
+        workflowCommands();
         effortsAndSessions();
         extraArgs();
         plans();
@@ -33,7 +35,8 @@ public class RunnerTests {
         routing();
         worktrees();
         processPlumbing();
-        System.out.println("PASS: JSON, Claude/Codex/opencode/Qwen streams, limit detection, command lines with model/effort/extra args, effort caps and sessions, shell-style splitting, plan parsing with AFTER, meetings on request, recursion, shared bubbles, reports, hand-off, direct chat, follow-ups, stops per job and agent, concurrency and caps, dependencies, interrupts and messages into running turns, routing, worktrees and process handling");
+        helpDesk();
+        System.out.println("PASS: JSON, Claude/Codex/opencode/Qwen streams, limit detection, command lines with model/effort/extra args, effort caps and sessions, shell-style splitting, plan parsing with AFTER, meetings on request, recursion, shared bubbles, reports, hand-off, direct chat, follow-ups, stops per job and agent, concurrency and caps, dependencies, interrupts and messages into running turns, routing, worktrees and process handling, asking for help (who may ask whom, consult lane, slot lending, cycles, stops, limits, hand-off, pending and --wait, live permissions, prompts, one-shot slots, the run summary)");
     }
 
     // ── JSON ──────────────────────────────────────────────────────────────
@@ -274,6 +277,73 @@ public class RunnerTests {
         check(CliAgent.qwenCommand(new AgentBackend.Turn(qwen, AgentBackend.Purpose.DECIDE, "SYS", "P", dir, false)).contains("plan"), "read-only qwen turns use plan mode");
         check(CliAgent.input(new AgentBackend.Turn(qwen, AgentBackend.Purpose.WORK, "SYS", "PROMPT", dir, true)).equals("PROMPT"), "qwen takes the role as a system prompt");
         check(CliAgent.commandLine(List.of("claude", "--append-system-prompt", "long role text", "--add-dir", "/tmp/a b")).equals("claude --append-system-prompt '…' --add-dir '/tmp/a b'"), "command line for the Live output");
+    }
+
+    /** Claude agents on ultracode: workflows are allowed where they'd need approval, consults never run one, prompts say so, the editor warns. */
+    static void workflowCommands() throws Exception {
+        Path dir = Path.of("/tmp/work");
+        var ultra = new Team.Agent("u", "U", "claude", "opus", "Role", "", "ultracode", "");
+        var turn = new AgentBackend.Turn(ultra, AgentBackend.Purpose.WORK, "S", "P", dir, true);
+        check("3600000".equals(CliAgent.environment(turn).get("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")), "one-shot Claude waits up to 60 minutes for workflows: " + CliAgent.environment(turn));
+        check(!CliAgent.environment(new AgentBackend.Turn(new Team.Agent("c", "C", "codex", "", "R", ""), AgentBackend.Purpose.WORK, "S", "P", dir, true)).containsKey("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"), "only for Claude");
+        List<String> work = CliAgent.claudeCommand(turn);
+        check(work.subList(work.size() - 2, work.size()).equals(List.of("--allowedTools", "Workflow")), "ultracode in acceptEdits pre-approves the Workflow tool: " + work);
+        List<String> withSkills = CliAgent.claudeCommand(turn, List.of("Bash(/x/screenshot.sh *)"));
+        check(withSkills.subList(withSkills.size() - 3, withSkills.size()).equals(List.of("--allowedTools", "Bash(/x/screenshot.sh *)", "Workflow")), "in the one trailing list: " + withSkills);
+        var bypass = new Team.Agent("u", "U", "claude", "opus", "Role", "", "ultracode", "--dangerously-skip-permissions --strict-mcp-config");
+        check(!CliAgent.claudeCommand(new AgentBackend.Turn(bypass, AgentBackend.Purpose.WORK, "S", "P", dir, true)).contains("Workflow"), "skipped permissions need no rule");
+        var bypassSettings = new Team.Agent("u", "U", "claude", "opus", "Role", "", "ultracode", "--settings '{\"permissions\":{\"defaultMode\":\"bypassPermissions\"}}'");
+        check(!CliAgent.claudeCommand(new AgentBackend.Turn(bypassSettings, AgentBackend.Purpose.CHAT, "S", "P", dir, true)).contains("--allowedTools"), "nor bypassPermissions");
+        check(!CliAgent.claudeCommand(new AgentBackend.Turn(new Team.Agent("h", "H", "claude", "opus", "Role", "", "high", ""), AgentBackend.Purpose.WORK, "S", "P", dir, true)).contains("--allowedTools"), "other efforts add nothing");
+        List<String> consult = CliAgent.claudeCommand(new AgentBackend.Turn(ultra, AgentBackend.Purpose.CONSULT, "S", "P", dir, false));
+        check(consult.subList(consult.size() - 7, consult.size()).equals(List.of("--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Workflow")), "a consult can't run workflows or the shell: " + consult);
+        check(consult.get(consult.indexOf("--effort") + 1).equals("high"), "a consult thinks at most at high: " + consult);
+        check(CliAgent.effort(new AgentBackend.Turn(new Team.Agent("l", "L", "claude", "opus", "R", "", "low", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).equals("low")
+                && CliAgent.effort(new AgentBackend.Turn(new Team.Agent("l", "L", "claude", "opus", "R", "", "", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).isEmpty()
+                && CliAgent.effort(new AgentBackend.Turn(new Team.Agent("c", "C", "codex", "", "R", "", "max", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).equals("high"), "consult effort caps");
+        List<String> decide = CliAgent.claudeCommand(new AgentBackend.Turn(ultra, AgentBackend.Purpose.DECIDE, "S", "P", dir, false));
+        check(decide.get(decide.indexOf("--effort") + 1).equals("medium") && decide.getLast().equals("Bash"), "plans stay at medium, without the Workflow denial: " + decide);
+        check(!AgentBackend.Purpose.CONSULT.coordination() && !new AgentBackend.Turn(ultra, AgentBackend.Purpose.CONSULT, "S", "P", dir, false).conversational(), "a consult is neither coordination nor conversational");
+        check(CliAgent.onceKey(turn).equals("u") && CliAgent.onceKey(new AgentBackend.Turn(ultra, AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).equals("u#consult"), "consults keep their own one-shot slot");
+
+        // Prompts: the ultracode rule line invites workflows; every other agent's is exactly what it was.
+        Path project = Files.createTempDirectory("pointbridge-workflow-prompts-");
+        RunnerHost.Snapshot team = new RunnerHost.Snapshot(List.of(ultra, new Team.Agent("h", "H", "claude", "opus", "Role", "u", "high", "")),
+                List.of(new RunnerHost.Bubble("b1", "Main", List.of("u", "h"), "")), "b1", project, project.resolve(".pointbridge"), false, 0);
+        RunnerPrompts.Context context = new RunnerPrompts.Context(team, project, false, "Do it");
+        String ultraWork = RunnerPrompts.work(context, team.bubble("b1"), ultra, "Do it", "the user");
+        check(ultraWork.contains("use Claude Code's Workflow tool") && !ultraWork.contains("start other agents") && ultraWork.contains("give your summary after its result arrives"), "ultracode work: " + ultraWork);
+        String highWork = RunnerPrompts.work(context, team.bubble("b1"), team.agent("h"), "Do it", "the user");
+        check(highWork.endsWith("Rules:\n- Implement the job in the working folder and verify it (build, run tests or check the result) where practical.\n"
+                + "- Stay within your job; keep changes focused. Do not commit, create branches or start other agents.\n"
+                + "- Finish with a summary of at most 6 lines: what changed (files), how you verified it, and anything left undone."), "other agents' rules are unchanged: " + highWork);
+        String ultraChat = RunnerPrompts.chat(context, ultra, List.of(), "Hi");
+        check(ultraChat.contains("- Do not commit. You may use Claude Code's Workflow tool for substantial work; don't start Pointbridge agents yourself.\n"), "ultracode chat: " + ultraChat);
+        check(RunnerPrompts.chat(context, team.agent("h"), List.of(), "Hi").endsWith("Rules:\n- Do what the user asks. You may read and edit files in the working folder and run commands to verify.\n- Do not commit or start other agents.\n- Reply to the user concisely; if you changed files, say which."), "other chats unchanged");
+        check(!RunnerPrompts.workflows(new Team.Agent("c", "C", "codex", "", "R", "", "max", "")) && RunnerPrompts.workflows(ultra), "only Claude on ultracode");
+
+        // The editor's warning, with the user's own arguments.
+        String userArgs = "--dangerously-skip-permissions --strict-mcp-config --settings '{\"advisorModel\":\"\",\"workflowKeywordTriggerEnabled\":false,\"workflowSizeGuideline\":\"small\",\"permissions\":{\"deny\":[\"Workflow\"]}}'";
+        check("Ultracode needs Claude Code's Workflow tool, but these arguments deny it. Remove \"Workflow\" from permissions.deny in --settings.".equals(Providers.effortWarning("claude", "opus", "ultracode", userArgs)), "deny Workflow warns");
+        check(Providers.effortWarning("claude", "opus", "ultracode", userArgs.replace(",\"permissions\":{\"deny\":[\"Workflow\"]}", "")) == null, "without the deny: no warning");
+        check(Providers.effortWarning("claude", "opus", "high", userArgs) == null && Providers.effortWarning("codex", "", "ultracode", userArgs) == null, "only ultracode on Claude");
+        check("Haiku can't run ultracode; Claude Code falls back to its normal effort.".equals(Providers.effortWarning("claude", "haiku", "ultracode", "")), "Haiku warns");
+        check(Providers.effortWarning("claude", "opus", "ultracode", "--disallowedTools Workflow Bash") != null && Providers.effortWarning("claude", "opus", "ultracode", "--settings='{\"permissions\":{\"deny\":[\"Workflow(x)\"]}}'") != null
+                && Providers.effortWarning("claude", "opus", "ultracode", "--settings '{broken") == null, "other denials, and unreadable arguments: " + Providers.effortWarning("claude", "opus", "ultracode", "--disallowedTools Workflow Bash"));
+
+        // A reply given while the turn keeps running is posted at once, before the final one, which holds the process.
+        FakeHost host = new FakeHost();
+        host.snapshot = team;
+        TeamRunner runner = new TeamRunner(host, new AgentBackend() {
+            @Override public String run(Turn t, Listener listener, Cancel cancel) {
+                listener.interim("Launched a workflow to review auth.");
+                return "Reviewed auth: two fixes.";
+            }
+        });
+        runner.sendToAgent("u", "Review auth");
+        check(runner.awaitIdle(5000), "interim chat finished");
+        check(authorsKinds(host.thread("agent:u")).equals(List.of("user/TEXT", "u/TEXT", "u/TEXT")) && host.thread("agent:u").get(1).text().equals("Launched a workflow to review auth.")
+                && host.thread("agent:u").get(2).text().equals("Reviewed auth: two fixes."), "interim then final: " + authorsKinds(host.thread("agent:u")));
     }
 
     /** Coordination turns think at most at medium; work keeps the agent's effort; sessions continue where the CLI can. */
@@ -588,7 +658,7 @@ public class RunnerTests {
                     : "TASK agent:ui-dev\nImplement the panel.\nEND TASK";
             case WORK -> "Did: " + jobText(t.prompt());
             case REPORT -> "Report from " + t.agent().name();
-            case CHAT, ROUTE -> "?";
+            case CHAT, ROUTE, CONSULT -> "?";
         });
         TeamRunner runner = new TeamRunner(host, backend);
         runner.sendToBubble("b1", "Discuss, then build the settings page and wire providers.");
@@ -1179,6 +1249,444 @@ public class RunnerTests {
         check(last.contains("worktree") && last.contains("1 file changed") && last.contains("Live → Changes"), "final message points at the worktree: " + last);
     }
 
+    // ── Asking for help ───────────────────────────────────────────────────
+
+    interface Scripted { String run(AgentBackend.Turn turn, AgentBackend.Listener listener, AgentBackend.Cancel cancel) throws Exception; }
+
+    /** A backend whose turns run a lambda (which may ask through the runner's desk, block, or throw). */
+    static final class AskBackend implements AgentBackend {
+        final List<Turn> turns = Collections.synchronizedList(new ArrayList<>());
+        volatile Scripted script;
+        AskBackend(Scripted script) { this.script = script; }
+        @Override public String run(Turn turn, Listener listener, Cancel cancel) throws Exception {
+            cancel.check();
+            turns.add(turn);
+            listener.session("s-" + turn.agent().id() + "-" + turns.size());
+            return script.run(turn, listener, cancel);
+        }
+    }
+
+    /** Lead (main) over Ui and Backend (hierarchy only) and Render (Hierarchy + communication); Ui and Backend talk. */
+    static RunnerHost.Snapshot askTeam(Path project, List<List<String>> peers, boolean renderTalks) {
+        List<Team.Agent> agents = List.of(
+                new Team.Agent("lead", "Project lead", "claude", "", "Plans.", ""),
+                new Team.Agent("ui", "UI lead", "claude", "", "Owns the interface.", "lead"),
+                new Team.Agent("ui-dev", "UI dev", "codex", "", "Panels.", "ui"),
+                new Team.Agent("be", "Backend lead", "claude", "", "Owns the server API.", "lead"),
+                new Team.Agent("be2", "Backend dev", "codex", "", "Endpoints.", "be"),
+                new Team.Agent("re", "Render lead", "claude", "", "Shaders.", "lead"));
+        List<RunnerHost.Bubble> bubbles = List.of(
+                new RunnerHost.Bubble("b1", "Lead", List.of("lead"), List.of(), List.of()),
+                new RunnerHost.Bubble("b2", "Ui", List.of("ui", "ui-dev"), List.of("b1"), List.of()),
+                new RunnerHost.Bubble("b3", "Backend", List.of("be", "be2"), List.of("b1"), List.of()),
+                new RunnerHost.Bubble("b4", "Render", List.of("re"), List.of("b1"), renderTalks ? List.of("b1") : List.of()));
+        return new RunnerHost.Snapshot(agents, bubbles, "b1", project, project.resolve(".pointbridge"), false, 0, peers);
+    }
+
+    static HelpDesk.Reply asks(TeamRunner runner, String agent, String to, String question) {
+        return runner.helpDesk.handle(agent, new HelpDesk.Request("ask", to, question, null, 0));
+    }
+
+    static void helpDesk() throws Exception {
+        Path project = Files.createTempDirectory("pointbridge-ask-");
+        Path rootBefore = HelpDesk.root();
+        HelpDesk.root(project.resolve("channel"));
+        List<List<String>> talk = List.of(List.of("b2", "b3"));
+        long pendingBefore = HelpDesk.pendingMillis;
+
+        // 1. Who may ask whom, and what a refusal says.
+        FakeHost host = new FakeHost();
+        host.snapshot = askTeam(project, talk, true);
+        Map<String, List<HelpDesk.Reply>> replies = new ConcurrentHashMap<>();
+        AtomicReference<TeamRunner> ref = new AtomicReference<>();
+        AskBackend backend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "Answer about: " + t.prompt().substring(t.prompt().indexOf(" asks you:\n") + 11, t.prompt().indexOf("\n\nRules:"));
+            String p = t.prompt();
+            if (p.contains("ASKS ")) {
+                String[] lines = p.substring(p.indexOf("ASKS ") + 5).split("\n")[0].split(";");
+                List<HelpDesk.Reply> got = new ArrayList<>();
+                for (String line : lines) {
+                    String[] parts = line.split("=", 2);
+                    got.add(parts[0].equals("--list") ? ref.get().helpDesk.handle(t.agent().id(), new HelpDesk.Request("list", null, null, null, 0)) : asks(ref.get(), t.agent().id(), parts[0], parts[1]));
+                }
+                replies.put(t.agent().id() + ":" + p.substring(p.indexOf("ASKS ") + 5).split("\n")[0], got);
+            }
+            return "done";
+        });
+        TeamRunner runner = new TeamRunner(host, backend);
+        ref.set(runner);
+        check(asks(runner, "ui", "Backend lead", "q").text().equals("You aren't in a Pointbridge work or chat turn right now, so you can't ask anyone."), "no turn, no asking");
+        runner.sendToAgent("ui", "ASKS Backend lead=Which endpoint lists chunks?;Project lead=hi;UI dev=hi;Render lead=hi;Backend=Who owns auth?;agent:be2=Is it paged?;UI lead=hi;Nobody=hi;--list=");
+        check(runner.awaitIdle(10_000), "ui's asks finished");
+        List<HelpDesk.Reply> got = replies.values().iterator().next();
+        check(got.get(0).code() == 0 && got.get(0).text().matches("Answer from Backend lead \\(Backend\\) to #\\d+, after \\d+s:\nAnswer about: Which endpoint lists chunks\\?"), "Communication lets Ui ask Backend: " + got.get(0));
+        check(got.get(1).equals(new HelpDesk.Reply(2, "Project lead (in “Lead”) isn't connected to “Ui” for communication. You can ask: Backend lead, Backend dev.")), "Hierarchy alone allows none: " + got.get(1));
+        check(got.get(2).code() == 2 && got.get(2).text().startsWith("UI dev (in “Ui”) isn't connected"), "not within the same bubble: " + got.get(2));
+        check(got.get(3).code() == 2 && got.get(3).text().startsWith("Render lead (in “Render”) isn't connected"), "not transitive: " + got.get(3));
+        check(got.get(4).code() == 0 && got.get(4).text().startsWith("Answer from Backend lead (Backend)"), "a bubble's name asks its lead: " + got.get(4));
+        check(got.get(5).code() == 0 && got.get(5).text().startsWith("Answer from Backend dev (Backend)"), "agent:id: " + got.get(5));
+        check(got.get(6).equals(new HelpDesk.Reply(2, "That's you.")), "yourself: " + got.get(6));
+        check(got.get(7).equals(new HelpDesk.Reply(2, "Nobody called “Nobody” can be asked. You can ask: Backend lead, Backend dev.")), "unknown: " + got.get(7));
+        check(got.get(8).code() == 0 && got.get(8).text().startsWith("You can ask (connected bubbles):\n- Backend lead [agent:be] — in “Backend” · Claude Code · Owns the server API. · free\n- Backend dev [agent:be2]")
+                && got.get(8).text().endsWith("Ask with: " + HelpDesk.scriptPath("ui") + " <name> \"<question>\""), "the list: " + got.get(8).text());
+        List<String> helperChat = host.thread("agent:be").stream().filter(m -> m.kind() == Conversations.Kind.SYSTEM).map(Conversations.Message::text).toList();
+        check(helperChat.size() == 2 && helperChat.getFirst().matches("Answered UI lead's question #\\d+ \\(\\d+s\\): “Which endpoint lists chunks\\?”"), "the consult ends under a note in the helper's chat: " + helperChat);
+        AgentBackend.Turn consult = backend.turns.stream().filter(t -> t.purpose() == AgentBackend.Purpose.CONSULT).findFirst().orElseThrow();
+        check(!consult.canEdit() && consult.resume() == null && consult.dir().equals(project) && consult.prompt().contains("UI lead (Claude Code, in “Ui”, Owns the interface.) is working on:")
+                && consult.prompt().contains("- At most 200 words."), "8. the consult turn: " + consult.prompt());
+        check(host.activity.stream().anyMatch(a -> a.kind().equals("ask") && a.detail().startsWith("ui: Asked Backend lead: Which endpoint"))
+                && host.activity.stream().anyMatch(a -> a.kind().equals("ask") && a.detail().matches("ui: Backend lead answered #\\d+")), "Live rows for the asker");
+        // Both ways, and Hierarchy + communication both ways.
+        runner.sendToAgent("be", "ASKS UI lead=What does the panel need?");
+        runner.sendToAgent("lead", "ASKS Render=Shader budget?");
+        runner.sendToAgent("re", "ASKS Project lead=Deadline?");
+        check(runner.awaitIdle(10_000), "the other asks finished");
+        check(replies.get("be:UI lead=What does the panel need?").getFirst().code() == 0 && replies.get("lead:Render=Shader budget?").getFirst().code() == 0
+                && replies.get("re:Project lead=Deadline?").getFirst().code() == 0, "Backend asks Ui; Lead and Render ask each other: " + replies);
+
+        // Ambiguous names.
+        FakeHost twins = new FakeHost();
+        List<Team.Agent> twinAgents = new ArrayList<>(askTeam(project, talk, true).agents());
+        twinAgents.set(4, new Team.Agent("be2", "Twin", "codex", "", "x", "be"));
+        twinAgents.add(new Team.Agent("be3", "twin", "claude", "", "y", "be"));
+        List<RunnerHost.Bubble> twinBubbles = new ArrayList<>(askTeam(project, talk, true).bubbles());
+        twinBubbles.set(2, new RunnerHost.Bubble("b3", "Backend", List.of("be", "be2", "be3"), List.of("b1"), List.of()));
+        twins.snapshot = new RunnerHost.Snapshot(twinAgents, twinBubbles, "b1", project, project.resolve(".pointbridge"), false, 0, talk);
+        replies.clear();
+        TeamRunner twinRunner = new TeamRunner(twins, backend);
+        ref.set(twinRunner);
+        twinRunner.sendToAgent("ui", "ASKS Twin=which?");
+        check(twinRunner.awaitIdle(10_000), "twin ask finished");
+        check(replies.values().iterator().next().getFirst().equals(new HelpDesk.Reply(2, "Several teammates are called “Twin”: Twin [agent:be2], twin [agent:be3]. Ask by id.")), "ambiguous: " + replies);
+
+        // 2. The consult never takes the helper's agent: Backend lead works for 2 s while it answers.
+        FakeHost busy = new FakeHost();
+        busy.snapshot = askTeam(project, talk, true);
+        CountDownLatch working = new CountDownLatch(1);
+        long[] answeredAt = {0}, workEnded = {0};
+        AskBackend busyBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "consulted";
+            if (t.agent().id().equals("be")) { working.countDown(); Thread.sleep(2000); workEnded[0] = System.currentTimeMillis(); return "worked"; }
+            working.await(5, TimeUnit.SECONDS);
+            HelpDesk.Reply r = asks(ref.get(), t.agent().id(), "Backend lead", "Quick one?");
+            answeredAt[0] = System.currentTimeMillis();
+            return r.code() == 0 ? "got it" : "no: " + r.text();
+        });
+        TeamRunner busyRunner = new TeamRunner(busy, busyBackend);
+        ref.set(busyRunner);
+        busyRunner.sendToAgent("be", "Long work");
+        busyRunner.sendToAgent("ui", "Ask while it works");
+        check(busyRunner.awaitIdle(10_000), "busy helper finished");
+        check(answeredAt[0] > 0 && answeredAt[0] < workEnded[0] && busy.thread("agent:ui").getLast().text().equals("got it"), "the answer came while the helper worked: " + busy.thread("agent:ui").getLast().text());
+
+        // 3. Three Claude askers blocked on a fourth Claude agent: lending their slots gets all three answered, within the caps.
+        FakeHost crowd = new FakeHost();
+        List<Team.Agent> crowdAgents = List.of(new Team.Agent("a1", "Asker 1", "claude", "", "", ""), new Team.Agent("a2", "Asker 2", "claude", "", "", "a1"),
+                new Team.Agent("a3", "Asker 3", "claude", "", "", "a1"), new Team.Agent("h", "Helper", "claude", "", "", "a1"));
+        crowd.snapshot = new RunnerHost.Snapshot(crowdAgents, List.of(new RunnerHost.Bubble("c1", "Askers", List.of("a1", "a2", "a3"), List.of(), List.of()),
+                new RunnerHost.Bubble("c2", "Helpers", List.of("h"), List.of("c1"), List.of("c1"))), "c1", project, project.resolve(".pointbridge"), false, 0, List.of());
+        CountDownLatch allIn = new CountDownLatch(3);
+        AskBackend crowdBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) { Thread.sleep(100); return "helped"; }
+            allIn.countDown();
+            allIn.await(5, TimeUnit.SECONDS);
+            HelpDesk.Reply r = asks(ref.get(), t.agent().id(), "Helper", "Help " + t.agent().id());
+            return r.code() == 0 ? "answered" : "no: " + r.text();
+        });
+        TeamRunner crowdRunner = new TeamRunner(crowd, crowdBackend, 4, 3);
+        ref.set(crowdRunner);
+        for (String a : List.of("a1", "a2", "a3")) crowdRunner.sendToAgent(a, "Go");
+        check(crowdRunner.awaitIdle(15_000), "crowd finished");
+        for (String a : List.of("a1", "a2", "a3")) check(crowd.thread("agent:" + a).getLast().text().equals("answered"), a + " answered: " + crowd.thread("agent:" + a).getLast().text());
+        check(crowdRunner.gate.peak() <= 4 && crowdBackend.turns.stream().filter(t -> t.purpose() == AgentBackend.Purpose.CONSULT).count() == 3, "within the caps: peak " + crowdRunner.gate.peak());
+
+        // 4. A asks B while B asks A.
+        FakeHost cycle = new FakeHost();
+        cycle.snapshot = askTeam(project, talk, true);
+        CountDownLatch both = new CountDownLatch(2);
+        AskBackend cycleBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "sure";
+            both.countDown();
+            both.await(5, TimeUnit.SECONDS);
+            return asks(ref.get(), t.agent().id(), t.agent().id().equals("ui") ? "Backend lead" : "UI lead", "Cycle?").code() == 0 ? "answered" : "refused";
+        });
+        TeamRunner cycleRunner = new TeamRunner(cycle, cycleBackend);
+        ref.set(cycleRunner);
+        cycleRunner.sendToAgent("ui", "Cycle");
+        cycleRunner.sendToAgent("be", "Cycle");
+        check(cycleRunner.awaitIdle(15_000), "cycle finished");
+        check(cycle.thread("agent:ui").stream().anyMatch(m -> m.author().equals("ui") && m.text().equals("answered")) && cycle.thread("agent:be").stream().anyMatch(m -> m.author().equals("be") && m.text().equals("answered")), "both answered: " + cycle.thread("agent:ui").stream().map(Conversations.Message::text).toList() + " " + cycle.thread("agent:be").stream().map(Conversations.Message::text).toList());
+
+        // 5, 6. Stops: the asker's job stops its consult; stopping the helper tells the asker.
+        FakeHost stops = new FakeHost();
+        stops.snapshot = askTeam(project, talk, true);
+        List<HelpDesk.Reply> stopReplies = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch consulting = new CountDownLatch(1);
+        AskBackend stopBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) {
+                consulting.countDown();
+                for (int i = 0; i < 500 && !c.cancelled(); i++) Thread.sleep(10);
+                throw new AgentBackend.Stopped();
+            }
+            stopReplies.add(asks(ref.get(), t.agent().id(), "Backend lead", "Slow one " + stopReplies.size()));
+            return "after";
+        });
+        TeamRunner stopRunner = new TeamRunner(stops, stopBackend);
+        ref.set(stopRunner);
+        stopRunner.sendToAgent("ui", "Ask slowly");
+        check(consulting.await(5, TimeUnit.SECONDS), "the consult runs");
+        check(stopRunner.asks().size() == 1 && stopRunner.asks().getFirst().state().equals("answering") && stopRunner.agentBusy("be"), "an open question, and its helper counts as busy: " + stopRunner.asks());
+        stopRunner.stopChat("agent:ui");
+        check(stopRunner.awaitIdle(5000), "stopped job wound down");
+        check(waitUntil(() -> stops.thread("agent:be").stream().anyMatch(m -> m.text().matches("Stopped answering UI lead's question #\\d+")), 3000), "5. the helper's chat says it stopped: " + authorsKinds(stops.thread("agent:be")));
+        check(stops.ends.contains("stopped") && stopRunner.asks().isEmpty(), "the consult process ends stopped: " + stops.ends);
+        CountDownLatch second = new CountDownLatch(1);
+        stopBackend.script = (t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) { second.countDown(); for (int i = 0; i < 500 && !c.cancelled(); i++) Thread.sleep(10); throw new AgentBackend.Stopped(); }
+            stopReplies.clear();
+            stopReplies.add(asks(ref.get(), t.agent().id(), "Backend lead", "Stop me"));
+            return "after";
+        };
+        stopRunner.sendToAgent("ui", "Ask again");
+        check(second.await(5, TimeUnit.SECONDS), "second consult runs");
+        stopRunner.stopAgent("be");
+        check(stopRunner.awaitIdle(5000) && stopReplies.size() == 1 && stopReplies.getFirst().code() == 2 && stopReplies.getFirst().text().matches("#\\d+ was stopped by you\\."), "6. stopping the helper tells the asker: " + stopReplies);
+
+        // 7. Limits and duplicates.
+        FakeHost limits = new FakeHost();
+        limits.snapshot = askTeam(project, talk, true);
+        List<HelpDesk.Reply> limitReplies = Collections.synchronizedList(new ArrayList<>());
+        AskBackend limitBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "fine";
+            for (int i = 0; i < 6; i++) limitReplies.add(asks(ref.get(), "ui", "Backend lead", "Question " + i));
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "Question 7"));
+            return "x";
+        });
+        TeamRunner limitRunner = new TeamRunner(limits, limitBackend);
+        ref.set(limitRunner);
+        limitRunner.sendToAgent("ui", "Many");
+        check(limitRunner.awaitIdle(10_000), "many asks finished");
+        check(limitReplies.subList(0, 6).stream().allMatch(r -> r.code() == 0) && limitReplies.get(6).equals(new HelpDesk.Reply(2, "You've asked 6 questions in this turn, the limit. Carry on with what you have.")), "7th in a turn: " + limitReplies.get(6));
+        limitReplies.clear();
+        limitBackend.script = (t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "fine";
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "  REPEAT   me "));
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "repeat me"));
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "x".repeat(4001)));
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "   "));
+            return "x";
+        };
+        limitRunner.sendToAgent("ui", "Dupes");
+        check(limitRunner.awaitIdle(10_000), "dupes finished");
+        check(limitReplies.get(1).code() == 0 && limitReplies.get(1).text().equals("(asked before) " + limitReplies.get(0).text()), "a duplicate gets the cached answer: " + limitReplies.get(1));
+        check(limitReplies.get(2).equals(new HelpDesk.Reply(2, "The question is too long (4001 characters, max 4000). Shorten it or name the files to read.")) && limitReplies.get(3).equals(new HelpDesk.Reply(2, "The question is empty.")), "long and empty questions");
+        int perJob = HelpDesk.PER_JOB;
+        HelpDesk.PER_JOB = 2;
+        limitReplies.clear();
+        limitBackend.script = (t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "fine";
+            for (int i = 0; i < 3; i++) limitReplies.add(asks(ref.get(), t.agent().id(), t.agent().id().equals("ui") ? "Backend lead" : "UI lead", "Job question " + i + " from " + t.agent().id()));
+            return "x";
+        };
+        limitRunner.sendToBubble("b2", "Team job");
+        check(limitRunner.awaitIdle(10_000), "job limit finished");
+        HelpDesk.PER_JOB = perJob;
+        check(limitReplies.stream().anyMatch(r -> r.equals(new HelpDesk.Reply(2, "This job has used its 2 questions. Carry on with what you have."))), "per job: " + limitReplies);
+        // Two waiting at once, then a third: refused; --wait picks one up.
+        HelpDesk.pendingMillis = 300;
+        limitReplies.clear();
+        CountDownLatch slowGo = new CountDownLatch(1);
+        limitBackend.script = (t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) { slowGo.await(5, TimeUnit.SECONDS); return "slow answer to " + t.prompt().substring(t.prompt().indexOf(" asks you:\n") + 11, t.prompt().indexOf("\n\nRules:")); }
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "Slow A"));
+            limitReplies.add(asks(ref.get(), "ui", "Backend dev", "Slow B"));
+            limitReplies.add(asks(ref.get(), "ui", "Backend lead", "Slow C"));
+            slowGo.countDown();
+            String number = limitReplies.getFirst().text().replaceFirst("^#(\\d+) .*", "$1");
+            limitReplies.add(ref.get().helpDesk.handle("ui", new HelpDesk.Request("wait", null, null, Integer.parseInt(number), 0)));
+            limitReplies.add(ref.get().helpDesk.handle("ui", new HelpDesk.Request("wait", null, null, 99999, 0)));
+            return "x";
+        };
+        limitRunner.sendToAgent("ui", "Slow");
+        check(limitRunner.awaitIdle(10_000), "slow asks finished");
+        HelpDesk.pendingMillis = pendingBefore;
+        check(limitReplies.get(0).code() == 3 && limitReplies.get(0).text().matches("#\\d+ is still with Backend lead \\(answering for \\d+s\\)\\. Run: .*/ui-[0-9a-f]+/ask --wait \\d+ to keep waiting, or carry on and check later\\."), "10. pending: " + limitReplies.get(0));
+        check(limitReplies.get(1).code() == 3 && limitReplies.get(2).code() == 2 && limitReplies.get(2).text().matches("You already have 2 questions waiting \\(#\\d+, #\\d+\\)\\. Wait for one with: .*/ui-[0-9a-f]+/ask --wait \\d+"), "a third while two wait: " + limitReplies.get(2));
+        check(limitReplies.get(3).code() == 0 && limitReplies.get(3).text().contains("slow answer to Slow A"), "--wait gets the answer: " + limitReplies.get(3));
+        check(limitReplies.get(4).text().equals("There's no question #99999 waiting for you."), "unknown --wait");
+
+        // 8. A consult's session never becomes the helper's.
+        FakeHost sessions = new FakeHost();
+        sessions.snapshot = askTeam(project, talk, true);
+        AskBackend sessionBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "consulted";
+            if (t.agent().id().equals("ui")) return asks(ref.get(), "ui", "Backend lead", "Sessions?").code() == 0 ? "ok" : "no";
+            return "chat";
+        });
+        TeamRunner sessionRunner = new TeamRunner(sessions, sessionBackend);
+        ref.set(sessionRunner);
+        sessionRunner.sendToAgent("be", "First");
+        check(sessionRunner.awaitIdle(5000), "be's first chat");
+        sessionRunner.sendToAgent("ui", "Ask be");
+        check(sessionRunner.awaitIdle(5000), "ui asked");
+        sessionRunner.sendToAgent("be", "Second");
+        check(sessionRunner.awaitIdle(5000), "be's second chat");
+        List<AgentBackend.Turn> beChats = sessionBackend.turns.stream().filter(t -> t.agent().id().equals("be") && t.purpose() == AgentBackend.Purpose.CHAT).toList();
+        check(beChats.size() == 2 && "s-be-1".equals(beChats.get(1).resume()), "the consult's session didn't replace the chat's: " + beChats.get(1).resume());
+        // 12. Prompts: the ask block and rule clause with partners; a continuing chat hears when that changes.
+        String firstPrompt = beChats.get(0).prompt();
+        check(firstPrompt.contains("You can ask teammates in connected bubbles for help while you work.") && firstPrompt.contains("- UI lead [agent:ui] — lead of “Ui” · Claude Code · Owns the interface.")
+                && firstPrompt.contains("Ask: " + HelpDesk.scriptPath("be") + " 'UI lead' \"<one specific question, naming the files involved>\"")
+                && firstPrompt.contains("- Do not commit or start other agents; asking the teammates listed above is fine."), "the chat's ask block: " + firstPrompt);
+        check(!beChats.get(1).prompt().contains("You can ask teammates") && !beChats.get(1).prompt().contains("no longer ask"), "unchanged partners: nothing added to a continuing chat: " + beChats.get(1).prompt());
+        check(Files.isExecutable(HelpDesk.scriptPath("be")), "the ask script was written");
+        sessions.snapshot = askTeam(project, List.of(), true);
+        sessionRunner.sendToAgent("be", "Third");
+        check(sessionRunner.awaitIdle(5000), "be's third chat");
+        String third = sessionBackend.turns.getLast().prompt();
+        check(third.endsWith("\n\nYou can no longer ask other bubbles for help."), "a lost connection is said: " + third);
+        check(sessionBackend.turns.getLast().freshPrompt() != null && !sessionBackend.turns.getLast().freshPrompt().contains("You can ask teammates"), "and the fresh prompt has no block");
+        String work = RunnerPrompts.work(new RunnerPrompts.Context(askTeam(project, talk, true), project, false, "x"), askTeam(project, talk, true).bubble("b2"), askTeam(project, talk, true).agent("ui"), "x", "the user",
+                RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("ui"), HelpDesk.scriptPath("ui")));
+        check(work.contains("- Stay within your job; keep changes focused. Do not commit, create branches or start other agents; asking the teammates listed above is fine.")
+                && work.indexOf("You can ask teammates") < work.indexOf("Your job, from"), "work prompt: " + work);
+        String codexBlock = RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("be2"), HelpDesk.scriptPath("be2"));
+        check(codexBlock.endsWith("Allow the command up to 2 minutes (for example timeout_ms 120000).") && RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("lead"), HelpDesk.scriptPath("lead")).contains("Render lead"),
+                "Codex gets a timeout hint: " + codexBlock);
+        check(RunnerPrompts.askBlock(askTeam(project, List.of(), false), askTeam(project, List.of(), false).agent("ui"), HelpDesk.scriptPath("ui")).isEmpty(), "no partners, no block");
+
+        // 9. Out of quota: a teammate in the helper's bubble answers for it.
+        FakeHost quota = new FakeHost();
+        quota.snapshot = askTeam(project, talk, true);
+        List<HelpDesk.Reply> quotaReplies = Collections.synchronizedList(new ArrayList<>());
+        AskBackend quotaBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) {
+                if (t.agent().id().equals("be")) throw new AgentBackend.LimitReached("usage limit reached");
+                return "covered by " + t.agent().name();
+            }
+            quotaReplies.add(asks(ref.get(), "ui", "Backend lead", "Anyone?"));
+            quotaReplies.add(asks(ref.get(), "ui", "Backend lead", "Again?"));
+            return "x";
+        });
+        TeamRunner quotaRunner = new TeamRunner(quota, quotaBackend);
+        ref.set(quotaRunner);
+        quotaRunner.sendToAgent("ui", "Quota");
+        check(quotaRunner.awaitIdle(10_000), "quota asks finished");
+        check(quotaReplies.get(0).code() == 0 && quotaReplies.get(0).text().matches("Answer from Backend dev \\(Backend\\), answering for Backend lead, who is out of quota, to #\\d+, after \\d+s:\ncovered by Backend dev"), "9. hand-off: " + quotaReplies.get(0));
+        check(quotaReplies.get(1).text().contains("answering for Backend lead"), "a known-limited helper goes straight to its teammate: " + quotaReplies.get(1));
+        check(quota.ends.contains("handedOff"), "the limited consult ends handed off: " + quota.ends);
+
+        // 11. Removing the connection mid-question: that one is answered, the next is refused.
+        FakeHost removed = new FakeHost();
+        removed.snapshot = askTeam(project, talk, true);
+        List<HelpDesk.Reply> removedReplies = Collections.synchronizedList(new ArrayList<>());
+        AskBackend removedBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) { removed.snapshot = askTeam(project, List.of(), true); return "still answered"; }
+            removedReplies.add(asks(ref.get(), "ui", "Backend lead", "Before"));
+            removedReplies.add(asks(ref.get(), "ui", "Backend lead", "After"));
+            return "x";
+        });
+        TeamRunner removedRunner = new TeamRunner(removed, removedBackend);
+        ref.set(removedRunner);
+        removedRunner.sendToAgent("ui", "Remove");
+        check(removedRunner.awaitIdle(10_000), "removal finished");
+        check(removedReplies.get(0).code() == 0 && removedReplies.get(1).equals(new HelpDesk.Reply(2, "“Ui” has no communication connections, so there's nobody to ask.")), "11. live permissions: " + removedReplies);
+
+        // 14. The run summary counts answered questions.
+        FakeHost summary = new FakeHost();
+        summary.snapshot = askTeam(project, talk, true);
+        AskBackend summaryBackend = new AskBackend((t, l, c) -> {
+            if (t.purpose() == AgentBackend.Purpose.CONSULT) return "yes";
+            if (t.purpose() == AgentBackend.Purpose.DECIDE) return "TASK agent:ui-dev\nDo it.\nEND TASK";
+            if (t.agent().id().equals("ui-dev")) return asks(ref.get(), "ui-dev", "Backend dev", "OK?").code() == 0 ? "did it" : "no";
+            return "x";
+        });
+        TeamRunner summaryRunner = new TeamRunner(summary, summaryBackend);
+        ref.set(summaryRunner);
+        summaryRunner.sendToBubble("b2", "Team work");
+        check(summaryRunner.awaitIdle(10_000), "summary run finished");
+        String last = summary.thread("bubble:b2").getLast().text();
+        check(last.matches("Run complete in \\d+s · 1 question answered\\. .*"), "14. the summary: " + last);
+        AgentBackend.Turn uiDevWork = summaryBackend.turns.stream().filter(t -> t.agent().id().equals("ui-dev") && t.purpose() == AgentBackend.Purpose.WORK).findFirst().orElseThrow();
+        check(uiDevWork.prompt().contains("Allow the command up to 2 minutes") && uiDevWork.prompt().contains("asking the teammates listed above is fine"), "a work prompt with partners");
+
+        // 13. One-shot slots: an agent's own turn and a consult it answers run at once; interrupting ends only its own.
+        Path slowDir = Files.createTempDirectory("pointbridge-once-");
+        Path slow = slowDir.resolve("slow-claude.sh");
+        Files.writeString(slow, "#!/bin/sh\ncat > /dev/null\nsleep 30\n");
+        slow.toFile().setExecutable(true);
+        CliAgent once = new CliAgent(Map.of("claude", slow.toString()));
+        Team.Agent helper = new Team.Agent("hh", "H", "claude", "", "R", "", "ultracode", "");
+        ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+        AgentBackend.Cancel consultCancel = new AgentBackend.Cancel();
+        AgentBackend.Listener quiet = new AgentBackend.Listener() {
+            @Override public void activity(String kind, String detail, String path) { }
+            @Override public void doing(String text) { }
+            @Override public void output(String chunk) { }
+        };
+        Future<String> own = pool.submit(() -> once.run(new AgentBackend.Turn(helper, AgentBackend.Purpose.WORK, "S", "P", slowDir, true), quiet, new AgentBackend.Cancel()));
+        Future<String> consulting2 = pool.submit(() -> once.run(new AgentBackend.Turn(helper, AgentBackend.Purpose.CONSULT, "S", "P", slowDir, false), quiet, consultCancel));
+        Thread.sleep(400);
+        check(once.interrupt("hh"), "interrupt the agent's own turn");
+        try { own.get(5, TimeUnit.SECONDS); throw new AssertionError("interrupted turn returned"); }
+        catch (ExecutionException e) { check(e.getCause() instanceof AgentBackend.Interrupted, "its own turn ends interrupted: " + e.getCause()); }
+        Thread.sleep(300);
+        check(!consulting2.isDone(), "the consult keeps running");
+        consultCancel.cancel();
+        try { consulting2.get(5, TimeUnit.SECONDS); throw new AssertionError("cancelled consult returned"); }
+        catch (ExecutionException e) { check(e.getCause() instanceof AgentBackend.Stopped, "the consult stops on its own cancel: " + e.getCause()); }
+        pool.shutdownNow();
+
+        // The Gate's lease: lending gives the slots away, taking them back comes first, leaving after a lend frees only the agent.
+        TeamRunner.Gate gate = new TeamRunner.Gate(1, 1);
+        Team.Agent g1 = new Team.Agent("g1", "G1", "claude", "", "", ""), g2 = new Team.Agent("g2", "G2", "claude", "", "", "");
+        TeamRunner.Gate.Lease lease = gate.enter(g1, "job1", new AgentBackend.Cancel());
+        check(gate.running() == 1, "a lease holds a slot");
+        lease.lend();
+        check(gate.running() == 0 && gate.holder("g1").equals("job1"), "lending gives the slot away but keeps the agent");
+        CompletableFuture<TeamRunner.Gate.Lease> other = CompletableFuture.supplyAsync(() -> { try { return gate.enter(g2, "job2", new AgentBackend.Cancel()); } catch (AgentBackend.Stopped e) { throw new RuntimeException(e); } });
+        TeamRunner.Gate.Lease second2 = other.get(2, TimeUnit.SECONDS);
+        CompletableFuture<Void> back = CompletableFuture.runAsync(() -> { try { lease.reclaim(new AgentBackend.Cancel()); } catch (AgentBackend.Stopped e) { throw new RuntimeException(e); } });
+        Thread.sleep(100);
+        Team.Agent g3 = new Team.Agent("g3", "G3", "claude", "", "", "");
+        CompletableFuture<TeamRunner.Gate.Lease> queued = CompletableFuture.supplyAsync(() -> { try { return gate.enter(g3, "job3", new AgentBackend.Cancel()); } catch (AgentBackend.Stopped e) { throw new RuntimeException(e); } });
+        Thread.sleep(100);
+        second2.run();
+        back.get(2, TimeUnit.SECONDS);
+        check(!queued.isDone() && lease.holdsSlots() && gate.running() == 1, "the reclaim went ahead of the queued turn");
+        lease.lend();
+        lease.run();
+        queued.get(2, TimeUnit.SECONDS).run();
+        check(gate.running() == 0 && gate.holder("g1") == null && gate.peak() <= 1, "leaving after a lend frees the agent; the peak stayed within the cap: " + gate.peak());
+        lease.reclaim(new AgentBackend.Cancel());
+        check(gate.running() == 0, "a reclaim after leaving does nothing");
+
+        // A reclaim must not stop the turn holding the very slot it waits for from taking its own process slot: that turn
+        // would keep its provider slot for ever and the reclaim would wait behind it (both stuck, all scheduling frozen).
+        TeamRunner.Gate tight = new TeamRunner.Gate(1, 1);
+        Team.Agent asker = new Team.Agent("ask", "Asker", "claude", "", "", ""),
+                peer = new Team.Agent("peer", "Peer", "claude", "", "", ""),
+                elsewhere = new Team.Agent("other", "Other", "codex", "", "", "");
+        TeamRunner.Gate.Lease lent = tight.enter(asker, "jobA", new AgentBackend.Cancel());
+        lent.lend();
+        TeamRunner.Gate.Lease holdsGlobal = tight.enter(elsewhere, "jobB", new AgentBackend.Cancel());
+        CompletableFuture<TeamRunner.Gate.Lease> sameProvider = CompletableFuture.supplyAsync(() -> {
+            try { return tight.enter(peer, "jobC", new AgentBackend.Cancel()); } catch (AgentBackend.Stopped e) { throw new RuntimeException(e); }
+        });
+        Thread.sleep(200);
+        check(!sameProvider.isDone(), "the same-provider turn holds its provider slot and waits for the process slot");
+        CompletableFuture<Void> takeBack = CompletableFuture.runAsync(() -> {
+            try { lent.reclaim(new AgentBackend.Cancel()); } catch (AgentBackend.Stopped e) { throw new RuntimeException(e); }
+        });
+        Thread.sleep(100);
+        holdsGlobal.run();
+        sameProvider.get(3, TimeUnit.SECONDS).run();
+        takeBack.get(3, TimeUnit.SECONDS);
+        check(lent.holdsSlots() && tight.running() == 1 && tight.peak() <= 1, "both got through: running " + tight.running() + ", peak " + tight.peak());
+        lent.run();
+        HelpDesk.root(rootBefore);
+    }
+
     static void processPlumbing() throws Exception {
         Path dir = Files.createTempDirectory("pointbridge-proc-");
         Path fixture = fixture("claude-stream.jsonl").toAbsolutePath();
@@ -1221,6 +1729,25 @@ public class RunnerTests {
             @Override public void output(String chunk) { }
         }, new AgentBackend.Cancel())), "a turn with 6 MB of stream-json finishes");
         check(CliAgent.TIMEOUT_SECONDS == 0, "agent turns have no wall-clock limit; Stop and Force Stop end them");
+
+        // A one-shot turn that ran a workflow: its progress lines stay out of the raw output (a short line stands in), and
+        // the reply is the answer given after the workflow; a workflow Claude Code stopped at its ceiling is an error step.
+        Path workflowFixture = fixture("claude-workflow.jsonl").toAbsolutePath();
+        Path oneShot = dir.resolve("workflow-claude.sh");
+        Files.writeString(oneShot, "#!/bin/sh\ncat > /dev/null\nprintf '%s' \"$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS\" > \"$(dirname \"$0\")/ceiling.txt\"\ncat '" + workflowFixture
+                + "'\necho 'Background tasks still running after 3600000ms; stopping them.' >&2\n");
+        oneShot.toFile().setExecutable(true);
+        StringBuilder workflowRaw = new StringBuilder();
+        List<String> errorSteps = new ArrayList<>();
+        String answer = new CliAgent(oneShot.toString(), limited.toString()).run(claudeTurn, new AgentBackend.Listener() {
+            @Override public void activity(String kind, String detail, String path) { if (kind.equals("error")) errorSteps.add(detail); }
+            @Override public void doing(String text) { }
+            @Override public void output(String chunk) { workflowRaw.append(chunk); }
+        }, new AgentBackend.Cancel());
+        check(answer.equals("quick result: {\"reply\":\"pong\"}"), "the one-shot reply is the follow-up answer: " + answer);
+        check(!workflowRaw.toString().contains("\"task_progress\"") && workflowRaw.toString().contains("(workflow probe-quick: Probe: one tiny agent replies pong · "), "progress stays out of the raw output: " + workflowRaw);
+        check(Files.readString(dir.resolve("ceiling.txt")).equals("3600000"), "the ceiling reaches the CLI");
+        check(errorSteps.equals(List.of("Claude Code stopped a workflow still running after 60 minutes")), "the ceiling's stop is reported: " + errorSteps);
 
         var codexTurn = new AgentBackend.Turn(new Team.Agent("b", "B", "codex", "", "R", ""), AgentBackend.Purpose.WORK, "SYS", "p", dir, true);
         expectLimit(() -> agent.run(codexTurn, listener, new AgentBackend.Cancel()), "limit from a failing codex process");

@@ -110,6 +110,40 @@ final class ChatDemo {
         app.processes.step(ROUTED_LIVE, "read", "Read src/CanvasView.java", "src/CanvasView.java", null, null, followUp + 8_000);
         app.processes.step(ROUTED_LIVE, "search", "Searched for “hoverAlpha” in src", "src", null, null, followUp + 12_000);
 
+        // A Claude agent on ultracode running a workflow: its live turn shows the workflow's phases and agents.
+        long flowAt = System.currentTimeMillis() - 72_000;
+        post(c, "agent:core-dev", "user", "Review the auth module and fix what you find.", Conversations.Kind.TEXT, flowAt - 2_000);
+        post(c, "agent:core-dev", "core-dev", "Launched a workflow to review the auth module; I'll summarise when it finishes.", Conversations.Kind.TEXT, flowAt + 20_000);
+        app.processes.start(WORKFLOW, "agent:core-dev", "core-dev", "chat", "Reading your message", flowAt);
+        app.processes.step(WORKFLOW, "think", "Big enough to split: explore, then fix in parallel.", null, null, null, flowAt + 4_000);
+        app.processes.step(WORKFLOW, "workflow", "Workflow review-auth", null, "/tmp/review-auth.js", "demo-flow", flowAt + 9_000);
+        app.processes.result(WORKFLOW, "demo-flow", """
+                Phase 1 · Explore — 2 of 2 done
+                  done     auth-reader · haiku · 12.1k tokens · 9 tools · 41s
+                  done     route-map · haiku · 8.0k tokens · 5 tools · 30s
+                Phase 2 · Fix — 1 of 3 done
+                  done     fixer-1 · sonnet · 6.4k tokens · 4 tools · 22s
+                  running  fixer-2 · sonnet · 3.0k tokens · 2 tools
+                  queued   fixer-3
+                Workflow review-auth: Review the auth module — running · 29.5k tokens · 20 tool calls · 1m 3s""", null, false);
+        app.doing.put("core-dev", "Workflow review-auth · Fix · 3/5 agents · 29.5k tokens");
+
+        // A question between connected bubbles: the asker's step with the answer, and the consult under its note in the helper's chat.
+        long askAt = now + 6 * 60_000;
+        post(c, "agent:ui-dev", "user", "Wire the picker to the provider list.", Conversations.Kind.TEXT, askAt);
+        AgentProcess.Run asking = run(ASKING, "agent:ui-dev", "ui-dev", "chat", askAt + 1_000, askAt + 80_000, AgentProcess.Status.DONE);
+        asking.add("read", "Read src/Overlays.java", "src/Overlays.java", null, null, askAt + 5_000);
+        asking.add("ask", "Asked Core lead: Where does the installed-CLI check live, and is it cached?", null,
+                "/tmp/pointbridge-ask-demo/ui-dev/ask 'Core lead' \"Where does the installed-CLI check live, and is it cached?\"", "demo-ask", askAt + 8_000);
+        asking.result("demo-ask", "Answer from Core lead (Core team) to #3, after 41s:\nIcons.installed(cli) in src/Icons.java; it runs `which` once per launch and caches the result in INSTALLED.", 0, false);
+        asking.add("edit", "Edited src/Overlays.java", "src/Overlays.java", null, null, askAt + 60_000);
+        post(c, "agent:ui-dev", "ui-dev", "Wired the picker to Icons.installed (asked Core lead where the check lives); missing CLIs show disabled.", Conversations.Kind.TEXT, askAt + 80_000, asking);
+        AgentProcess.Run consult = run(CONSULT, "agent:core", "core", "consult", askAt + 9_000, askAt + 50_000, AgentProcess.Status.DONE);
+        consult.add("ask", "Answering UI engineer: Where does the installed-CLI check live, and is it cached?", null, null, null, askAt + 9_000);
+        consult.add("search", "Searched for “installed” in src", "src", null, null, askAt + 20_000);
+        consult.add("message", "Icons.installed(cli) in src/Icons.java; it runs which once per launch and caches it.", null, null, null, askAt + 48_000);
+        post(c, "agent:core", "system", "Answered UI engineer's question #3 (41s): “Where does the installed-CLI check live, and is it cached?”", Conversations.Kind.SYSTEM, askAt + 50_000, consult);
+
         c.open.clear();
         c.open.addAll(List.of(MAIN, UI, "agent:ui", CORE, "agent:core"));
         c.thread(UI).unread = 3;
@@ -118,7 +152,7 @@ final class ChatDemo {
         c.thread(UI).unread = 3;
     }
 
-    static final String CHIPS = "demo-chips", LIVE = "demo-live", ROUTED_LIVE = "demo-routed-live";
+    static final String CHIPS = "demo-chips", LIVE = "demo-live", ROUTED_LIVE = "demo-routed-live", WORKFLOW = "demo-workflow", ASKING = "demo-asking", CONSULT = "demo-consult";
     /** The lead's own chat stands in for a router's chat. */
     private static final String ROUTER = "agent:lead";
 
@@ -217,8 +251,33 @@ final class ChatDemo {
                 app.execution = busy(app.execution, true);
                 return "process-routed";
             }
+            case 13 -> {
+                app.execution = busy(app.execution, false);
+                app.chat.openProcess("demo-routed-work", false);
+                app.chat.open("agent:core-dev");
+                app.chat.openProcess(WORKFLOW, true);
+                app.chat.openStep(WORKFLOW, 1);
+                app.execution = busy(app.execution, true);
+                return "process-workflow";
+            }
+            case 14 -> {
+                app.execution = busy(app.execution, false);
+                app.chat.open("agent:ui-dev");
+                app.chat.openProcess(ASKING, true);
+                app.chat.openStep(ASKING, 1);
+                return "process-ask";
+            }
+            case 15 -> {
+                app.chat.open("agent:core");
+                app.chat.openProcess(CONSULT, true);
+                return "process-consult";
+            }
             default -> {
                 Palette.apply(Palette.THEMES.getFirst());
+                app.chat.openProcess(WORKFLOW, false);
+                app.chat.openProcess(ASKING, false);
+                app.chat.openProcess(CONSULT, false);
+                app.processes.end(WORKFLOW, AgentProcess.Status.DONE, System.currentTimeMillis());
                 app.chat.openProcess(CHIPS, false);
                 app.chat.openProcess("demo-plan", false);
                 app.processes.end(LIVE, AgentProcess.Status.DONE, System.currentTimeMillis());

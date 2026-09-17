@@ -18,8 +18,14 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/** A link ribbon: screen points in dp, its width in dp and colour (ARGB, themed). */
-internal class LinkDraw(val points: FloatArray, val width: Float, val argb: Int, val fade: Float)
+/**
+ * A link ribbon: screen points in dp, its width in dp and colour (ARGB, themed). [fade] is how far its ends fade in (dp,
+ * 0 for none); with [dash] > 0 it is drawn as dashes that long with [gap] between them (dp, so the same at any zoom).
+ */
+internal class LinkDraw(val points: FloatArray, val width: Float, val argb: Int, val fade: Float, val dash: Float = 0f, val gap: Float = 0f)
+
+/** A round mark on a link (a *Hierarchy + communication* connection's dots): centre and radius in dp. */
+internal class DotDraw(val x: Float, val y: Float, val radius: Float, val argb: Int)
 
 /** One bubble's glass: circles (x, y, r in dp), an optional card box (x, y, w, h, radius in dp) and its look. */
 internal class BubbleDraw(
@@ -45,6 +51,8 @@ internal class Frame(
     val links: List<LinkDraw>, val bubbles: List<BubbleDraw>, val agents: List<AgentDraw>,
     val topBubbles: List<BubbleDraw>, val topAgents: List<AgentDraw>,
     val card: FloatArray, val itemsT: Float, val labels: List<Label>, val labelColor: Int,
+    /** Marks on links, and the questions travelling along them, drawn over the links. */
+    val dots: List<DotDraw> = emptyList(), val pulses: List<LinkDraw> = emptyList(),
 )
 
 /**
@@ -169,7 +177,11 @@ internal class CanvasRenderer(private val context: Context, private val frames: 
         if (ready && f.mode != 0) drawBackdrop(f)
         glEnable(GL_BLEND)
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-        if (ready) for (link in f.links) ribbon(link, s)
+        if (ready) {
+            for (link in f.links) ribbon(link, s)
+            for (d in f.dots) drawDot(d, s)
+            for (pulse in f.pulses) ribbon(pulse, s)
+        }
 
         // 2. The frosted copy the glass body shows.
         val glass = ready && (f.bubbles.isNotEmpty() || f.topBubbles.isNotEmpty())
@@ -337,56 +349,118 @@ internal class CanvasRenderer(private val context: Context, private val frames: 
 
     // ── Links ─────────────────────────────────────────────────────────────
 
-    /** CanvasView.ribbon: one feathered strip whose ends fade in over the stretch under the glass and a little beyond. */
+    private var ribbonX = FloatArray(128)
+    private var ribbonY = FloatArray(128)
+    private var ribbonNx = FloatArray(128)
+    private var ribbonNy = FloatArray(128)
+    private var ribbonA = FloatArray(128)
+
+    /**
+     * CanvasView.ribbon: one feathered strip whose ends fade in over the stretch under the glass and a little beyond. A
+     * dashed link is its dashes in the same strip: each dash's ends are repeated with alpha 0, so the stretch across a gap
+     * is transparent, and a dash's own vertices keep the line's alpha (fading only near the link's ends).
+     */
     private fun ribbon(link: LinkDraw, s: Float) {
-        val pts = link.points
-        val n = pts.size / 2
-        if (n < 2) return
+        val src = link.points
+        if (src.size < 4) return
+        val pieces = if (link.dash > 0f) dashes(src, link.dash, link.gap) else listOf(src)
+        if (pieces.isEmpty()) return
+        val period = (link.dash + link.gap) * s
         val half = max(link.width * s, 1f) / 2
         val feather = 1f
-        val nx = FloatArray(n); val ny = FloatArray(n); val along = FloatArray(n)
-        for (k in 0 until n) {
-            val ia = max(0, k - 1); val ib = min(n - 1, k + 1)
-            var tx = (pts[ib * 2] - pts[ia * 2]) * s
-            var ty = (pts[ib * 2 + 1] - pts[ia * 2 + 1]) * s
-            var len = hypot(tx, ty)
-            if (len < 1e-4f) { tx = 1f; ty = 0f; len = 1f }
-            nx[k] = -ty / len; ny[k] = tx / len
-            if (k > 0) along[k] = along[k - 1] + hypot((pts[k * 2] - pts[k * 2 - 2]) * s, (pts[k * 2 + 1] - pts[k * 2 - 1]) * s)
+        val length = polylineLength(src) * s
+        val fade = if (link.fade <= 0f) 0f else min(.35f * length, link.fade * s)
+        val ca = a(link.argb)
+        var count = (pieces.size - 1) * 2
+        for (p in pieces) count += p.size / 2
+        if (ribbonX.size < count) {
+            val size = count * 2
+            ribbonX = FloatArray(size); ribbonY = FloatArray(size); ribbonNx = FloatArray(size); ribbonNy = FloatArray(size); ribbonA = FloatArray(size)
         }
-        val length = along[n - 1]
-        val fade = min(.35f * length, link.fade * s)
-        val need = n * 2 * 6
+        var v = 0
+        fun put(x: Float, y: Float, nx: Float, ny: Float, alpha: Float) {
+            ribbonX[v] = x; ribbonY[v] = y; ribbonNx[v] = nx; ribbonNy[v] = ny; ribbonA[v] = alpha
+            v++
+        }
+        for ((index, pts) in pieces.withIndex()) {
+            val n = pts.size / 2
+            var along = if (link.dash > 0f) index * period else 0f
+            for (k in 0 until n) {
+                val ia = max(0, k - 1); val ib = min(n - 1, k + 1)
+                var tx = (pts[ib * 2] - pts[ia * 2]) * s
+                var ty = (pts[ib * 2 + 1] - pts[ia * 2 + 1]) * s
+                var len = hypot(tx, ty)
+                if (len < 1e-4f) { tx = 1f; ty = 0f; len = 1f }
+                val nx = -ty / len; val ny = tx / len
+                if (k > 0) along += hypot((pts[k * 2] - pts[k * 2 - 2]) * s, (pts[k * 2 + 1] - pts[k * 2 - 1]) * s)
+                val px = pts[k * 2] * s; val py = pts[k * 2 + 1] * s
+                val fa = if (fade <= 0f) ca else ramp(fade, along) * ramp(fade, length - along) * ca
+                if (k == 0 && index > 0) put(px, py, nx, ny, 0f)
+                put(px, py, nx, ny, fa)
+                if (k == n - 1 && index < pieces.size - 1) put(px, py, nx, ny, 0f)
+            }
+        }
+        val need = v * 2 * 6
         if (colorBuffer.capacity() < need) colorBuffer = floats(need * 2)
         glUseProgram(color)
         glUniform2f(loc(color, "viewport"), fbW.toFloat(), fbH.toFloat())
         glBindVertexArray(colorVao)
         glBindBuffer(GL_ARRAY_BUFFER, colorVbo)
-        val cr = r(link.argb); val cg = g(link.argb); val cb = b(link.argb); val ca = a(link.argb)
+        val cr = r(link.argb); val cg = g(link.argb); val cb = b(link.argb)
         // core, left feather, right feather
         for (strip in 0..2) {
             colorBuffer.clear()
-            for (k in 0 until n) {
-                val px = pts[k * 2] * s; val py = pts[k * 2 + 1] * s
-                val fa = ramp(fade, along[k]) * ramp(fade, length - along[k]) * ca
+            for (k in 0 until v) {
+                val px = ribbonX[k]; val py = ribbonY[k]; val nx = ribbonNx[k]; val ny = ribbonNy[k]; val fa = ribbonA[k]
                 when (strip) {
                     0 -> {
-                        vertex(px + nx[k] * half, py + ny[k] * half, cr, cg, cb, fa)
-                        vertex(px - nx[k] * half, py - ny[k] * half, cr, cg, cb, fa)
+                        vertex(px + nx * half, py + ny * half, cr, cg, cb, fa)
+                        vertex(px - nx * half, py - ny * half, cr, cg, cb, fa)
                     }
                     1 -> {
-                        vertex(px + nx[k] * half, py + ny[k] * half, cr, cg, cb, fa)
-                        vertex(px + nx[k] * (half + feather), py + ny[k] * (half + feather), cr, cg, cb, 0f)
+                        vertex(px + nx * half, py + ny * half, cr, cg, cb, fa)
+                        vertex(px + nx * (half + feather), py + ny * (half + feather), cr, cg, cb, 0f)
                     }
                     else -> {
-                        vertex(px - nx[k] * half, py - ny[k] * half, cr, cg, cb, fa)
-                        vertex(px - nx[k] * (half + feather), py - ny[k] * (half + feather), cr, cg, cb, 0f)
+                        vertex(px - nx * half, py - ny * half, cr, cg, cb, fa)
+                        vertex(px - nx * (half + feather), py - ny * (half + feather), cr, cg, cb, 0f)
                     }
                 }
             }
             colorBuffer.flip()
             glBufferData(GL_ARRAY_BUFFER, colorBuffer.remaining() * 4, colorBuffer, GL_STREAM_DRAW)
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, n * 2)
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, v * 2)
+        }
+    }
+
+    /** A small filled disc with a one-pixel feathered rim. */
+    private fun drawDot(dot: DotDraw, s: Float) {
+        val steps = 16
+        val cx = dot.x * s; val cy = dot.y * s
+        val rad = max(dot.radius * s, .75f)
+        val need = (steps + 1) * 2 * 6
+        if (colorBuffer.capacity() < need) colorBuffer = floats(need * 2)
+        glUseProgram(color)
+        glUniform2f(loc(color, "viewport"), fbW.toFloat(), fbH.toFloat())
+        glBindVertexArray(colorVao)
+        glBindBuffer(GL_ARRAY_BUFFER, colorVbo)
+        val cr = r(dot.argb); val cg = g(dot.argb); val cb = b(dot.argb); val ca = a(dot.argb)
+        for (ring in 0..1) {
+            colorBuffer.clear()
+            for (i in 0..steps) {
+                val angle = (i * 2 * Math.PI / steps).toFloat()
+                val ux = kotlin.math.cos(angle); val uy = kotlin.math.sin(angle)
+                if (ring == 0) {
+                    vertex(cx, cy, cr, cg, cb, ca)
+                    vertex(cx + ux * rad, cy + uy * rad, cr, cg, cb, ca)
+                } else {
+                    vertex(cx + ux * rad, cy + uy * rad, cr, cg, cb, ca)
+                    vertex(cx + ux * (rad + 1f), cy + uy * (rad + 1f), cr, cg, cb, 0f)
+                }
+            }
+            colorBuffer.flip()
+            glBufferData(GL_ARRAY_BUFFER, colorBuffer.remaining() * 4, colorBuffer, GL_STREAM_DRAW)
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, (steps + 1) * 2)
         }
     }
 

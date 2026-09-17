@@ -6,7 +6,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.pointbridge.remote.net.AskEnded
 import dev.pointbridge.remote.net.Snapshot
+import dev.pointbridge.remote.net.Team
 import dev.pointbridge.remote.ui.theme.Palette
 import dev.pointbridge.remote.ui.theme.THEMES
 import kotlin.math.abs
@@ -17,11 +19,14 @@ import kotlin.math.pow
 
 /**
  * A menu item; a null action is a divider. A [toggle] row shows a switch in that state and stays open when
- * tapped, calling [onToggle] with the new value; [enabled] false dims it.
+ * tapped, calling [onToggle] with the new value; [enabled] false dims it (a plain row then keeps the menu open and
+ * runs its action, which says why). A [radio] toggle is one of several choices: tapping an off one closes the menu and
+ * calls [onToggle] with true, tapping the chosen one does nothing. An [info] row is dimmed text that can't be tapped.
  */
 internal class MenuItem(
     val icon: Int, val label: String, val danger: Boolean = false,
     val toggle: Boolean? = null, val enabled: Boolean = true, val onToggle: ((Boolean) -> Unit)? = null,
+    val radio: Boolean = false, val info: Boolean = false,
     val action: (() -> Unit)?,
 )
 
@@ -33,12 +38,33 @@ internal class Menu(
     val card: String?, val x: Float, val y: Float, val title: String?, val subtitle: String?, val items: List<MenuItem>, val agent: String?,
     /** Space kept between the anchor and a flat menu, so it opens beside (not over) the agent it belongs to. */
     val gap: Float = 0f,
+    /** The connection a link menu belongs to; it stays lit while the menu is open. */
+    val link: Team.Connection? = null,
+    /** A flat menu's widest size (dp); it narrows to fit the screen. */
+    val width: Float = 280f,
 ) {
     val height: Float get() = K.MENU_PAD * 2 + (if (title != null) K.HEADER else 0f) + items.sumOf { (if (it.action == null) K.SEPARATOR else K.ITEM).toDouble() }.toFloat()
 }
 
 /** A label drawn over the canvas (bubble names). Centre x, top y in dp. */
 internal class Label(val text: String, val x: Float, val y: Float, val alpha: Float)
+
+/** One drawn connection's screen polyline (dp), kept so a touch can find it. */
+internal class LinkHit(val points: FloatArray, val conn: Team.Connection)
+
+/**
+ * The connection whose line passes nearest (x, y), or null when none comes within [slop] dp. Links are tested in the
+ * order they were drawn and the nearest wins, so two that cross are told apart by which one the finger is closer to.
+ */
+internal fun nearestLink(hits: List<LinkHit>, x: Float, y: Float, slop: Float): Team.Connection? {
+    var best: Team.Connection? = null
+    var bestD = slop
+    for (hit in hits) {
+        val d = distanceToPolyline(hit.points, x, y)
+        if (d < bestD) { bestD = d; best = hit.conn }
+    }
+    return best
+}
 
 /**
  * The team canvas's state and motion, on the main thread: agent and bubble positions easing toward what the
@@ -81,6 +107,8 @@ internal class CanvasController {
     // Touch state.
     var pressedAgent: String? = null
     var pressedBubble: String? = null
+    /** A connection under the finger, lit while pressed. */
+    var pressedLink: Team.Connection? = null
     val selection = LinkedHashSet<String>()
     var selected: String? = null
 
@@ -123,6 +151,15 @@ internal class CanvasController {
     var labels: List<Label> = emptyList(); private set
     var blobs: List<Blob> = emptyList(); private set
     private var ghost: Blob? = null
+
+    /** Each drawn link's screen polyline (dp), for touches; rebuilt every frame. */
+    private val linkHits = ArrayList<LinkHit>()
+    /** When the phone first saw each open question, so its pulse keeps a steady phase. */
+    private val askSeen = HashMap<Int, Long>()
+    /** Answered questions whose answer is travelling back along the link (one pass). */
+    private class Returning(val ended: AskEnded, val startMs: Long)
+    private val returning = ArrayList<Returning>()
+    private var pulsing = false
 
     private var view: GLSurfaceView? = null
     private var running = false
@@ -201,6 +238,8 @@ internal class CanvasController {
         selection.retainAll(ids)
         if (menu?.card != null && menu?.card !in bubbleIds) closeMenu()
         if (menu?.agent != null && menu?.agent !in ids) closeMenu()
+        // A link menu describes one connection as it was: close it once that connection changed or went away.
+        menu?.link?.let { link -> if (s.team.connection(link.a, link.b) != link) closeMenu() }
         snapshot = s
         wake(.3)
     }
@@ -219,7 +258,7 @@ internal class CanvasController {
         moving = easeCamera(dt) || moving
         layoutMenu(t)
         frame = buildFrame(t, dt, s)
-        return moving || eased.animating || carry != null || bubbleDrag != null || menuAnimating(t)
+        return moving || eased.animating || carry != null || bubbleDrag != null || menuAnimating(t) || pulsing
     }
 
     private fun menuAnimating(t: Double) = menuBubble != null && t - menuAnimStart < .5 * max(1.0, animScale()) || (menu != null && t - menuOpenedAt < .3)
@@ -449,7 +488,7 @@ internal class CanvasController {
 
     /** A flat menu's rectangle: at its anchor, kept on screen and flipped above when it would run into the Live sheet. */
     fun flatRect(m: Menu): FloatArray {
-        val mw = min(280f, w - 24)
+        val mw = min(m.width, w - 24)
         val mh = m.height
         val x = clamp(m.x - 24, 12f, max(12f, w - 12 - mw))
         val below = m.y + m.gap
@@ -536,6 +575,16 @@ internal class CanvasController {
             if (d < bestD) { bestD = d; best = b.id }
         }
         return best
+    }
+
+    /** The connection whose line passes nearest (x, y) dp, within a finger's reach, or null. */
+    fun hitLink(x: Float, y: Float): Team.Connection? = nearestLink(linkHits, x, y, LINK_SLOP)
+
+    /** A question ended (the `ask` event): an answer travels back along its link once. */
+    fun onAskEnded(e: AskEnded) {
+        if (e.state != "answered") return
+        returning += Returning(e, System.currentTimeMillis())
+        wake()
     }
 
     /** An agent's position on screen (dp). */
@@ -666,19 +715,70 @@ internal class CanvasController {
         val focus = pressedBubble ?: menuBubble
         val byId = blobs.associateBy { it.id }
         val links = ArrayList<LinkDraw>()
-        for (child in blobs) {
-            // A shared team has a link from every bubble that controls it.
-            for (parentId in child.bubble?.parents.orEmpty()) {
-                val parent = byId[parentId] ?: continue
-                if (parent === child) continue
-                val pts = linkCurve(parent, child) ?: continue
-                for (i in 0 until pts.size / 2) { pts[i * 2] = sx(pts[i * 2]); pts[i * 2 + 1] = sy(pts[i * 2 + 1]) }
-                val hot = child.id == focus || parent.id == focus
-                val hotT = eased.ease("link.hot." + child.id + "." + parent.id, hot, dt)
-                links += LinkDraw(pts, 1.1f, alpha(pal.map(K.LINE), .3f + .3f * hotT), K.LINK_INSET * zoom + 50)
+        val dots = ArrayList<DotDraw>()
+        val pulses = ArrayList<LinkDraw>()
+        linkHits.clear()
+        val nowMs = System.currentTimeMillis()
+        val reduced = s.settings.reducedMotion || animScale() <= 0.0
+        val openIds = s.asks.mapTo(HashSet()) { it.id }
+        askSeen.keys.retainAll(openIds)
+        for (ask in s.asks) askSeen.getOrPut(ask.id) { nowMs }
+        returning.removeAll { nowMs - it.startMs > RETURN_MS }
+        pulsing = false
+        val line = pal.map(K.LINE)
+        val menuLink = menu?.link
+        // Every connection once (a shared team has a link from each controller): Hierarchy is a line with a chevron
+        // while lit, Hierarchy + communication adds two dots at its middle, Communication is dashed.
+        for (conn in team.connections) {
+            val from = byId[conn.a] ?: continue
+            val to = byId[conn.b] ?: continue
+            if (from === to) continue
+            val pts = linkCurve(from, to) ?: continue
+            for (i in 0 until pts.size / 2) { pts[i * 2] = sx(pts[i * 2]); pts[i * 2 + 1] = sy(pts[i * 2 + 1]) }
+            val asks = s.asks.filter { conn.joins(it.fromBubble, it.toBubble) }
+            val hot = conn.a == focus || conn.b == focus || pressedLink?.joins(conn.a, conn.b) == true ||
+                menuLink?.joins(conn.a, conn.b) == true || asks.isNotEmpty()
+            val hotT = eased.ease("link.hot." + Team.pair(conn.a, conn.b), hot, dt)
+            val fade = K.LINK_INSET * zoom + 50
+            val length = polylineLength(pts)
+            linkHits += LinkHit(pts, conn)
+            if (conn.mode == Team.LinkMode.TALK) {
+                links += LinkDraw(pts, 1.1f, alpha(line, .26f + .29f * hotT), fade, 6f, 5f)
+            } else {
+                val lineAlpha = .3f + .3f * hotT
+                links += LinkDraw(pts, 1.1f, alpha(line, lineAlpha), fade)
+                if (hotT > .01f && length > 24f) {
+                    // A chevron pointing from the controller to the team it hands jobs to.
+                    val at = arcPoint(pts, length * .55f)
+                    for (sign in intArrayOf(1, -1)) {
+                        val angle = Math.toRadians(35.0 * sign)
+                        val c = kotlin.math.cos(angle).toFloat(); val sn = kotlin.math.sin(angle).toFloat()
+                        val wx = at[2] * c - at[3] * sn; val wy = at[2] * sn + at[3] * c
+                        links += LinkDraw(floatArrayOf(at[0] - wx * 7f, at[1] - wy * 7f, at[0], at[1]), 1.1f, alpha(line, .8f * hotT), 0f)
+                    }
+                }
+                if (conn.mode == Team.LinkMode.BOTH && length > 24f) {
+                    for (offset in floatArrayOf(-6f, 6f)) {
+                        val at = arcPoint(pts, length / 2 + offset)
+                        dots += DotDraw(at[0], at[1], 1.6f, alpha(line, min(1f, lineAlpha * 1.5f)))
+                    }
+                }
             }
+            // Questions travel from the asking bubble to the one answering; an answer comes back once.
+            if (reduced || length < PULSE * 1.5f) continue
+            val back = returning.filter { conn.joins(it.ended.fromBubble, it.ended.toBubble) }
+            val shown = asks.take(3)
+            val text = pal.map(0xffededed)
+            for ((i, ask) in shown.withIndex()) {
+                val phase = (((nowMs - (askSeen[ask.id] ?: nowMs)) % ASK_MS) / ASK_MS.toFloat() + i / shown.size.toFloat()) % 1f
+                pulse(pts, length, easeInOut(phase), ask.fromBubble == conn.a, text)?.let { pulses += it }
+            }
+            for (r in back.take(3 - shown.size)) {
+                val t = easeInOut((nowMs - r.startMs) / RETURN_MS.toFloat())
+                pulse(pts, length, t, r.ended.toBubble == conn.a, text)?.let { pulses += it }
+            }
+            if (shown.isNotEmpty() || back.isNotEmpty()) pulsing = true
         }
-
         val bubbles = ArrayList<BubbleDraw>()
         val topBubbles = ArrayList<BubbleDraw>()
         val drawn = blobs.filter { it.glass > .01f } + listOfNotNull(ghost?.takeIf { it.glass > .01f })
@@ -775,7 +875,23 @@ internal class CanvasController {
             if (light) pal.map(0xff262626) else pal.map(0xffffffff),
             masses, massCount, links, bubbles, agentDraws, topBubbles, topAgents,
             floatArrayOf(cardX, cardY, cardW, cardH), if (menuBubble != null) menuItemsT else 0f, labels, pal.map(0xffededed),
+            dots, pulses,
         )
+    }
+
+    /** A bright stretch [PULSE] dp long at progress [t] along a link, travelling from its start when [forward]. */
+    private fun pulse(pts: FloatArray, length: Float, t: Float, forward: Boolean, colour: Int): LinkDraw? {
+        val room = length - PULSE
+        val start = if (forward) t * room else (1 - t) * room
+        return slice(pts, start, start + PULSE)?.let { LinkDraw(it, 1.6f, alpha(colour, .9f), 0f) }
+    }
+
+    internal companion object {
+        /** How far a touch may sit from a link's line and still hit it (dp): a finger's reach. */
+        const val LINK_SLOP = 14f
+        const val PULSE = 16f
+        const val ASK_MS = 1400L
+        const val RETURN_MS = 700L
     }
 
     private fun bubbleSelected(b: Blob): Boolean {

@@ -26,7 +26,8 @@ sealed interface Dialog {
     data class EditAgent(val id: String) : Dialog
     data class AddAgent(val bubble: String?) : Dialog
     data class RenameBubble(val id: String) : Dialog
-    data class ChooseParent(val id: String) : Dialog
+    /** Which bubbles [id] is connected to, and how: hierarchy, communication, or both (REMOTE.md, /v1/bubble/connections). */
+    data class Connections(val id: String) : Dialog
     data class GroupAgents(val ids: List<String>) : Dialog
     data class Confirm(val title: String, val text: String, val action: String, val danger: Boolean = false, val onConfirm: () -> Unit) : Dialog
     data class PairLink(val uri: String) : Dialog
@@ -172,7 +173,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     fun run(path: String, body: JSONObject = JSONObject(), quiet: Boolean = false, then: (CommandResult) -> Unit = {}) {
         scope.launch {
             val result = remote.command(path, body)
-            if (!result.ok) toast(result.error ?: "That didn't work.", ToastKind.WARN)
+            // A desktop older than the command answers a bare "Not found".
+            if (!result.ok) toast(if (result.error == "Not found" && path in NEWER_COMMANDS) "Update Pointbridge on the PC to use this." else result.error ?: "That didn't work.", ToastKind.WARN)
             else if (!quiet && !result.message.isNullOrBlank()) toast(result.message, ToastKind.OK)
             then(result)
         }
@@ -247,6 +249,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
 
     companion object {
         const val MAX_ATTACHMENTS = 10
+        /** Commands desktops up to Pointbridge 0.9.8 don't know (connection modes and asking for help). */
+        private val NEWER_COMMANDS = setOf("/v1/bubble/link", "/v1/bubble/connections", "/v1/ask/stop")
         val IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
     }
 }

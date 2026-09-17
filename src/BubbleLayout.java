@@ -10,6 +10,12 @@ import java.util.*;
  * it jobs. Agent-level reporting lines ({@link Team.Agent#parent()}) are derived from each bubble's
  * primary (first) controller by {@link #syncAgents}, so they stay a single-headed tree and older code
  * and saved teams stay valid.
+ *
+ * <p>Every pair of bubbles has at most one connection, in one of three modes: <em>Hierarchy</em> (one controls the
+ * other: it's in {@link Bubble#parents}), <em>Hierarchy + communication</em> (the controller is also in the child's
+ * {@link Bubble#talk}: the agents on both sides may ask each other for help) or <em>Communication</em> (the pair is in
+ * {@link #peers}: no control at all, just a two-way help channel). Only hierarchy counts for loops; communication may join
+ * any two bubbles and never changes plans, reporting lines or who hands jobs to whom. Nothing changes mode by itself.
  */
 final class BubbleLayout {
     static final class Bubble {
@@ -18,6 +24,8 @@ final class BubbleLayout {
         final LinkedHashSet<String> members = new LinkedHashSet<>();
         /** Ids of the bubbles with power over this one, in order (the first is its primary parent); empty for the main bubble and unattached bubbles. */
         final List<String> parents = new ArrayList<>();
+        /** Ids of controllers in {@link #parents} whose connection also communicates (Hierarchy + communication); always a subset of parents. */
+        final LinkedHashSet<String> talk = new LinkedHashSet<>();
         /** Anchor the members float around, in world units. NaN until placed. */
         float x = Float.NaN, y = Float.NaN;
 
@@ -40,8 +48,31 @@ final class BubbleLayout {
         @Override public String toString() { return name; }
     }
 
+    /** A connection's mode: control only, control and communication, or communication only. */
+    enum Link { HIERARCHY, BOTH, TALK }
+
+    /**
+     * One connection. For HIERARCHY and BOTH {@code controller} has power over {@code child} ({@code a} is the controller,
+     * {@code b} the child); for TALK both are null and {@code a}, {@code b} come in layout order.
+     */
+    record Connection(Bubble controller, Bubble child, Bubble a, Bubble b, Link mode) {
+        /** The bubble at the other end from {@code from}. */
+        Bubble other(Bubble from) { return a == from ? b : a; }
+    }
+
+    /**
+     * A connection of one bubble as the Connections dialog and {@code /v1/bubble/connections} give it: the other bubble's
+     * id, the mode, and for HIERARCHY/BOTH whether the other bubble controls this one (ignored for TALK).
+     */
+    record Edge(String other, Link mode, boolean otherControls) {}
+
+    /** Most communication-only pairs a saved layout may list (more are ignored as damaged). */
+    static final int MAX_PEERS = 2000;
+
     final Map<String, Point2D.Float> positions = new LinkedHashMap<>();
     final List<Bubble> bubbles = new ArrayList<>();
+    /** Communication-only connections: unordered pairs of bubble ids as "a|b" with a < b. Never also linked through parents. */
+    final Set<String> peers = new LinkedHashSet<>();
     /** Id of the main bubble; resolved lazily when missing. */
     String rootId = "";
     private boolean hierarchyLoaded;
@@ -115,6 +146,180 @@ final class BubbleLayout {
         return null;
     }
 
+    // ── Connections ───────────────────────────────────────────────────────
+
+    /** The key of an unordered pair in {@link #peers}. */
+    static String pair(String x, String y) { return x.compareTo(y) < 0 ? x + "|" + y : y + "|" + x; }
+
+    /** The connection between two bubbles, or null when they aren't connected. */
+    Connection connection(Bubble x, Bubble y) {
+        if (x == null || y == null || x == y) return null;
+        if (y.parents.contains(x.id)) return new Connection(x, y, x, y, y.talk.contains(x.id) ? Link.BOTH : Link.HIERARCHY);
+        if (x.parents.contains(y.id)) return new Connection(y, x, y, x, x.talk.contains(y.id) ? Link.BOTH : Link.HIERARCHY);
+        if (peers.contains(pair(x.id, y.id))) {
+            boolean xFirst = bubbles.indexOf(x) <= bubbles.indexOf(y);
+            return new Connection(null, null, xFirst ? x : y, xFirst ? y : x, Link.TALK);
+        }
+        return null;
+    }
+
+    /** {@code b}'s connections: its controllers (in order), then the bubbles it controls, then its communication-only ones (layout order). */
+    List<Connection> connections(Bubble b) {
+        List<Connection> out = new ArrayList<>();
+        if (b == null) return out;
+        for (Bubble p : parentsOf(b)) if (p != b) out.add(connection(p, b));
+        for (Bubble child : children(b)) out.add(connection(b, child));
+        for (Bubble other : bubbles) if (other != b && peers.contains(pair(b.id, other.id))) out.add(connection(b, other));
+        return out;
+    }
+
+    /** Every connection once: each controller link (bubbles in layout order), then each communication-only pair. */
+    List<Connection> all() {
+        List<Connection> out = new ArrayList<>();
+        for (Bubble b : bubbles) for (Bubble p : parentsOf(b)) if (p != b) out.add(connection(p, b));
+        for (String p : peers) {
+            int bar = p.indexOf('|');
+            Bubble x = bar < 0 ? null : byId(p.substring(0, bar)), y = bar < 0 ? null : byId(p.substring(bar + 1));
+            Connection c = connection(x, y);
+            if (c != null && c.mode() == Link.TALK) out.add(c);
+        }
+        return out;
+    }
+
+    /** Bubbles whose agents may ask {@code b}'s for help (and be asked): its BOTH and TALK connections, in {@link #connections} order. */
+    List<Bubble> talkPartners(Bubble b) {
+        List<Bubble> out = new ArrayList<>();
+        for (Connection c : connections(b)) if (c.mode() != Link.HIERARCHY) out.add(c.other(b));
+        return out;
+    }
+
+    /** Why two bubbles can't talk (the desktop's wording), or null: any two different existing bubbles can. */
+    String whyNotTalk(Bubble x, Bubble y) {
+        if (x == null || y == null || !bubbles.contains(x) || !bubbles.contains(y)) return "That bubble no longer exists.";
+        if (x == y) return "A bubble can't connect to itself.";
+        return null;
+    }
+
+    /** Every bubble's controllers and talk flags, and the peers, to put back when an edit is refused. */
+    private record Saved(Map<Bubble, List<String>> parents, Map<Bubble, List<String>> talk, List<String> peers) {}
+
+    private Saved saved() {
+        Map<Bubble, List<String>> parents = new IdentityHashMap<>(), talk = new IdentityHashMap<>();
+        for (Bubble b : bubbles) { parents.put(b, List.copyOf(b.parents)); talk.put(b, List.copyOf(b.talk)); }
+        return new Saved(parents, talk, List.copyOf(peers));
+    }
+
+    private void restore(Saved saved) {
+        for (Bubble b : bubbles) {
+            b.parents.clear();
+            b.parents.addAll(saved.parents().getOrDefault(b, List.of()));
+            b.talk.clear();
+            b.talk.addAll(saved.talk().getOrDefault(b, List.of()));
+        }
+        peers.clear();
+        peers.addAll(saved.peers());
+    }
+
+    /** Removes whatever connects two bubbles (a controller link either way with its talk flag, or their peer pair). */
+    private void disconnect(Bubble x, Bubble y) {
+        y.parents.remove(x.id);
+        y.talk.remove(x.id);
+        x.parents.remove(y.id);
+        x.talk.remove(y.id);
+        peers.remove(pair(x.id, y.id));
+    }
+
+    /**
+     * Sets the one connection between {@code x} and {@code y}, replacing whatever connected them: HIERARCHY and BOTH make
+     * {@code x} control {@code y} (keeping {@code x}'s place among {@code y}'s controllers when it already was one, else
+     * last), TALK makes them communicate only, null removes the connection. A refusal (loop, the main bubble, itself) throws
+     * with the desktop's wording and changes nothing.
+     */
+    void setConnection(Bubble x, Bubble y, Link mode) {
+        String why = whyNotTalk(x, y);
+        if (why != null) throw new IllegalArgumentException(why);
+        Saved before = saved();
+        int at = y.parents.indexOf(x.id);
+        disconnect(x, y);
+        if (mode == null) return;
+        if (mode == Link.TALK) {
+            peers.add(pair(x.id, y.id));
+            return;
+        }
+        why = whyNotParent(y, x);
+        if (why != null) {
+            restore(before);
+            throw new IllegalArgumentException(why);
+        }
+        if (at >= 0) y.parents.add(Math.min(at, y.parents.size()), x.id); else y.parents.add(x.id);
+        if (mode == Link.BOTH) y.talk.add(x.id);
+    }
+
+    /**
+     * Makes {@code edges} the complete set of {@code b}'s connections (the Connections dialog's Save): bubbles left out are
+     * disconnected from it. Edges whose other bubble controls {@code b} become its controllers in list order (the first
+     * its main controller); for the others {@code b} joins their controllers, keeping its place where it was one. Checked
+     * in order, so two edges that would loop together are refused too; a refusal throws and changes nothing.
+     */
+    void applyConnections(Bubble b, List<Edge> edges) {
+        if (b == null || !bubbles.contains(b)) throw new IllegalArgumentException("That bubble no longer exists.");
+        Saved before = saved();
+        try {
+            Map<String, Integer> places = new HashMap<>();
+            for (Bubble o : bubbles) if (o.parents.contains(b.id)) places.put(o.id, o.parents.indexOf(b.id));
+            b.parents.clear();
+            b.talk.clear();
+            for (Bubble o : bubbles) { o.parents.remove(b.id); o.talk.remove(b.id); }
+            peers.removeIf(p -> p.startsWith(b.id + "|") || p.endsWith("|" + b.id));
+            Set<String> seen = new HashSet<>();
+            for (Edge e : edges) {
+                Bubble other = e == null ? null : byId(e.other());
+                if (other == null || e.mode() == null) throw new IllegalArgumentException("That bubble no longer exists.");
+                if (other == b) throw new IllegalArgumentException("A bubble can't connect to itself.");
+                if (!seen.add(other.id)) throw new IllegalArgumentException("“" + other.name + "” is listed twice.");
+                if (e.mode() == Link.TALK) {
+                    peers.add(pair(b.id, other.id));
+                } else if (e.otherControls()) {
+                    String why = whyNotParent(b, other);
+                    if (why != null) throw new IllegalArgumentException(why);
+                    b.parents.add(other.id);
+                    if (e.mode() == Link.BOTH) b.talk.add(other.id);
+                } else {
+                    String why = whyNotParent(other, b);
+                    if (why != null) throw new IllegalArgumentException(why);
+                    Integer at = places.get(other.id);
+                    if (at != null) other.parents.add(Math.min(at, other.parents.size()), b.id); else other.parents.add(b.id);
+                    if (e.mode() == Link.BOTH) other.talk.add(b.id);
+                }
+            }
+        } catch (RuntimeException e) {
+            restore(before);
+            throw e;
+        }
+    }
+
+    /**
+     * Keeps connections consistent (end of {@link #reconcile}): talk flags only on existing controllers, peers only between
+     * two different existing bubbles, and a peer pair that is also hierarchy-linked (a hand-edited file, or a promotion)
+     * becomes that link with communication.
+     */
+    private void enforceConnections() {
+        for (Bubble b : bubbles) b.talk.removeIf(id -> !b.parents.contains(id));
+        List<String> kept = new ArrayList<>();
+        for (String p : peers) {
+            int bar = p.indexOf('|');
+            if (bar < 0 || p.indexOf('|', bar + 1) >= 0) continue;
+            Bubble x = byId(p.substring(0, bar)), y = byId(p.substring(bar + 1));
+            if (x == null || y == null || x == y) continue;
+            if (y.parents.contains(x.id)) { y.talk.add(x.id); continue; }
+            if (x.parents.contains(y.id)) { x.talk.add(y.id); continue; }
+            String key = pair(x.id, y.id);
+            if (!kept.contains(key)) kept.add(key);
+        }
+        peers.clear();
+        peers.addAll(kept);
+    }
+
     /** The agent that speaks for a bubble (its first member). */
     String lead(Bubble b) { return b.members.isEmpty() ? null : b.members.iterator().next(); }
 
@@ -171,12 +376,13 @@ final class BubbleLayout {
         }
         breakCycles();
         root();
+        enforceConnections();
     }
 
     private void removeEmpty() {
         for (var b : List.copyOf(bubbles)) {
             if (!b.members.isEmpty()) continue;
-            // Its children now answer to its own controllers, in its place in their list.
+            // Its children now answer to its own controllers, in its place in their list (without its communication).
             for (var child : bubbles) {
                 int at = child.parents.indexOf(b.id);
                 if (at < 0) continue;
@@ -186,6 +392,8 @@ final class BubbleLayout {
                 spliced.remove(child.id);
                 child.parents(spliced);
             }
+            for (var other : bubbles) other.talk.remove(b.id);
+            peers.removeIf(p -> p.startsWith(b.id + "|") || p.endsWith("|" + b.id));
             bubbles.remove(b);
             if (b.id.equals(rootId)) rootId = "";
         }
@@ -226,12 +434,15 @@ final class BubbleLayout {
                 if (p != null && p != b && !isAncestor(b, p)) b.parents.add(id);
             }
         });
+        // A dropped controller's communication goes with its link; peers are never touched here.
+        for (var b : bubbles) b.talk.retainAll(b.parents);
     }
 
     /** Forgets every bubble and position (before another project's team loads). */
     void clear() {
         positions.clear();
         bubbles.clear();
+        peers.clear();
         rootId = "";
         hierarchyLoaded = false;
     }
@@ -260,20 +471,34 @@ final class BubbleLayout {
         created.y = sy / ids.size();
         if (previous != null) {
             if (replaces || previous != main) created.parents(previous.parents);
-            else created.parents.add(previous.id);
+            else created.parents.add(previous.id); // a sub-team of the main bubble: hierarchy only
+            // A bubble it replaces keeps its communication.
+            if (replaces) for (String id : previous.talk) if (created.parents.contains(id)) created.talk.add(id);
         }
         for (var b : bubbles) b.members.removeAll(ids);
         bubbles.add(created);
-        if (replaces) for (var child : bubbles) {
-            int at = child.parents.indexOf(previous.id);
-            if (child != created && at >= 0) {
-                List<String> renamed = new ArrayList<>(child.parents);
-                renamed.set(at, created.id);
-                child.parents(renamed);
+        if (replaces) {
+            for (var child : bubbles) {
+                int at = child.parents.indexOf(previous.id);
+                if (child != created && at >= 0) {
+                    List<String> renamed = new ArrayList<>(child.parents);
+                    renamed.set(at, created.id);
+                    child.parents(renamed);
+                    if (child.talk.remove(previous.id)) child.talk.add(created.id);
+                }
+            }
+            for (String p : List.copyOf(peers)) {
+                int bar = p.indexOf('|');
+                if (bar < 0) continue;
+                String x = p.substring(0, bar), y = p.substring(bar + 1);
+                if (!x.equals(previous.id) && !y.equals(previous.id)) continue;
+                peers.remove(p);
+                String other = x.equals(previous.id) ? y : x;
+                if (!other.equals(created.id)) peers.add(pair(created.id, other));
             }
         }
         removeEmpty();
-        if (wasRoot) { rootId = created.id; created.parents.clear(); }
+        if (wasRoot) { rootId = created.id; created.parents.clear(); created.talk.clear(); }
         created.parents.removeIf(id -> byId(id) == null);
         breakCycles();
         root();
@@ -320,6 +545,8 @@ final class BubbleLayout {
             ids.add(p.id);
         }
         child.parents(ids);
+        // Kept controllers keep their communication; a removed one's connection goes entirely. Peers stay.
+        child.talk.retainAll(child.parents);
     }
 
     /** The toast for a bubble's new controllers, shared by the desktop and the phone. */
@@ -329,6 +556,111 @@ final class BubbleLayout {
         List<String> names = new ArrayList<>();
         for (Bubble p : parents) names.add("“" + p.name + "”");
         return "“" + child.name + "” now takes jobs from " + RunnerPrompts.names(names);
+    }
+
+    /**
+     * {@link #controllersMessage}, saying too which removed controllers could ask {@code child}'s agents for help and no
+     * longer can ({@code before} is the child's talk flags before the change), and — when it keeps no controller at all —
+     * that its Communication connections are not part of what went.
+     */
+    String controllersMessage(Bubble child, List<Bubble> parents, Collection<String> before) {
+        List<String> lost = new ArrayList<>();
+        for (String id : before) {
+            Bubble p = byId(id);
+            if (p != null && !parents.contains(p)) lost.add("“" + p.name + "”");
+        }
+        String message = controllersMessage(child, parents);
+        if (!lost.isEmpty())
+            message += lost.size() == 1 ? ", and they can no longer ask each other for help"
+                    : "; " + RunnerPrompts.names(lost) + " can no longer ask it for help";
+        if (parents.isEmpty() && connections(child).stream().anyMatch(c -> c.mode() == Link.TALK))
+            message += "; its Communication connections stay";
+        return message;
+    }
+
+    /** The toast for one connection's change ({@code before}/{@code after}: null when unconnected), or null when nothing changed. */
+    static String connectionMessage(Connection before, Connection after) {
+        if (before == null && after == null) return null;
+        if (after == null) {
+            String x = q(before.a()), y = q(before.b());
+            return switch (before.mode()) {
+                case HIERARCHY -> y + " no longer reports to " + x;
+                case BOTH -> y + " no longer reports to " + x + ", and they can no longer ask each other for help";
+                case TALK -> x + " and " + y + " can no longer ask each other for help";
+            };
+        }
+        String x = q(after.a()), y = q(after.b());
+        if (before == null) return switch (after.mode()) {
+            case HIERARCHY -> x + " now has power over " + y;
+            case BOTH -> x + " now has power over " + y + ", and their agents can ask each other for help";
+            case TALK -> x + " and " + y + " can now ask each other for help";
+        };
+        if (before.mode() == after.mode() && (after.mode() == Link.TALK || before.controller() == after.controller())) return null;
+        if (before.mode() != Link.TALK && after.mode() != Link.TALK && before.controller() != after.controller()) {
+            String turned = x + " now has power over " + y;
+            if (before.mode() == after.mode()) return turned;
+            return turned + (after.mode() == Link.BOTH ? ", and they can now also ask each other for help" : ", and they can no longer ask each other for help");
+        }
+        return switch (before.mode()) {
+            case HIERARCHY -> after.mode() == Link.BOTH ? x + " and " + y + " can now also ask each other for help"
+                    : q(before.a()) + " no longer has power over " + q(before.b()) + "; they can ask each other for help";
+            case BOTH -> after.mode() == Link.HIERARCHY ? x + " and " + y + " can no longer ask each other for help; " + x + " still has power over " + y
+                    : q(before.a()) + " no longer has power over " + q(before.b()) + "; they can ask each other for help";
+            case TALK -> after.mode() == Link.HIERARCHY ? x + " now has power over " + y + ", and they no longer ask each other for help"
+                    : x + " now has power over " + y + "; they can still ask each other for help";
+        };
+    }
+
+    /** The same for a connection given by its ends: for HIERARCHY and BOTH {@code x} is the controller. */
+    static String connectionMessage(Bubble x, Bubble y, Link before, Link after) {
+        return connectionMessage(before == null ? null : link(x, y, before), after == null ? null : link(x, y, after));
+    }
+
+    private static Connection link(Bubble x, Bubble y, Link mode) {
+        return mode == Link.TALK ? new Connection(null, null, x, y, mode) : new Connection(x, y, x, y, mode);
+    }
+
+    private static String q(Bubble b) { return "“" + b.name + "”"; }
+
+    /**
+     * The Connections dialog's toast: nothing when nothing changed, one change's toast, or "Updated “B”'s connections: "
+     * with the first two changes. {@code before} and {@code after} are {@link #connections} of {@code b}.
+     */
+    static String connectionsMessage(Bubble b, List<Connection> before, List<Connection> after) {
+        List<Bubble> others = new ArrayList<>();
+        for (Connection c : after) if (!others.contains(c.other(b))) others.add(c.other(b));
+        for (Connection c : before) if (!others.contains(c.other(b))) others.add(c.other(b));
+        List<String> changes = new ArrayList<>();
+        for (Bubble other : others) {
+            String message = connectionMessage(find(before, b, other), find(after, b, other));
+            if (message != null) changes.add(message);
+        }
+        if (changes.isEmpty()) {
+            // Only the controllers' order changed (another main controller).
+            List<Bubble> was = new ArrayList<>(), now = new ArrayList<>();
+            for (Connection c : before) if (c.child() == b) was.add(c.controller());
+            for (Connection c : after) if (c.child() == b) now.add(c.controller());
+            return was.equals(now) ? null : controllersMessage(b, now);
+        }
+        if (changes.size() == 1) return changes.getFirst();
+        return "Updated “" + b.name + "”'s connections: " + String.join("; ", changes.subList(0, 2)) + (changes.size() > 2 ? "; and " + (changes.size() - 2) + " more" : "");
+    }
+
+    private static Connection find(List<Connection> list, Bubble b, Bubble other) {
+        for (Connection c : list) if (c.other(b) == other) return c;
+        return null;
+    }
+
+    /** The toast for promoting {@code b} (before the change): who could ask it for help and no longer can. */
+    String rootMessage(Bubble b) {
+        Bubble old = root();
+        List<String> lost = new ArrayList<>();
+        for (String id : b.talk) {
+            Bubble p = byId(id);
+            if (p != null && p != old) lost.add("“" + p.name + "”");
+        }
+        String base = "“" + b.name + "” is now the main bubble";
+        return lost.isEmpty() ? base : base + "; " + RunnerPrompts.names(lost) + " can no longer ask it for help";
     }
 
     /** Adds {@code parent} as another controller of {@code child} (a no-op when it already is one). */
@@ -343,10 +675,18 @@ final class BubbleLayout {
     void setRoot(Bubble b) {
         Bubble old = root();
         if (b == null || b == old) return;
+        // The old main bubble's link to b turns around; communication it had stays on the reversed link.
+        boolean talked = old != null && b.talk.contains(old.id);
         rootId = b.id;
         b.parents.clear();
-        if (old != null) old.parents(List.of(b.id));
+        b.talk.clear();
+        if (old != null) {
+            old.parents(List.of(b.id));
+            old.talk.clear();
+            if (talked) old.talk.add(b.id);
+        }
         breakCycles();
+        enforceConnections(); // a Communication pair of the two becomes Hierarchy + communication
     }
 
     void setLead(Bubble b, String agentId) {
@@ -474,9 +814,14 @@ final class BubbleLayout {
             p.setProperty(i + ".members", String.join(",", b.members));
             p.setProperty(i + ".parents", String.join(",", b.parents));
             p.setProperty(i + ".parent", b.parent()); // for versions that read a single parent
+            List<String> talk = new ArrayList<>();
+            for (String id : b.parents) if (b.talk.contains(id)) talk.add(id);
+            if (!talk.isEmpty()) p.setProperty(i + ".talk", String.join(",", talk));
             anchor(b);
             p.setProperty(i + ".anchor", b.x + "," + b.y);
         }
+        // Older builds ignore (and drop when they save) communication; a layout without any saves as they did.
+        if (!peers.isEmpty()) p.setProperty("peers", String.join(",", peers));
         Files.createDirectories(path.getParent());
         Path tmp = Files.createTempFile(path.getParent(), "bubbles-", ".tmp");
         try {
@@ -509,6 +854,7 @@ final class BubbleLayout {
                 // Saves before shared bubbles have only ".parent".
                 String parents = p.getProperty(i + ".parents", p.getProperty(i + ".parent", ""));
                 for (String id : parents.split(",")) if (!id.isBlank()) b.parents.add(id.strip());
+                for (String id : p.getProperty(i + ".talk", "").split(",")) if (!id.isBlank()) b.talk.add(id.strip());
                 String anchor = p.getProperty(i + ".anchor");
                 if (anchor != null) {
                     String[] xy = anchor.split(",");
@@ -516,6 +862,13 @@ final class BubbleLayout {
                     if (Float.isFinite(x) && Float.isFinite(y)) { b.x = x; b.y = y; }
                 }
                 bubbles.add(b);
+            }
+            peers.clear();
+            String[] pairs = p.getProperty("peers", "").split(",");
+            if (pairs.length <= MAX_PEERS) for (String pair : pairs) {
+                int bar = pair.indexOf('|');
+                if (bar <= 0 || bar == pair.length() - 1) continue;
+                peers.add(pair(pair.substring(0, bar).strip(), pair.substring(bar + 1).strip()));
             }
             rootId = p.getProperty("root", "");
             hierarchyLoaded = hasHierarchy;

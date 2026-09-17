@@ -18,6 +18,8 @@ public class ProcessTests {
 
     public static void main(String[] args) throws Exception {
         streams();
+        workflows();
+        asking();
         commands();
         model();
         echoes();
@@ -45,6 +47,7 @@ public class ProcessTests {
         final List<Step> steps = new ArrayList<>();
         final List<Result> results = new ArrayList<>();
         final List<String> rows = new ArrayList<>();
+        final List<String> doing = new ArrayList<>();
 
         @Override public void activity(String kind, String detail, String path) { rows.add(kind + ": " + detail); }
         @Override public void step(String kind, String detail, String path, String text, String call) {
@@ -52,7 +55,7 @@ public class ProcessTests {
             AgentBackend.Listener.super.step(kind, detail, path, text, call);
         }
         @Override public void result(String call, String output, Integer exit, boolean failed) { results.add(new Result(call, output, exit, failed)); }
-        @Override public void doing(String text) { }
+        @Override public void doing(String text) { doing.add(text); }
         @Override public void output(String chunk) { }
 
         Step first(String kind) { return steps.stream().filter(s -> s.kind().equals(kind)).findFirst().orElse(null); }
@@ -108,6 +111,133 @@ public class ProcessTests {
         qs.line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"q1\",\"name\":\"run_shell_command\",\"input\":{\"command\":\"ls\"}}]}}", qwen);
         qs.line("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"q1\",\"content\":\"a\\nb\"}]}}", qwen);
         check(qwen.first("command").call().equals("q1") && qwen.results.equals(List.of(new Result("q1", "a\nb", null, false))), "qwen tools and results: " + qwen.results);
+    }
+
+    /** A real live Claude Code turn that ran a one-agent workflow (scrubbed): one workflow step whose output is its tree, replaced as it runs. */
+    static void workflows() throws Exception {
+        Recorder r = new Recorder();
+        var stream = new CliAgent.ClaudeStream(Path.of("/tmp/probe-repo"));
+        long doingEvery = CliAgent.ClaudeStream.doingEvery, treeEvery = CliAgent.ClaudeStream.treeEvery;
+        for (String line : Files.readAllLines(RunnerTests.fixture("claude-workflow.jsonl"))) stream.line(line, r);
+        List<Step> workflows = r.steps.stream().filter(s -> s.kind().equals("workflow")).toList();
+        check(workflows.size() == 1 && workflows.getFirst().detail().equals("Workflow wf-quick") && workflows.getFirst().text().equals("/tmp/probe-repo/wf-quick.js"),
+                "one workflow step titled by its script: " + workflows);
+        String call = workflows.getFirst().call();
+        List<Result> outputs = r.results.stream().filter(x -> call.equals(x.call())).toList();
+        String tree = outputs.getLast().output();
+        check(tree.lines().toList().getLast().equals("Workflow probe-quick: Probe: one tiny agent replies pong — completed · 9.7k tokens · 0 tool calls · 1s"),
+                "the output ends with the workflow's totals: " + tree);
+        check(tree.startsWith("Phase 1 · Ping — 1 of 1 done\n  done     ping · haiku · 9.7k tokens · 0 tools · 1s"), "phases (numbered from 1) and agents: " + tree);
+        check(outputs.getFirst().output().startsWith("Workflow launched in background") && !outputs.getLast().failed(), "the launch result is replaced by the tree: " + outputs);
+        check(r.doing.contains("Starting workflow wf-quick") && r.doing.contains("Workflow probe-quick running") && r.doing.stream().anyMatch(d -> d.startsWith("Workflow probe-quick · Ping · ")),
+                "doing lines follow the workflow: " + r.doing);
+        check("quick result: {\"reply\":\"pong\"}".equals(stream.finish(0, "", null)), "a one-shot turn's reply is the answer after the workflow");
+        check(CliAgent.ClaudeStream.progressTask("{\"type\":\"system\",\"subtype\":\"task_progress\",\"task_id\":\"w1\"}").equals("w1")
+                && CliAgent.ClaudeStream.progressTask("{\"type\":\"assistant\",\"text\":\"task_progress\"}") == null, "progress lines are told apart cheaply");
+
+        // A bigger workflow: phases with queued, running, retried and failed agents; failure makes an error step.
+        Recorder big = new Recorder();
+        var bs = new CliAgent.ClaudeStream(Path.of("/tmp/probe-repo"));
+        bs.line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"wf9\",\"name\":\"Workflow\",\"input\":{\"script\":\"export const meta = {}\"}}]}}", big);
+        bs.line("{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"w9\",\"tool_use_id\":\"wf9\",\"task_type\":\"local_workflow\",\"workflow_name\":\"review-auth\",\"description\":\"Review the auth module\"}", big);
+        StringBuilder agents = new StringBuilder();
+        for (int i = 1; i <= 64; i++) {
+            String state = i == 1 ? "done" : i == 2 ? "failed" : i == 3 ? "queued" : "start";
+            // Claude Code reports an agent still waiting its turn as "start" as well, with a queuedAt but no startedAt (a5 here).
+            String when = state.equals("start") && i != 5 ? ",\"queuedAt\":1730000000000,\"startedAt\":1730000000500" : ",\"queuedAt\":1730000000000";
+            agents.append(",{\"type\":\"workflow_agent\",\"index\":").append(i).append(",\"label\":\"a").append(i).append("\",\"phaseIndex\":2,\"model\":\"claude-sonnet-5\",\"state\":\"")
+                    .append(state).append("\",\"attempt\":").append(i == 4 ? 2 : 1).append(when).append(",\"tokens\":1500,\"toolCalls\":1,\"durationMs\":61000}");
+        }
+        bs.line("{\"type\":\"system\",\"subtype\":\"task_progress\",\"task_id\":\"w9\",\"usage\":{\"total_tokens\":23100,\"tool_uses\":16,\"duration_ms\":72000},\"workflow_progress\":[{\"type\":\"workflow_phase\",\"index\":1,\"title\":\"Explore\"},{\"type\":\"workflow_phase\",\"index\":2,\"title\":\"Fix\"}" + agents + "]}", big);
+        String running = big.results.getLast().output();
+        check(running.contains("Phase 1 · Explore — 0 of 0 done") && running.contains("Phase 2 · Fix — 1 of 64 done") && running.contains("  done     a1 · sonnet · 1.5k tokens · 1 tool · 1m 1s")
+                && running.contains("  failed   a2") && running.contains("  queued   a3\n") && running.contains("  retry 1  a4 · sonnet") && running.contains("… 4 more agents")
+                && running.contains("  queued   a5") && running.contains("  running  a6 · sonnet")
+                && running.endsWith("Workflow review-auth: Review the auth module — running · 23.1k tokens · 16 tool calls · 1m 12s"), "the tree: " + running);
+        bs.line("{\"type\":\"system\",\"subtype\":\"task_progress\",\"task_id\":\"w9\",\"usage\":{\"total_tokens\":24000,\"tool_uses\":17,\"duration_ms\":73000}}", big);
+        check(!big.results.getLast().output().contains("24.0k"), "progress within two seconds doesn't replace the output again");
+        CliAgent.ClaudeStream.treeEvery = 0;
+        bs.line("{\"type\":\"system\",\"subtype\":\"task_progress\",\"task_id\":\"w9\",\"usage\":{\"total_tokens\":24000,\"tool_uses\":17,\"duration_ms\":73000}}", big);
+        check(big.results.getLast().output().contains("Phase 2 · Fix — 1 of 64 done") && big.results.getLast().output().endsWith("24.0k tokens · 17 tool calls · 1m 13s"),
+                "usage-only progress keeps the phases and agents known so far: " + big.results.getLast().output());
+        bs.line("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Launched a workflow to review auth.\"}", big);
+        check(big.doing.getLast().equals("Waiting for workflow review-auth"), "after the model answered, the turn waits for the workflow: " + big.doing);
+        bs.line("{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"w9\",\"tool_use_id\":\"wf9\",\"status\":\"failed\",\"summary\":\"Agent a2 threw: out of memory\"}", big);
+        check(big.results.getLast().failed() && big.results.getLast().output().contains("— failed ·"), "a failed workflow's step fails");
+        check(big.steps.stream().anyMatch(s -> s.kind().equals("error") && s.detail().equals("Workflow review-auth failed: Agent a2 threw: out of memory")), "and says why: " + big.steps);
+        check(big.first("workflow").detail().equals("Workflow inline script"), "an inline script is named as one");
+        Recorder stopped = new Recorder();
+        var ss = new CliAgent.ClaudeStream(Path.of("/tmp"));
+        ss.line("{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"w8\",\"tool_use_id\":\"wf8\",\"task_type\":\"local_workflow\",\"workflow_name\":\"slow\",\"description\":\"Slow\"}", stopped);
+        ss.line("{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"w8\",\"tool_use_id\":\"wf8\",\"status\":\"stopped\",\"summary\":\"Slow\"}", stopped);
+        check(!stopped.results.getLast().failed() && stopped.results.getLast().output().contains("— stopped ·") && stopped.first("error") == null, "a stopped workflow isn't a failure");
+        ss.line("{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"b1\",\"task_type\":\"local_bash\",\"description\":\"npm test\"}", stopped);
+        check(!ss.workflows.containsKey("b1"), "other background tasks aren't workflows");
+        Path output = Files.createTempFile("pointbridge-workflow-", ".output");
+        Files.writeString(output, "{\"summary\":\"x\",\"result\":{\"reply\":\"pong\"}}");
+        check("{\"reply\":\"pong\"}".equals(CliAgent.ClaudeStream.outputResult(output.toString())) && CliAgent.ClaudeStream.outputResult("/nonexistent/x") == null, "a completed workflow's result from its output file");
+        Files.delete(output);
+        CliAgent.ClaudeStream.doingEvery = doingEvery;
+        CliAgent.ClaudeStream.treeEvery = treeEvery;
+    }
+
+    /** The ask tool in every stream is a step of its own; a consult hangs under its note in the answering agent's chat. */
+    static void asking() throws Exception {
+        String script = "/tmp/pointbridge-ask-me-0badc0de/ui/ask";
+        Recorder claude = new Recorder();
+        var cs = new CliAgent.ClaudeStream(Path.of("/tmp"));
+        String[][] commands = {
+                {script + " 'Backend lead' \"Which endpoint lists chunks?\"", "Asked Backend lead: Which endpoint lists chunks?", "Asking Backend lead"},
+                {script + " be2 - <<'EOF'\nA long\nquestion\nEOF", "Asked be2: (question on stdin)", "Asking be2"},
+                {script + " --list", "Listed who you can ask", "Listing who can help"},
+                {script + " --wait 12", "Waited for #12", "Waiting for #12"}};
+        for (int i = 0; i < commands.length; i++)
+            cs.line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"a" + i + "\",\"name\":\"Bash\",\"input\":{\"command\":" + Conversations.quote(commands[i][0]) + "}}]}}", claude);
+        cs.line("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a0\",\"content\":\"Answer from Backend lead (Backend) to #12, after 41s:\\nUse /v1/chunks.\"}]}}", claude);
+        for (int i = 0; i < commands.length; i++) {
+            Step step = claude.steps.get(i);
+            check(step.kind().equals("ask") && step.detail().equals(commands[i][1]) && step.text().equals(commands[i][0]), "claude ask step " + i + ": " + step);
+            check(claude.doing.contains(commands[i][2]), "doing " + commands[i][2] + ": " + claude.doing);
+        }
+        check(claude.results.getFirst().output().startsWith("Answer from Backend lead"), "the step's output is the reply");
+        cs.line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"b\",\"name\":\"Bash\",\"input\":{\"command\":\"cat /tmp/pointbridge-ask-me-0badc0de/ui/asked.txt\"}}]}}", claude);
+        check(claude.steps.getLast().kind().equals("command"), "other commands stay commands");
+        Recorder codex = new Recorder();
+        var cx = new CliAgent.CodexStream(Path.of("/tmp"));
+        cx.line("{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"id\":\"c1\",\"command\":" + Conversations.quote("/usr/bin/bash -lc '" + script + " --wait 7'") + "}}", codex);
+        cx.line("{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"id\":\"c1\",\"command\":" + Conversations.quote("/usr/bin/bash -lc '" + script + " --wait 7'") + ",\"exit_code\":0,\"aggregated_output\":\"Answer from X\"}}", codex);
+        check(codex.first("ask") != null && codex.first("ask").detail().equals("Waited for #7") && codex.doing.contains("Waiting for #7") && codex.results.getFirst().output().equals("Answer from X"), "codex ask step: " + codex.steps);
+        Recorder oc = new Recorder();
+        new CliAgent.OpencodeStream(Path.of("/tmp")).line("{\"type\":\"tool_use\",\"part\":{\"tool\":\"bash\",\"callID\":\"o1\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":" + Conversations.quote(script + " --list") + "},\"output\":\"You can ask\",\"metadata\":{\"exit\":0}}}}", oc);
+        check(oc.first("ask") != null && oc.first("ask").detail().equals("Listed who you can ask") && oc.results.getFirst().output().equals("You can ask"), "opencode ask step: " + oc.steps);
+        Recorder qw = new Recorder();
+        new CliAgent.QwenStream(Path.of("/tmp")).line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"q1\",\"name\":\"run_shell_command\",\"input\":{\"command\":" + Conversations.quote(script + " Render hi there") + "}}]}}", qw);
+        check(qw.first("ask") != null && qw.first("ask").detail().equals("Asked Render: hi there"), "qwen ask step: " + qw.steps);
+        check(HelpDesk.stepFor("ls /tmp") == null && HelpDesk.stepFor("/tmp/pointbridge-ask-me-1/ui/asker --list") == null, "only the ask script");
+
+        // The consult turn's process: in the helper's chat, under the note saying it answered.
+        Path project = Files.createTempDirectory("pointbridge-proc-ask-");
+        Path rootBefore = HelpDesk.root();
+        HelpDesk.root(project.resolve("channel"));
+        try {
+            Host host = new Host();
+            host.snapshot = RunnerTests.askTeam(project, List.of(List.of("b2", "b3")), false);
+            java.util.concurrent.atomic.AtomicReference<TeamRunner> ref = new java.util.concurrent.atomic.AtomicReference<>();
+            TeamRunner runner = new TeamRunner(host, new Backend(t -> {
+                if (t.purpose() == AgentBackend.Purpose.CONSULT) return "Use /v1/chunks.";
+                return ref.get().helpDesk.handle("ui", new HelpDesk.Request("ask", "Backend lead", "Which endpoint?", null, 0)).text();
+            }));
+            ref.set(runner);
+            runner.sendToAgent("ui", "Ask be");
+            check(runner.awaitIdle(10_000), "the asking chat finished");
+            Conversations.Message note = host.find("agent:be", m -> m.kind() == Conversations.Kind.SYSTEM && m.text().startsWith("Answered UI lead's question #"));
+            AgentProcess.Run consult = only(note, "the consult note");
+            check(consult.purpose.equals("consult") && consult.status == AgentProcess.Status.DONE && consult.agent.equals("be") && consult.label.equals("Answering UI lead's question")
+                    && consult.steps.getFirst().kind.equals("ask") && consult.steps.stream().anyMatch(x -> x.kind.equals("think")), "the consult process: " + consult.summaryJson());
+            check(host.find("agent:ui", m -> m.author().equals("ui")).text().startsWith("Answer from Backend lead (Backend) to #"), "the asker's turn got the answer");
+        } finally {
+            HelpDesk.root(rootBefore);
+        }
     }
 
     static void commands() {
@@ -261,7 +391,7 @@ public class ProcessTests {
             case DECIDE -> t.agent().id().equals("lead") ? "TASK agent:planner\nReview the config.\nEND TASK\nTASK agent:lead\nWire the page.\nEND TASK" : "nothing parseable";
             case WORK -> "Reviewed.";
             case REPORT -> "Report from " + t.agent().name();
-            case CHAT, ROUTE -> "?";
+            case CHAT, ROUTE, CONSULT -> "?";
         }));
         runner.sendToBubble("b1", "Discuss and plan the settings page");
         check(runner.awaitIdle(10_000), "team run finished");

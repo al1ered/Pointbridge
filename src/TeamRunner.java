@@ -48,6 +48,12 @@ final class TeamRunner implements Execution {
     private final Set<String> interruptedChats = ConcurrentHashMap.newKeySet();
     /** How the last message to each chat went ({@link #lastDelivery}). */
     private final Map<String, String> deliveries = new ConcurrentHashMap<>();
+    /** Each agent's latest work, chat or report reply (clipped), which its consults get as context. */
+    private final Map<String, String> lastReply = new ConcurrentHashMap<>();
+    /** What each direct chat's session was told it may ask (HelpDesk#fingerprint), by {@link #sessionKey}. */
+    private final Map<String, String> askTold = new ConcurrentHashMap<>();
+    /** Agents asking each other for help. */
+    final HelpDesk helpDesk;
     private String lastStatus = "Ready";
 
     TeamRunner(GpuWorkspace app) { this(new AppHost(app), new CliAgent()); }
@@ -58,10 +64,12 @@ final class TeamRunner implements Execution {
         this.host = host;
         this.backend = backend;
         this.gate = new Gate(processes, perProvider);
+        this.helpDesk = new HelpDesk(host, backend, gate, lastReply::get);
+        HelpDesk.cleanStale();
     }
 
     /** One request from the user and everything it sets in motion (or one turn of a direct chat). */
-    private static final class Job {
+    static final class Job {
         final String id, threadKey, request;
         /** Files the user attached to the request, and the store agents share files into (null: none). */
         final List<Attachments.Attachment> requestFiles;
@@ -96,6 +104,8 @@ final class TeamRunner implements Execution {
         /** Each turn's copy in {@link #mirror}, by the turn's id. */
         final Map<String, String> mirrors = new ConcurrentHashMap<>();
         final AtomicInteger failures = new AtomicInteger();
+        /** Questions its turns asked other agents, and how many were answered (see HelpDesk). */
+        final AtomicInteger asked = new AtomicInteger(), answered = new AtomicInteger();
         /** Running turns a user can talk into (direct chats and work), by process id, with their agent. */
         final Map<String, String> conversational = new ConcurrentHashMap<>();
         volatile boolean stopped;
@@ -170,28 +180,37 @@ final class TeamRunner implements Execution {
         private final Map<String, AtomicInteger> waiting = new ConcurrentHashMap<>();
         private final Map<String, Object> holders = new ConcurrentHashMap<>();
         private final AtomicInteger running = new AtomicInteger(), peak = new AtomicInteger();
+        /** Askers taking back the slots they lent (see {@link Lease#reclaim}): other entrants let them go first. */
+        private final Map<Semaphore, AtomicInteger> reclaiming = new ConcurrentHashMap<>();
+        /** Consults (answering another agent's question) at once overall, and one per answering agent (see HelpDesk). */
+        private final Semaphore consults = new Semaphore(Math.max(1, HelpDesk.MAX_CONSULTS), true);
+        private final Map<String, Semaphore> helpers = new ConcurrentHashMap<>();
 
         Gate(int all, int perProvider) {
             this.all = new Semaphore(Math.max(1, all), true);
             this.perProvider = Math.max(1, perProvider);
         }
 
+        private Semaphore provider(String id) { return providers.computeIfAbsent(id, k -> new Semaphore(perProvider, true)); }
+
+        private AtomicInteger reclaimers(Semaphore permit) { return reclaiming.computeIfAbsent(permit, k -> new AtomicInteger()); }
+
         /** Waits for the agent, then for a process slot; returns what gives them back. {@code holder} is who the agent works for meanwhile. */
-        Runnable enter(Team.Agent agent, Object holder, AgentBackend.Cancel cancel) throws AgentBackend.Stopped {
+        Lease enter(Team.Agent agent, Object holder, AgentBackend.Cancel cancel) throws AgentBackend.Stopped {
             Semaphore own = agents.computeIfAbsent(agent.id(), k -> new Semaphore(1, true));
             AtomicInteger line = waiting.computeIfAbsent(agent.id(), k -> new AtomicInteger());
             line.incrementAndGet();
             try {
-                take(own, cancel);
+                take(own, null, cancel);
             } finally {
                 line.decrementAndGet();
             }
             holders.put(agent.id(), holder);
-            Semaphore provider = providers.computeIfAbsent(agent.provider(), k -> new Semaphore(perProvider, true));
+            Semaphore provider = provider(agent.provider());
             try {
-                take(provider, cancel);
+                take(provider, reclaimers(provider), cancel);
                 try {
-                    take(all, cancel);
+                    take(all, reclaimers(all), cancel);
                 } catch (AgentBackend.Stopped e) {
                     provider.release();
                     throw e;
@@ -202,24 +221,161 @@ final class TeamRunner implements Execution {
                 throw e;
             }
             peak.accumulateAndGet(running.incrementAndGet(), Math::max);
+            return new Lease(agent, holder, own, provider);
+        }
+
+        /**
+         * A turn's hold on its agent and process slots. While the agent waits for an answer to a question it asked, it lends
+         * its process slots ({@link #lend}) so the agent answering (or anyone) can run, and takes them back first when it
+         * goes on ({@link #reclaim}); its agent stays held, since its turn isn't over. {@link #run} gives everything back.
+         */
+        final class Lease implements Runnable {
+            private final Team.Agent agent;
+            private final Object holder;
+            private final Semaphore own, provider;
+            private int lent;
+            private boolean held = true, left;
+
+            private Lease(Team.Agent agent, Object holder, Semaphore own, Semaphore provider) {
+                this.agent = agent;
+                this.holder = holder;
+                this.own = own;
+                this.provider = provider;
+            }
+
+            /** Lends the process slots while the turn waits (nested lends count). */
+            void lend() {
+                synchronized (this) {
+                    if (left) return;
+                    lent++;
+                    if (lent != 1 || !held) return;
+                    held = false;
+                    running.decrementAndGet();
+                }
+                all.release();
+                provider.release();
+            }
+
+            /** Takes the slots back, ahead of turns waiting for them; a no-op after {@link #run}. Throws when cancelled meanwhile. */
+            void reclaim(AgentBackend.Cancel cancel) throws AgentBackend.Stopped {
+                synchronized (this) {
+                    if (left) return;
+                    if (lent > 0) lent--;
+                    if (lent > 0 || held) return;
+                }
+                AtomicInteger first = reclaimers(provider), second = reclaimers(all);
+                // Each flag covers only the wait it guards: a thread that already holds the provider slot this reclaim
+                // needs must be free to take its own process slot, or the two wait for each other for ever.
+                first.incrementAndGet();
+                try {
+                    take(provider, null, cancel);
+                } finally {
+                    first.decrementAndGet();
+                }
+                second.incrementAndGet();
+                try {
+                    take(all, null, cancel);
+                } catch (AgentBackend.Stopped e) {
+                    provider.release();
+                    throw e;
+                } finally {
+                    second.decrementAndGet();
+                }
+                boolean keep;
+                synchronized (this) {
+                    keep = !left && lent == 0 && !held;
+                    if (keep) {
+                        held = true;
+                        peak.accumulateAndGet(running.incrementAndGet(), Math::max);
+                    }
+                }
+                if (!keep) { all.release(); provider.release(); }
+            }
+
+            synchronized boolean holdsSlots() { return held; }
+
+            @Override public void run() {
+                boolean release;
+                synchronized (this) {
+                    if (left) return;
+                    left = true;
+                    release = held;
+                    if (held) { held = false; running.decrementAndGet(); }
+                }
+                if (release) { all.release(); provider.release(); }
+                holders.remove(agent.id(), holder);
+                own.release();
+            }
+        }
+
+        /**
+         * The lane a consult runs in: the answering agent's own consult slot (one at a time, first come first served), then the
+         * consult cap, a provider and a process slot. That order matters: a question queued behind another question to the same
+         * agent holds no slot of the overall cap, so it can't keep consults to other agents waiting. It never takes the agent
+         * itself, so it runs next to (and never waits for) the agent's own turn. {@code queued} runs once it has the agent's
+         * consult slot. Returns what gives them back.
+         */
+        Runnable consult(Team.Agent helper, AgentBackend.Cancel cancel, Runnable queued) throws AgentBackend.Stopped {
+            Semaphore mine = helpers.computeIfAbsent(helper.id(), k -> new Semaphore(1, true));
+            Semaphore provider = provider(helper.provider());
+            take(mine, null, cancel);
+            if (queued != null) queued.run();
+            try {
+                take(consults, null, cancel);
+            } catch (AgentBackend.Stopped e) {
+                mine.release();
+                throw e;
+            }
+            try {
+                take(provider, reclaimers(provider), cancel);
+            } catch (AgentBackend.Stopped e) {
+                consults.release();
+                mine.release();
+                throw e;
+            }
+            try {
+                take(all, reclaimers(all), cancel);
+            } catch (AgentBackend.Stopped e) {
+                provider.release();
+                consults.release();
+                mine.release();
+                throw e;
+            }
+            peak.accumulateAndGet(running.incrementAndGet(), Math::max);
             AtomicBoolean left = new AtomicBoolean();
             return () -> {
                 if (!left.compareAndSet(false, true)) return;
                 running.decrementAndGet();
                 all.release();
                 provider.release();
-                holders.remove(agent.id(), holder);
-                own.release();
+                consults.release();
+                mine.release();
             };
         }
 
-        private static void take(Semaphore permit, AgentBackend.Cancel cancel) throws AgentBackend.Stopped {
+        /** Whether another question to this agent is being answered or waits ahead (its consult slot is taken). */
+        boolean consultQueued(String agentId) {
+            Semaphore mine = helpers.get(agentId);
+            return mine != null && mine.availablePermits() == 0;
+        }
+
+        /** Takes a permit, checking for cancellation; with {@code reclaimers}, first lets askers taking back lent slots go. */
+        private static void take(Semaphore permit, AtomicInteger reclaimers, AgentBackend.Cancel cancel) throws AgentBackend.Stopped {
             try {
                 cancel.check();
-                while (!permit.tryAcquire(40, TimeUnit.MILLISECONDS)) cancel.check();
+                while (true) {
+                    if (reclaimers != null && reclaimers.get() > 0) {
+                        Thread.sleep(40);
+                    } else if (permit.tryAcquire(40, TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                    cancel.check();
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new AgentBackend.Stopped();
+            } catch (AgentBackend.Stopped e) {
+                throw e;
             }
             if (cancel.cancelled()) {
                 permit.release();
@@ -265,7 +421,11 @@ final class TeamRunner implements Execution {
         return out;
     }
 
-    @Override public boolean agentBusy(String agentId) { return gate.busy(agentId); }
+    @Override public boolean agentBusy(String agentId) { return gate.busy(agentId) || helpDesk.answering(agentId); }
+
+    @Override public List<RunnerHost.Ask> asks() { return helpDesk.open(); }
+
+    @Override public boolean stopQuestion(int id) { return helpDesk.stop(id, null); }
 
     @Override public boolean chatBusy(String key) {
         for (Job job : jobs) if (job.live() && worksIn(job, key)) return true;
@@ -289,6 +449,7 @@ final class TeamRunner implements Execution {
 
     /** Stops the turn an agent is running; turns waiting for it go ahead (so a follow-up can redirect it). */
     @Override public void stopAgent(String agentId) {
+        helpDesk.stopConsults(agentId);
         Object holder = gate.holder(agentId);
         for (Job job : jobs) {
             if (!job.live() || holder != job) continue;
@@ -311,6 +472,7 @@ final class TeamRunner implements Execution {
 
     /** Interrupts the turn an agent is running; the job carries on without it, and its session continues in the agent's next turn. */
     @Override public void interruptAgent(String agentId) {
+        helpDesk.stopConsults(agentId);
         Object holder = gate.holder(agentId);
         for (Job job : jobs) {
             if (!job.live() || holder != job) continue;
@@ -325,7 +487,10 @@ final class TeamRunner implements Execution {
 
     @Override public String lastDelivery(String key) { return deliveries.get(host.chatKey(key)); }
 
-    @Override public void close() { backend.close(); }
+    @Override public void close() {
+        helpDesk.close();
+        backend.close();
+    }
 
     /**
      * Interrupts a job: its running turns end at once keeping their sessions (a CLI that can't be interrupted in place is
@@ -337,6 +502,7 @@ final class TeamRunner implements Execution {
             if (!job.live() || job.interrupted) return;
             job.interrupted = true;
         }
+        helpDesk.stopJob(job);
         job.turns.forEach((cancel, agentId) -> {
             if (gate.holder(agentId) == job && backend.interrupt(agentId)) return;
             cancel.cancel();
@@ -512,6 +678,7 @@ final class TeamRunner implements Execution {
     }
 
     private void stop(Job job) {
+        helpDesk.stopJob(job);
         synchronized (job) {
             if (job.stopped || job.ended != null) return;
             job.stopped = true;
@@ -622,12 +789,22 @@ final class TeamRunner implements Execution {
                 for (Note n : taken) out.add(job.withFiles(n.text(), n.files()));
                 return out;
             };
+            // What the chat's session was told it may ask: a continuing session hears only when that changed.
+            String[] told = new String[2];
             Outcome reply = turn(job, bubble, agent, AgentBackend.Purpose.CHAT, key, "Working", "Reading your message", true, files, a -> {
                 List<String> said = texts.apply(a);
                 List<Conversations.Message> recent = host.recent(key, RunnerPrompts.TRANSCRIPT + taken.size());
                 List<RunnerPrompts.Line> history = lines(job, withoutLastUser(recent, taken.size()));
-                return RunnerPrompts.chat(job.context(), a, history, RunnerPrompts.messages(said), afterInterrupt);
-            }, a -> RunnerPrompts.chatContinued(RunnerPrompts.messages(texts.apply(a)), afterInterrupt));
+                RunnerHost.Snapshot live = live(job);
+                told[0] = askBlock(live, a);
+                told[1] = HelpDesk.fingerprint(live, a);
+                return RunnerPrompts.chat(job.context(), a, history, RunnerPrompts.messages(said), afterInterrupt, told[0]);
+            }, a -> {
+                String continued = RunnerPrompts.chatContinued(RunnerPrompts.messages(texts.apply(a)), afterInterrupt);
+                String before = askTold.getOrDefault(sessionKey(chat(job.team, key), a.id()), "");
+                return told[1] == null || told[1].equals(before) ? continued : continued + "\n\n" + RunnerPrompts.askChanged(told[0]);
+            });
+            if (told[1] != null) askTold.put(slot, told[1]);
             if (reply != null) {
                 say(job, key, reply.by().id(), reply.text().strip(), Conversations.Kind.TEXT, reply.files(), reply.processes());
                 state(job, reply.by().id(), null, null);
@@ -804,7 +981,9 @@ final class TeamRunner implements Execution {
         long seconds = Math.round(System.nanoTime() / 1e9 - job.started);
         String duration = seconds >= 60 ? seconds / 60 + "m " + seconds % 60 + "s" : seconds + "s";
         int failures = job.failures.get();
-        String headline = failures == 0 ? "Run complete in " + duration + "." : "Run ended in " + duration + " with " + failures + (failures == 1 ? " failed turn." : " failed turns.");
+        int answered = job.answered.get();
+        String questions = answered == 0 ? "" : " · " + answered + (answered == 1 ? " question answered" : " questions answered");
+        String headline = failures == 0 ? "Run complete in " + duration + questions + "." : "Run ended in " + duration + " with " + failures + (failures == 1 ? " failed turn" : " failed turns") + questions + ".";
         say(job, job.threadKey, "system", headline + " " + whereChanges(job, true), Conversations.Kind.SYSTEM);
         finish(job, failures == 0 ? "Complete" : "Run ended");
     }
@@ -1010,9 +1189,25 @@ final class TeamRunner implements Execution {
         return new Result(new RunnerPrompts.Line(done.by().name(), job.withFiles(done.text().strip(), done.files())), new Reported(done.text().strip(), done.files()));
     }
 
+    /** The team as it is now, for who may ask whom (the job's own snapshot when the workspace can't say). */
+    private RunnerHost.Snapshot live(Job job) {
+        RunnerHost.Snapshot live = host.live();
+        return live == null ? job.team : live;
+    }
+
+    /** The ask block for an agent's work or chat prompt ("" when it may ask nobody or its script can't be written). */
+    private String askBlock(RunnerHost.Snapshot live, Team.Agent agent) {
+        if (HelpDesk.partners(live, agent.id()).isEmpty()) return "";
+        try {
+            return RunnerPrompts.askBlock(live, agent, HelpDesk.script(agent));
+        } catch (IOException e) {
+            return "";
+        }
+    }
+
     private Outcome work(Job job, RunnerHost.Bubble bubble, Team.Agent agent, String task, List<Attachments.Attachment> files, String assignedBy, String key) throws AgentBackend.Stopped {
         Outcome done = turn(job, bubble, agent, AgentBackend.Purpose.WORK, key, "Working", "Starting on the job", true, files,
-                a -> RunnerPrompts.work(job.context(), bubble, a, job.withFiles(task, files), assignedBy));
+                a -> RunnerPrompts.work(job.context(), bubble, a, job.withFiles(task, files), assignedBy, askBlock(live(job), a)));
         if (done != null) {
             say(job, key, done.by().id(), done.text().strip(), Conversations.Kind.REPORT, done.files(), done.processes());
             activity(job, done.by().id(), "report", RunnerPrompts.headline(done.text(), 140), null);
@@ -1066,7 +1261,7 @@ final class TeamRunner implements Execution {
             AgentBackend.Cancel cancel = new AgentBackend.Cancel();
             Runnable unlink = job.cancel.onCancel(cancel::cancel);
             job.turns.put(cancel, actor.id());
-            Runnable leave;
+            Gate.Lease leave;
             try {
                 leave = gate.enter(actor, job, cancel);
             } catch (AgentBackend.Stopped e) {
@@ -1089,16 +1284,19 @@ final class TeamRunner implements Execution {
                 output(job, actor.id(), "── " + actor.name() + " · " + actor.provider() + " ──\n");
                 String process = startProcess(job, threadKey, actor, purpose, doing);
                 if (t.conversational()) job.conversational.put(process, actor.id());
+                // Work and chat turns may ask agents in connected bubbles for help while they run.
+                Runnable closeAsks = t.conversational() ? helpDesk.open(new HelpDesk.Askable(job, actor, process, threadKey, leave, cancel)) : () -> { };
                 try {
                     String reply;
                     try {
-                        reply = backend.run(t, listener(job, actor, status, process), cancel);
+                        reply = backend.run(t, listener(job, actor, status, process, threadKey), cancel);
                     } finally {
                         if (purpose == AgentBackend.Purpose.CHAT && job.sessions.get(actor.id()) != null)
                             chatSessions.put(sessionKey(chat(job.team, threadKey), actor.id()), job.sessions.get(actor.id()));
                     }
                     if (reply == null || reply.isBlank()) throw new IOException("returned an empty reply");
                     job.failed.remove(actor.id());
+                    if (purpose == AgentBackend.Purpose.WORK || purpose == AgentBackend.Purpose.CHAT || purpose == AgentBackend.Purpose.REPORT) lastReply.put(actor.id(), CliAgent.clip(reply, 1500));
                     endProcess(job, process, AgentProcess.Status.DONE);
                     // A plan's ATTACH lines belong to the jobs they sit in, so plans are read whole (see deliver).
                     if (job.store == null || purpose == AgentBackend.Purpose.DECIDE || purpose == AgentBackend.Purpose.ROUTE) return new Outcome(actor, reply, List.of(), process);
@@ -1151,6 +1349,7 @@ final class TeamRunner implements Execution {
                     say(job, threadKey, "system", actor.name() + " failed: " + CliAgent.clip(message, 300), Conversations.Kind.SYSTEM, List.of(), List.of(process));
                     return null;
                 } finally {
+                    closeAsks.run();
                     job.conversational.remove(process);
                     typing(job, threadKey, actor.id(), false);
                 }
@@ -1163,7 +1362,7 @@ final class TeamRunner implements Execution {
     }
 
     /** The attachment store, for CLIs that must be allowed to read it; null until something has been attached. */
-    private static Path readDir(Job job) {
+    static Path readDir(Job job) {
         return job.store != null && Files.isDirectory(job.store.root) ? job.store.root : null;
     }
 
@@ -1211,7 +1410,7 @@ final class TeamRunner implements Execution {
         return provider + " (" + a.name() + ")";
     }
 
-    private AgentBackend.Listener listener(Job job, Team.Agent agent, String status, String process) {
+    private AgentBackend.Listener listener(Job job, Team.Agent agent, String status, String process, String threadKey) {
         return new AgentBackend.Listener() {
             @Override public void activity(String kind, String detail, String path) { TeamRunner.this.activity(job, agent.id(), kind, detail, path, null, null); }
             @Override public void step(String kind, String detail, String path, String text, String call) { TeamRunner.this.activity(job, agent.id(), kind, detail, path, text, call); }
@@ -1226,6 +1425,8 @@ final class TeamRunner implements Execution {
             @Override public void doing(String text) { state(job, agent.id(), status, text); }
             @Override public void output(String chunk) { TeamRunner.this.output(job, agent.id(), chunk); }
             @Override public void session(String id) { if (id != null && !id.isBlank()) job.sessions.put(agent.id(), id); }
+            // What the agent says while its turn keeps running (a workflow still goes) is posted at once; the final reply holds the process.
+            @Override public void interim(String text) { if (text != null && !text.isBlank()) say(job, threadKey, agent.id(), text.strip(), Conversations.Kind.TEXT); }
         };
     }
 
@@ -1480,10 +1681,35 @@ final class TeamRunner implements Execution {
 
         @Override public Snapshot snapshot() {
             List<Bubble> bubbles = new ArrayList<>();
-            for (BubbleLayout.Bubble b : app.layout.bubbles) bubbles.add(new Bubble(b.id, b.name, List.copyOf(b.members), List.copyOf(b.parents)));
+            for (BubbleLayout.Bubble b : app.layout.bubbles) {
+                List<String> talk = new ArrayList<>();
+                for (String id : b.parents) if (b.talk.contains(id)) talk.add(id);
+                bubbles.add(new Bubble(b.id, b.name, List.copyOf(b.members), List.copyOf(b.parents), talk));
+            }
+            List<List<String>> peers = new ArrayList<>();
+            for (String pair : app.layout.peers) {
+                int bar = pair.indexOf('|');
+                if (bar > 0) peers.add(List.of(pair.substring(0, bar), pair.substring(bar + 1)));
+            }
             BubbleLayout.Bubble root = app.layout.root();
             return new Snapshot(List.copyOf(app.agents), List.copyOf(bubbles), root == null ? "" : root.id,
-                    app.projectPath().toAbsolutePath().normalize(), app.storage, app.isolateRuns, app.discussionRounds);
+                    app.projectPath().toAbsolutePath().normalize(), app.storage, app.isolateRuns, app.discussionRounds, peers);
+        }
+
+        @Override public Snapshot live() {
+            if (Thread.currentThread() == ui) return snapshot();
+            CompletableFuture<Snapshot> result = new CompletableFuture<>();
+            app.post(() -> {
+                try { result.complete(snapshot()); } catch (RuntimeException e) { result.completeExceptionally(e); }
+            });
+            try {
+                return result.get(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (ExecutionException | TimeoutException e) {
+                return null;
+            }
         }
 
         @Override public List<Conversations.Message> recent(String threadKey, int count) {
@@ -1570,6 +1796,8 @@ final class TeamRunner implements Execution {
         }
 
         @Override public void output(String agentId, String chunk) { app.post(() -> app.appendOutput(agentId, chunk)); }
+
+        @Override public void askChanged(Ask ask) { app.post(() -> app.askChanged(ask)); }
 
         @Override public void running(boolean running, String status) { app.post(() -> app.setRunning(running, status)); }
 

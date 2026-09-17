@@ -59,6 +59,24 @@ final class GpuWorkspace {
     final Conversations conversations = new Conversations();
     /** This session's agent turns; the chats show them (see AgentProcess). */
     final AgentProcess.Book processes = new AgentProcess.Book();
+    /** Questions agents are asking each other right now, by number (see HelpDesk); ended ones leave. */
+    final Map<Integer, RunnerHost.Ask> asks = new LinkedHashMap<>();
+    /** The latest questions that ended (at most 50), for the canvas's return pulse and the phone's ask events; {@link #askEndedTotal} counts every one. */
+    final List<RunnerHost.Ask> askEnded = new ArrayList<>();
+    long askEndedTotal;
+
+    /** A question changed (UI thread): open ones are listed, ended ones move to {@link #askEnded}. */
+    void askChanged(RunnerHost.Ask ask) {
+        if (ask.open()) {
+            asks.put(ask.id(), ask);
+        } else {
+            asks.remove(ask.id());
+            askEnded.add(ask);
+            askEndedTotal++;
+            while (askEnded.size() > 50) askEnded.removeFirst();
+        }
+        dirty = true;
+    }
     String selected, repo = Path.of("").toAbsolutePath().toString(), status = "Ready";
     boolean busy, unsaved;
     double runStarted;
@@ -719,7 +737,7 @@ final class GpuWorkspace {
         else if (id.startsWith("live")) live.scroll(dy);
         else if (id.startsWith(TerminalPanel.FOCUS)) terminalPanel.scroll(dy);
         else if (id.startsWith("chat")) chat.scroll(dy);
-        else if (id.startsWith("parent.")) overlays.scrollChooser(dy);
+        else if (id.startsWith("conn.")) overlays.scrollConnections(dy);
         else if (id.startsWith("projects.")) overlays.scrollProjects(dy);
         else if (id.startsWith("templates.")) overlays.scrollTemplates(dy);
         else if (id.startsWith("viewer.")) viewer.scroll(dy);
@@ -2030,6 +2048,16 @@ final class GpuWorkspace {
         smokeFrame(6.15);
         written.add(capture("out/gpu-smoke-editor-codex.png"));
         overlays.closeNow();
+        // Ultracode with extra arguments that deny the Workflow tool: the effort field warns (Providers.effortWarning).
+        String denies = "--dangerously-skip-permissions --settings '{\"permissions\":{\"deny\":[\"Workflow\"]}}'";
+        updateAgent("ui", tuned.name(), "claude", "opus", tuned.role(), "ultracode", denies);
+        overlays.agentEditor("ui");
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(6.151);
+        smokeFrame(6.155);
+        written.add(capture("out/gpu-smoke-editor-warning.png"));
+        overlays.closeNow();
+        updateAgent("ui", tuned.name(), "claude", "opus", tuned.role(), "high", "--add-dir ../shared --verbose");
         // The main bubble's lead gets the routing switch; turning it on and saving sets routes.
         String mainLead = layout.lead(layout.root());
         overlays.agentEditor(mainLead);
@@ -2277,14 +2305,7 @@ final class GpuWorkspace {
         smokeFrame(40);
         smokeFrame(40.1);
         written.add(capture("out/gpu-smoke-shared.png"));
-        overlays.parentChooser(layout.byId("b2")); // Management ticked, Core team free, QA dimmed: it reports to UI team
-        smokeFrame(40.2);
-        Ui.Hit looped = ui.hit("parent.2");
-        if (looped != null) { ui.mx = looped.x() + looped.w() - 40; ui.my = looped.y() + looped.h() / 2; }
-        smokeFrame(41.5);
-        smokeFrame(42.5);
-        written.add(capture("out/gpu-smoke-controllers.png"));
-        overlays.closeNow();
+        written.addAll(smokeConnections());
 
         // The bubble menu card at high and low zoom: the agents in its strip end at their zoom-1 size either way.
         for (float z : new float[]{1.6f, .7f}) {
@@ -2355,6 +2376,75 @@ final class GpuWorkspace {
         written.addAll(smokeAttachments());
         written.addAll(smokeTemplates());
         System.out.println("GPU smoke PASS: " + glGetString(GL_RENDERER) + " / " + glGetString(GL_VERSION) + " → " + String.join(", ", written));
+    }
+
+    /** Parents, talk flags and peers as text, to check an edit changed nothing. */
+    private String linkState() {
+        StringBuilder b = new StringBuilder();
+        for (BubbleLayout.Bubble x : layout.bubbles) b.append(x.id).append(x.parents).append(x.talk).append(';');
+        return b.append(layout.peers).toString();
+    }
+
+    /** Drags bubble {@code from}'s talk handle onto bubble {@code to} (the smoke render's pointer); false when the handle didn't show. */
+    private boolean smokeTalkDrag(String from, String to, double at) {
+        BubbleLayout.Bubble source = layout.byId(from), target = layout.byId(to);
+        var near = canvas.toScreen(source.x, source.y + 12);
+        ui.mx = near.x; ui.my = near.y;
+        smokeFrame(at);
+        smokeFrame(at + .02);
+        Ui.Hit handle = ui.hit("canvas.orb.talk." + from);
+        if (handle == null) return false;
+        ui.mx = handle.x() + handle.w() / 2; ui.my = handle.y() + handle.h() / 2;
+        smokeFrame(at + .04);
+        ui.press();
+        // Onto the target's glass: between its first two members when it has two, else on its only one.
+        var members = new ArrayList<>(target.members);
+        var m0 = layout.positions.get(members.getFirst());
+        var m1 = layout.positions.get(members.get(Math.min(1, members.size() - 1)));
+        var onto = canvas.toScreen((m0.x + m1.x) / 2, (m0.y + m1.y) / 2 + (members.size() > 1 ? 0 : 6));
+        ui.mx = onto.x; ui.my = onto.y;
+        canvas.drag();
+        smokeFrame(at + .06);
+        canvas.release();
+        ui.release();
+        return true;
+    }
+
+    /**
+     * Connections: a talk drag of a bubble onto itself changes nothing, one of Management onto UI team gives their hierarchy
+     * link communication; then UI team and Core team talk, a question travels between them, and the Connections dialog opens.
+     */
+    private List<String> smokeConnections() throws Exception {
+        List<String> written = new ArrayList<>();
+        ui.mx = -100; ui.my = -100;
+        String before = linkState();
+        if (!smokeTalkDrag("b2", "b2", 40.3)) throw new IllegalStateException("UI team's talk handle didn't show");
+        if (!linkState().equals(before)) throw new IllegalStateException("a talk drag onto the same bubble changed the links: " + before + " → " + linkState());
+        if (!smokeTalkDrag("b1", "b2", 40.5)) throw new IllegalStateException("Management's talk handle didn't show");
+        BubbleLayout.Connection both = layout.connection(layout.byId("b1"), layout.byId("b2"));
+        if (both == null || both.mode() != BubbleLayout.Link.BOTH || both.controller() != layout.byId("b1"))
+            throw new IllegalStateException("a talk drag onto a controlled bubble didn't make Hierarchy + communication: " + linkState());
+        change(() -> layout.setConnection(layout.byId("b2"), layout.byId("b3"), BubbleLayout.Link.TALK), null);
+        long now = System.currentTimeMillis();
+        askChanged(new RunnerHost.Ask(1, "ui-dev", "b2", "core", "b3", "core", "Which runner owns the worktree folder?", "answering", now - 41_000, 0, "smoke-consult"));
+        overlays.closeNow();
+        canvas.simulate(2);
+        canvas.fit(false);
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(41.0);
+        smokeFrame(41.35);
+        written.add(capture("out/gpu-smoke-links.png"));
+        overlays.connections(layout.byId("b2"));
+        smokeFrame(41.5);
+        Ui.Hit talkSegment = ui.hit("conn.2.seg.2");
+        if (talkSegment != null) { ui.mx = talkSegment.x() + talkSegment.w() / 2; ui.my = talkSegment.y() + talkSegment.h() / 2; }
+        smokeFrame(42.0);
+        smokeFrame(42.5);
+        written.add(capture("out/gpu-smoke-connections.png"));
+        overlays.closeNow();
+        askChanged(new RunnerHost.Ask(1, "ui-dev", "b2", "core", "b3", "core", "Which runner owns the worktree folder?", "stopped", now - 41_000, now, null));
+        ui.mx = -100; ui.my = -100;
+        return written;
     }
 
     /**

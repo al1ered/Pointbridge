@@ -62,6 +62,12 @@ interface Execution {
      */
     default String lastDelivery(String key) { return null; }
 
+    /** Questions agents are asking each other right now (see HelpDesk), oldest first. */
+    default List<RunnerHost.Ask> asks() { return List.of(); }
+
+    /** Stops an open question (its consult ends, the asker is told); false when it isn't open. */
+    default boolean stopQuestion(int id) { return false; }
+
     /** Ends agent processes kept alive between turns (Pointbridge is quitting). */
     default void close() { }
 }

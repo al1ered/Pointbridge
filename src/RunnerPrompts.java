@@ -268,38 +268,103 @@ final class RunnerPrompts {
         return job.strip() + "\n\nResults of the jobs this one waited for:\n" + transcript(earlier);
     }
 
-    static String work(Context c, RunnerHost.Bubble bubble, Team.Agent self, String job, String assignedBy) {
+    /**
+     * Whether an agent's work and chat turns may run Claude Code workflows: a Claude agent on ultracode (those turns are never
+     * capped, so the agent's own effort is the turn's).
+     */
+    static boolean workflows(Team.Agent a) { return "claude".equals(a.provider()) && "ultracode".equals(a.effort() == null ? "" : a.effort().strip()); }
+
+    static String work(Context c, RunnerHost.Bubble bubble, Team.Agent self, String job, String assignedBy) { return work(c, bubble, self, job, assignedBy, ""); }
+
+    /** {@code ask}: the {@link #askBlock} for this agent ("" when it has nobody to ask). */
+    static String work(Context c, RunnerHost.Bubble bubble, Team.Agent self, String job, String assignedBy, String ask) {
+        boolean asks = ask != null && !ask.isEmpty();
         StringBuilder p = new StringBuilder();
         p.append(folders(c)).append("\n\n").append(roster(c.team(), bubble, self)).append("\n\n");
+        if (asks) p.append(ask).append("\n\n");
         if (c.request() != null && !c.request().isBlank() && !c.request().strip().equals(job.strip()))
             p.append("The user's original request (context only):\n").append(clip(c.request().strip(), 1500)).append("\n\n");
         p.append(serves(c.team(), bubble, null));
         p.append("Your job, from ").append(assignedBy).append(":\n").append(job.strip()).append("\n\n");
+        p.append("Rules:\n- Implement the job in the working folder and verify it (build, run tests or check the result) where practical.\n");
+        if (workflows(self))
+            p.append("- Stay within your job; keep changes focused. Do not commit or create branches. When the job is big enough to split, use Claude Code's Workflow tool; don't start Pointbridge agents yourself. Your turn stays open while a workflow runs: give your summary after its result arrives.")
+                    .append(asks ? " Asking the teammates listed above is fine.\n" : "\n");
+        else
+            p.append(asks ? "- Stay within your job; keep changes focused. Do not commit, create branches or start other agents; asking the teammates listed above is fine.\n"
+                    : "- Stay within your job; keep changes focused. Do not commit, create branches or start other agents.\n");
+        p.append("- Finish with a summary of at most 6 lines: what changed (files), how you verified it, and anything left undone.");
+        return p.toString();
+    }
+
+    /**
+     * What an agent that may ask other bubbles is told (empty when it may ask nobody): who it can ask, how to run its ask
+     * script, and the limits. {@code live} is the team as it is now; partners come from its communication connections.
+     */
+    static String askBlock(RunnerHost.Snapshot live, Team.Agent self, Path script) {
+        List<Team.Agent> partners = HelpDesk.partners(live, self.id());
+        if (partners.isEmpty() || script == null) return "";
+        StringBuilder b = new StringBuilder("You can ask teammates in connected bubbles for help while you work. They answer from a separate read-only turn: they can read the project but won't edit it or do your job.\n");
+        for (Team.Agent a : partners) {
+            RunnerHost.Bubble home = live.groupOf(a.id());
+            boolean lead = home != null && a.id().equals(home.lead());
+            b.append("- ").append(a.name()).append(" [agent:").append(a.id()).append("] — ").append(lead ? "lead of " : "").append("“").append(home == null ? "?" : home.name()).append("” · ")
+                    .append(provider(a)).append(" · ").append(oneLine(a.role(), 120)).append('\n');
+        }
+        String example = partners.getFirst().name().matches("[A-Za-z0-9_.-]+") ? partners.getFirst().name() : "'" + partners.getFirst().name().replace("'", "'\\''") + "'";
+        b.append("Ask: ").append(script).append(' ').append(example).append(" \"<one specific question, naming the files involved>\"\n");
+        b.append("Long question: ").append(script).append(' ').append(example).append(" - <<'EOF'\n…\nEOF\n");
+        b.append("It waits up to about 90 seconds; if the answer isn't ready it prints a number to use with ").append(script).append(" --wait <number>. Ask only when their knowledge really helps, at most ")
+                .append(HelpDesk.PER_TURN).append(" questions per turn. ").append(script).append(" --list shows who is free.");
+        if ("codex".equals(self.provider())) b.append("\nAllow the command up to 2 minutes (for example timeout_ms 120000).");
+        return b.toString();
+    }
+
+    /** When a continuing chat's partners changed since its session was told: the new block, or that asking is over. */
+    static String askChanged(String block) {
+        return block == null || block.isEmpty() ? "You can no longer ask other bubbles for help." : block;
+    }
+
+    /** The turn in which {@code helper} answers {@code asker}'s question: read-only, short, from the asker's working folder. */
+    static String consult(Context c, RunnerHost.Snapshot live, Team.Agent helper, Team.Agent asker, String askerJob, String recent, String question) {
+        StringBuilder p = new StringBuilder();
+        p.append(folders(c)).append("\n\n");
+        RunnerHost.Bubble helperBubble = live.groupOf(helper.id()), askerBubble = live.groupOf(asker.id());
+        if (helperBubble != null) p.append(roster(live, helperBubble, helper)).append("\n\n");
+        p.append(asker.name()).append(" (").append(provider(asker)).append(", in “").append(askerBubble == null ? "?" : askerBubble.name()).append("”, ")
+                .append(oneLine(asker.role(), 160)).append(") is working on:\n").append(headline(askerJob, 300)).append("\n\n");
+        if (recent != null && !recent.isBlank()) p.append("Your latest work in Pointbridge (context only):\n").append(clip(recent.strip(), 1500)).append("\n\n");
+        p.append(asker.name()).append(" asks you:\n").append(question.strip()).append("\n\n");
         p.append("""
                 Rules:
-                - Implement the job in the working folder and verify it (build, run tests or check the result) where practical.
-                - Stay within your job; keep changes focused. Do not commit, create branches or start other agents.
-                - Finish with a summary of at most 6 lines: what changed (files), how you verified it, and anything left undone.""");
+                - Answer the question only; don't do their job. You can read and search files; you can't edit files or run commands.
+                - At most 200 words. Name files and symbols. If you aren't sure, say so rather than guess.
+                - No preamble or headings; plain text.""");
         return p.toString();
     }
 
     static String chat(Context c, Team.Agent self, List<Line> history, String message) { return chat(c, self, history, message, false); }
 
-    /** {@code afterInterrupt}: the user interrupted the agent's previous turn in this chat. */
-    static String chat(Context c, Team.Agent self, List<Line> history, String message, boolean afterInterrupt) {
+    static String chat(Context c, Team.Agent self, List<Line> history, String message, boolean afterInterrupt) { return chat(c, self, history, message, afterInterrupt, ""); }
+
+    /** {@code afterInterrupt}: the user interrupted the agent's previous turn in this chat. {@code ask}: its {@link #askBlock}, or "". */
+    static String chat(Context c, Team.Agent self, List<Line> history, String message, boolean afterInterrupt, String ask) {
+        boolean asks = ask != null && !ask.isEmpty();
         StringBuilder p = new StringBuilder();
         p.append(folders(c)).append("\n\n");
         RunnerHost.Bubble bubble = c.team().groupOf(self.id());
         if (bubble != null) p.append(roster(c.team(), bubble, self)).append("\n\n");
         p.append("You are in a direct chat with the user.\n\n");
+        if (asks) p.append(ask).append("\n\n");
         if (!history.isEmpty()) p.append("Recent conversation:\n").append(transcript(history)).append("\n\n");
         if (afterInterrupt) p.append(INTERRUPTED).append("\n\n");
         p.append(message.startsWith(MESSAGES) ? message.strip() : "New message from the user:\n" + message.strip()).append("\n\n");
-        p.append("""
-                Rules:
-                - Do what the user asks. You may read and edit files in the working folder and run commands to verify.
-                - Do not commit or start other agents.
-                - Reply to the user concisely; if you changed files, say which.""");
+        p.append("Rules:\n- Do what the user asks. You may read and edit files in the working folder and run commands to verify.\n");
+        if (workflows(self))
+            p.append("- Do not commit. You may use Claude Code's Workflow tool for substantial work; don't start Pointbridge agents yourself.").append(asks ? " Asking the teammates listed above is fine.\n" : "\n");
+        else
+            p.append(asks ? "- Do not commit or start other agents; asking the teammates listed above is fine.\n" : "- Do not commit or start other agents.\n");
+        p.append("- Reply to the user concisely; if you changed files, say which.");
         return p.toString();
     }
 

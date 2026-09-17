@@ -1096,6 +1096,8 @@ final class ChatPanel {
             case "edit" -> "ui/pencil";
             case "command" -> "ui/square-terminal";
             case "task" -> "ui/network";
+            case "workflow" -> "ui/workflow";
+            case "ask" -> "ui/messages-square";
             case "report" -> "ui/circle-check";
             case "handoff" -> "ui/refresh-cw";
             case "error" -> "ui/circle-alert";
@@ -1113,6 +1115,17 @@ final class ChatPanel {
         switch (look) {
             case "think", "message" -> toggle = clampInto(lines, paragraphs(s.text != null ? s.text : s.title, w, 11.5f, GpuContext.REGULAR,
                     look.equals("think") ? Ui.TEXT_3 : Ui.TEXT_2, STEP_LINE), open, 3);
+            case "workflow" -> {
+                // A workflow's phases and agents, replaced as it runs, in the same monospace block as a command's output.
+                lines.add(new Line(gpu.ellipsize(s.title, w, 11.5f, GpuContext.REGULAR), GpuContext.REGULAR, 11.5f, Ui.TEXT_2, STEP_LINE));
+                if (s.output != null) {
+                    // Closed: just its totals (the last line); open: phases, agents and totals.
+                    String[] all = s.output.split("\n");
+                    if (open) lines.addAll(paragraphs(lastLines(s.output, 70), w, 10.5f, GpuContext.MONO, Ui.TEXT_3, OUTPUT_LINE));
+                    else lines.add(new Line(gpu.ellipsize(all[all.length - 1], w, 10.5f, GpuContext.MONO), GpuContext.MONO, 10.5f, Ui.TEXT_3, OUTPUT_LINE));
+                    toggle = open ? "Hide the workflow" : "Show the workflow";
+                }
+            }
             case "command" -> {
                 List<Line> command = paragraphs(s.text != null ? s.text : s.title, w, 11, GpuContext.MONO, Ui.TEXT_2, MONO_LINE);
                 if (s.output != null) {

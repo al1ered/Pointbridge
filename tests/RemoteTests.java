@@ -121,6 +121,9 @@ public class RemoteTests {
             sharedBubbles(rig);
         }
         try (Rig rig = new Rig()) {
+            connections(rig);
+        }
+        try (Rig rig = new Rig()) {
             soloTeamChats(rig);
         }
         try (Rig rig = new Rig()) {
@@ -293,6 +296,117 @@ public class RemoteTests {
         check(Boolean.TRUE.equals(detach.get("ok")) && List.of().equals(bubble(rig, "b4").get("parents")) && "“QA” no longer reports to a bubble".equals(detach.get("message")), "parent:null detaches from all: " + detach);
         var none = rig.json(rig.post("/v1/bubble/parents", "{\"id\":\"b4\",\"parents\":[]}"));
         check(Boolean.TRUE.equals(none.get("ok")), "an empty list is allowed");
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<List<String>> peers(Rig rig) throws Exception {
+        var team = (Map<String, Object>) rig.json(rig.get("/v1/state")).get("team");
+        return ((List<Object>) team.get("peers")).stream().map(p -> ((List<Object>) p).stream().map(String::valueOf).toList()).toList();
+    }
+
+    /** Connection modes over the API: the snapshot's talk and peers, /v1/bubble/link, /v1/bubble/connections, the parents toast, asks and /v1/ask/stop. */
+    @SuppressWarnings("unchecked")
+    static void connections(Rig rig) throws Exception {
+        var state = rig.json(rig.get("/v1/state"));
+        check(List.of().equals(bubble(rig, "b2").get("talk")) && peers(rig).isEmpty() && List.of().equals(state.get("asks")), "empty communication by default: " + bubble(rig, "b2"));
+        var agents = (List<Object>) ((Map<String, Object>) state.get("team")).get("agents");
+        check(agents.stream().allMatch(a -> ((Map<String, Object>) a).containsKey("warning") && ((Map<String, Object>) a).get("warning") == null), "every agent has a warning field, null by default");
+        String deny = "--dangerously-skip-permissions --settings '{\"permissions\":{\"deny\":[\"Workflow\"]}}'";
+        rig.json(rig.post("/v1/agent/update", Json.write(Map.of("id", "ui", "name", "UI lead", "provider", "claude", "model", "opus", "role", "Owns the interface.", "effort", "ultracode", "args", deny))));
+        var ui = ((List<Object>) ((Map<String, Object>) rig.json(rig.get("/v1/state")).get("team")).get("agents")).stream().map(a -> (Map<String, Object>) a).filter(a -> "ui".equals(a.get("id"))).findFirst().orElseThrow();
+        check(String.valueOf(ui.get("warning")).startsWith("Ultracode needs Claude Code's Workflow tool"), "the deny-Workflow args warn: " + ui.get("warning"));
+
+        // /v1/bubble/link
+        var link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b2\",\"b\":\"b4\",\"mode\":\"hierarchy\"}"));
+        check(Boolean.TRUE.equals(link.get("ok")) && "“UI team” now has power over “QA”".equals(link.get("message")) && List.of("b3", "b2").equals(bubble(rig, "b4").get("parents")), "hierarchy: " + link);
+        link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b1\",\"b\":\"b2\",\"mode\":\"both\"}"));
+        check("“Management” and “UI team” can now also ask each other for help".equals(link.get("message")) && List.of("b1").equals(bubble(rig, "b2").get("talk")), "both: " + link);
+        link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b2\",\"b\":\"b3\",\"mode\":\"talk\"}"));
+        check("“UI team” and “Core team” can now ask each other for help".equals(link.get("message")) && peers(rig).equals(List.of(List.of("b2", "b3"))), "talk: " + link + " " + peers(rig));
+        link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b2\",\"b\":\"b3\",\"mode\":\"talk\"}"));
+        check(Boolean.TRUE.equals(link.get("ok")) && link.get("message") == null, "no message when nothing changed: " + link);
+        link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b1\",\"b\":\"b2\",\"mode\":\"talk\"}"));
+        check("“Management” no longer has power over “UI team”; they can ask each other for help".equals(link.get("message")) && List.of().equals(bubble(rig, "b2").get("parents")) && List.of().equals(bubble(rig, "b2").get("talk")), "both → talk removes the parent entry: " + link);
+        link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b2\",\"b\":\"b3\",\"mode\":null}"));
+        check("“UI team” and “Core team” can no longer ask each other for help".equals(link.get("message")) && !peers(rig).contains(List.of("b2", "b3")), "null removes: " + link);
+        link = rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b4\",\"b\":\"b1\",\"mode\":\"talk\"}"));
+        check(Boolean.TRUE.equals(link.get("ok")) && peers(rig).contains(List.of("b1", "b4")), "talk between a bubble and its controller's controller is allowed: " + link);
+        rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b3\",\"b\":\"b2\",\"mode\":\"hierarchy\"}"));
+        String[][] refusals = {
+                {"{\"a\":\"b3\",\"b\":\"b1\",\"mode\":\"hierarchy\"}", "The main bubble takes requests from you. Make another bubble main first."},
+                {"{\"a\":\"b4\",\"b\":\"b3\",\"mode\":\"hierarchy\"}", "That would create a loop: “QA” already reports to “Core team”."},
+                {"{\"a\":\"b2\",\"b\":\"b2\",\"mode\":\"talk\"}", "A bubble can't connect to itself."},
+                {"{\"a\":\"b2\",\"b\":\"nope\",\"mode\":\"both\"}", "There's no bubble “nope”."}};
+        for (String[] r : refusals) {
+            var refused = rig.json(rig.post("/v1/bubble/link", r[0]));
+            check(Boolean.FALSE.equals(refused.get("ok")) && r[1].equals(refused.get("error")), "refused " + r[0] + ": " + refused);
+        }
+        check(List.of("b3", "b2").equals(bubble(rig, "b4").get("parents")) && List.of("b1").equals(bubble(rig, "b3").get("parents")), "refusals leave the layout: " + bubble(rig, "b4"));
+        check(rig.post("/v1/bubble/link", "{\"a\":\"b2\",\"b\":\"b3\",\"mode\":\"x\"}").statusCode() == 400 && rig.post("/v1/bubble/link", "{\"a\":\"b2\",\"b\":\"b3\"}").statusCode() == 400, "a bad or missing mode is 400");
+
+        // /v1/bubble/connections
+        var saved = rig.json(rig.post("/v1/bubble/connections", "{\"id\":\"b4\",\"connections\":[{\"id\":\"b2\",\"mode\":\"hierarchy\",\"controls\":\"them\"},{\"id\":\"b3\",\"mode\":\"both\",\"controls\":\"them\"}]}"));
+        check(Boolean.TRUE.equals(saved.get("ok")) && List.of("b2", "b3").equals(bubble(rig, "b4").get("parents")) && List.of("b3").equals(bubble(rig, "b4").get("talk")) && !peers(rig).contains(List.of("b1", "b4")),
+                "the order sets the main controller; a left-out peer is disconnected: " + saved + " " + bubble(rig, "b4"));
+        check(String.valueOf(saved.get("message")).startsWith("Updated “QA”'s connections: "), "several changes: " + saved.get("message"));
+        saved = rig.json(rig.post("/v1/bubble/connections", "{\"id\":\"b3\",\"connections\":[{\"id\":\"b1\",\"mode\":\"hierarchy\",\"controls\":\"them\"}]}"));
+        check(List.of("b2").equals(bubble(rig, "b4").get("parents")) && List.of().equals(bubble(rig, "b2").get("parents")), "bubbles left out are disconnected: " + bubble(rig, "b4") + " " + saved);
+        var looped = rig.json(rig.post("/v1/bubble/connections", "{\"id\":\"b3\",\"connections\":[{\"id\":\"b4\",\"mode\":\"hierarchy\",\"controls\":\"them\"},{\"id\":\"b2\",\"mode\":\"hierarchy\",\"controls\":\"this\"}]}"));
+        check(Boolean.FALSE.equals(looped.get("ok")) && "That would create a loop: “Core team” already reports to “UI team”.".equals(looped.get("error")) && List.of("b1").equals(bubble(rig, "b3").get("parents")),
+                "two entries that loop together are refused as a whole: " + looped);
+        check(rig.post("/v1/bubble/connections", "{\"id\":\"b3\",\"connections\":[{\"id\":\"b1\",\"mode\":\"talk\"},{\"id\":\"b1\",\"mode\":\"talk\"}]}").statusCode() == 400, "a repeated id is 400");
+        check(rig.post("/v1/bubble/connections", "{\"id\":\"b3\",\"connections\":[{\"id\":\"b1\",\"mode\":\"hierarchy\",\"controls\":\"up\"}]}").statusCode() == 400
+                && rig.post("/v1/bubble/connections", "{\"id\":\"b3\",\"connections\":[{\"id\":\"b1\",\"mode\":\"both\"}]}").statusCode() == 400
+                && rig.post("/v1/bubble/connections", "{\"id\":\"b3\",\"connections\":[{\"id\":\"b1\",\"mode\":\"sideways\",\"controls\":\"them\"}]}").statusCode() == 400, "bad controls or mode are 400");
+
+        // /v1/bubble/parents: kept controllers keep their communication; a removed one's goes, and the toast says so.
+        rig.json(rig.post("/v1/bubble/connections", "{\"id\":\"b4\",\"connections\":[{\"id\":\"b3\",\"mode\":\"both\",\"controls\":\"them\"},{\"id\":\"b2\",\"mode\":\"both\",\"controls\":\"them\"}]}"));
+        var kept = rig.json(rig.post("/v1/bubble/parents", "{\"id\":\"b4\",\"parents\":[\"b2\",\"b3\"]}"));
+        check(List.of("b2", "b3").equals(bubble(rig, "b4").get("talk")) && "“QA” now takes jobs from “UI team” and “Core team”".equals(kept.get("message")), "kept controllers keep talk: " + bubble(rig, "b4"));
+        var dropped = rig.json(rig.post("/v1/bubble/parents", "{\"id\":\"b4\",\"parents\":[\"b2\"]}"));
+        check("“UI team” now has power over “QA”, and they can no longer ask each other for help".equals(dropped.get("message")) && List.of("b2").equals(bubble(rig, "b4").get("talk")), "the suffix: " + dropped);
+        // Detaching from every controller says that Communication connections aren't part of what goes (as the desktop does).
+        rig.json(rig.post("/v1/bubble/link", "{\"a\":\"b4\",\"b\":\"b3\",\"mode\":\"talk\"}"));
+        var detached = rig.json(rig.post("/v1/bubble/parents", "{\"id\":\"b4\",\"parents\":[]}"));
+        check("“QA” no longer reports to a bubble, and they can no longer ask each other for help; its Communication connections stay".equals(detached.get("message")),
+                "detaching keeps the peers, and says so: " + detached);
+
+        // Questions: the snapshot lists open ones; /v1/ask/stop stops one and an ask event says so.
+        var unknown = rig.json(rig.post("/v1/ask/stop", "{\"id\":12}"));
+        check(Boolean.FALSE.equals(unknown.get("ok")) && "There's no open question #12.".equals(unknown.get("error")), "unknown question: " + unknown);
+        check(rig.post("/v1/ask/stop", "{\"id\":\"twelve\"}").statusCode() == 400, "the id is a number");
+        Execution real = rig.app.execution;
+        rig.ui(() -> {
+            rig.app.askChanged(new RunnerHost.Ask(12, "ui-dev", "b2", "qa", "b4", "qa", "Which endpoint returns the chunk list?", "answering", 1000, 0, "9f2c1d0a7b3e4f55"));
+            rig.app.execution = new Execution() {
+                public boolean busy() { return false; }
+                public void sendToBubble(String bubbleId, String text) { }
+                public void sendToAgent(String agentId, String text) { }
+                public void stop() { }
+                public boolean stopQuestion(int id) {
+                    RunnerHost.Ask open = rig.app.asks.get(id);
+                    if (open == null) return false;
+                    rig.app.askChanged(new RunnerHost.Ask(id, open.from(), open.fromBubble(), open.to(), open.toBubble(), open.by(), open.question(), "stopped", open.startedAt(), 2000, null));
+                    return true;
+                }
+            };
+            return null;
+        });
+        var asks = (List<Object>) rig.json(rig.get("/v1/state")).get("asks");
+        check(asks.size() == 1 && "answering".equals(((Map<String, Object>) asks.getFirst()).get("state")) && "9f2c1d0a7b3e4f55".equals(((Map<String, Object>) asks.getFirst()).get("process"))
+                && Long.valueOf(12).equals(((Map<String, Object>) asks.getFirst()).get("id")), "an open question in the snapshot: " + asks);
+        BlockingQueue<String> lines = new LinkedBlockingQueue<>();
+        HttpResponse<Stream<String>> response = HTTP.send(HttpRequest.newBuilder(URI.create(rig.base + "/v1/events")).header("Authorization", "Bearer " + TOKEN).build(), HttpResponse.BodyHandlers.ofLines());
+        Thread reader = Thread.ofVirtual().start(() -> { try { response.body().forEach(lines::add); } catch (RuntimeException ignored) { } });
+        check(waitFor(lines, "event: state") != null, "stream open");
+        var stopped = rig.json(rig.post("/v1/ask/stop", "{\"id\":12}"));
+        check(Boolean.TRUE.equals(stopped.get("ok")), "stopping an open question: " + stopped);
+        check(waitFor(lines, "event: ask") != null, "an ask event follows");
+        String data = lines.poll(5, TimeUnit.SECONDS);
+        check(data != null && data.contains("\"id\":12") && data.contains("\"state\":\"stopped\"") && data.contains("\"toBubble\":\"b4\"") && data.contains("\"endedAt\":2000"), "ask event data: " + data);
+        check(((List<Object>) rig.json(rig.get("/v1/state")).get("asks")).isEmpty(), "the stopped question left the snapshot");
+        reader.interrupt();
+        rig.ui(() -> { rig.app.execution = real; return null; });
     }
 
     @SuppressWarnings("unchecked")

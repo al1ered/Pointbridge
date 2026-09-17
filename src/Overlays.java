@@ -547,8 +547,13 @@ final class Overlays {
                 // Room for the tallest preset list of any provider, so switching providers doesn't resize the dialog.
                 float chips = 0, w = Math.min(width(), app.ui.w - 40) - 44;
                 for (Providers.Provider p : Providers.ALL) chips = Math.max(chips, presetChips(p, model, 0, 0, w, false));
-                return 66 + 68 + (20 + 40 + chips + 12) + 68 + (routerSeat ? 68 : 0) + 124 + 54;
+                String warning = warning();
+                float warn = warning == null ? 0 : warningHeight(app.gpu.wrap(warning, w, 11, GpuContext.REGULAR).size());
+                return 66 + 68 + (20 + 40 + chips + 12) + 68 + warn + (routerSeat ? 68 : 0) + 124 + 54;
             }
+
+            /** What the effort field warns about for the settings as they stand (see Providers#effortWarning), or null. */
+            String warning() { return Providers.effortWarning(provider[0], model.value().strip(), effort[0], args.value()); }
 
             List<String> fields() { return List.of("editor.name", "editor.model", "editor.role", "editor.args"); }
 
@@ -588,6 +593,18 @@ final class Overlays {
                 } else {
                     gpu.textMid(p.label() + " has no effort flag; it uses its own settings.", x, fy + 18, 12, Ui.TEXT_3, GpuContext.REGULAR);
                 }
+                String warning = warning();
+                if (warning != null) {
+                    // A setting that can't work as chosen (ultracode without the Workflow tool): said in full, since the half
+                    // that says what to do is the second sentence. Never blocking Save.
+                    List<String> lines = gpu.wrap(warning, w, 11, GpuContext.REGULAR);
+                    for (int i = 0; i < lines.size(); i++)
+                        gpu.textMid(lines.get(i), x, fy + 36 + 6 + 8 + i * WARNING_LINE, 11, Ui.AMBER, GpuContext.REGULAR);
+                    float h = warningHeight(lines.size());
+                    ui.region("editor.effort.warning", x, fy + 36 + 2, w, h - 2, Ui.CURSOR_ARROW, null);
+                    ui.tooltip("editor.effort.warning", warning);
+                    fy += h;
+                }
 
                 if (routerSeat) {
                     fy = label("Routing", x, fy + 48);
@@ -626,6 +643,11 @@ final class Overlays {
     }
 
     private static final int TEXT_HINT = Ui.TEXT_4;
+    /** One line of the agent editor's effort warning (see Providers#effortWarning). */
+    private static final float WARNING_LINE = 14;
+
+    /** How much room the agent editor's effort warning needs, wrapped to {@code lines} lines. */
+    private static float warningHeight(int lines) { return 4 + WARNING_LINE * Math.max(1, lines); }
 
     /** Right-aligned note on a field's label row. */
     private void hint(String text, float x, float w, float fieldY, int colour) {
@@ -965,24 +987,91 @@ final class Overlays {
         return home != null && !home.isEmpty() && text.startsWith(home + "/") ? "~" + text.substring(home.length()) : text;
     }
 
-    /** Rows the controller chooser shows at once; more scroll. */
+    /** Rows the Connections dialog shows at once; more scroll. */
     private static final int CHOOSER_ROWS = 7;
     private float chooserScroll, chooserTarget;
 
+    /** One row of the Connections dialog: ticked, the connection's mode, and for Hierarchy/Both whether the other bubble controls this one. */
+    private static final class LinkRow {
+        boolean on, otherControls;
+        BubbleLayout.Link mode = BubbleLayout.Link.HIERARCHY;
+        /** A refusal to show in the detail line for a few seconds (a disabled segment was clicked). */
+        String notice;
+        double noticeAt = -10;
+    }
+
+    private static final String[] LINK_LABELS = {"Hierarchy", "Both", "Talk"};
+    private static final String[] LINK_TIPS = {"Hierarchy: hands jobs down, no questions", "Hierarchy + communication: hands jobs down, and both sides can ask each other for help",
+            "Communication only: both sides can ask each other for help, no jobs"};
+
+    /** The connections the dialog would save: controllers in the order they were ticked, then the rest in layout order. */
+    private static List<BubbleLayout.Edge> pendingEdges(BubbleLayout layout, BubbleLayout.Bubble b, Map<String, LinkRow> rows, Collection<String> order, String except) {
+        List<BubbleLayout.Edge> edges = new ArrayList<>();
+        for (String id : order) {
+            LinkRow r = rows.get(id);
+            if (r != null && r.on && r.otherControls && r.mode != BubbleLayout.Link.TALK && !id.equals(except)) edges.add(new BubbleLayout.Edge(id, r.mode, true));
+        }
+        for (BubbleLayout.Bubble o : layout.bubbles) {
+            LinkRow r = rows.get(o.id);
+            if (r == null || !r.on || o.id.equals(except)) continue;
+            if (r.mode != BubbleLayout.Link.TALK && r.otherControls) continue;
+            edges.add(new BubbleLayout.Edge(o.id, r.mode, r.otherControls));
+        }
+        return edges;
+    }
+
     /**
-     * "Controlled by…": tick every bubble that may hand jobs to {@code child}. Bubbles that would make a loop are dimmed
-     * with the reason. The first ticked controller is the primary one (reporting lines follow it).
+     * Why each direction between {@code b} and {@code other} would be refused with the other ticked rows applied (so two
+     * ticks can't loop together): {whyOtherControls, whyThisControls}.
      */
-    void parentChooser(BubbleLayout.Bubble child) {
+    private static String[] directions(BubbleLayout layout, BubbleLayout.Bubble b, BubbleLayout.Bubble other, Map<String, LinkRow> rows, Collection<String> order) {
+        BubbleLayout scratch = new BubbleLayout();
+        TeamTemplates.copy(layout, scratch);
+        BubbleLayout.Bubble sb = scratch.byId(b.id), so = scratch.byId(other.id);
+        List<BubbleLayout.Edge> edges = pendingEdges(layout, b, rows, order, other.id);
+        try {
+            scratch.applyConnections(sb, edges);
+        } catch (IllegalArgumentException e) {
+            // The other ticks don't fit together yet: apply what does, one at a time.
+            try { scratch.applyConnections(sb, List.of()); } catch (IllegalArgumentException ignored) { }
+            for (BubbleLayout.Edge edge : edges) {
+                BubbleLayout.Bubble o = scratch.byId(edge.other());
+                try {
+                    if (edge.mode() == BubbleLayout.Link.TALK || !edge.otherControls()) scratch.setConnection(sb, o, edge.mode());
+                    else scratch.setConnection(o, sb, edge.mode());
+                } catch (IllegalArgumentException ignored) { }
+            }
+        }
+        scratch.setConnection(sb, so, null);
+        return new String[]{scratch.whyNotParent(sb, so), scratch.whyNotParent(so, sb)};
+    }
+
+    /**
+     * Connections: every other bubble, ticked when it's connected to {@code b}, with how (Hierarchy, Hierarchy +
+     * communication, Communication) and, for the first two, who controls whom. A direction that would loop (with the other
+     * ticks applied) is refused with its reason; Save applies the whole set at once (BubbleLayout#applyConnections).
+     */
+    void connections(BubbleLayout.Bubble b) {
         BubbleLayout layout = app.layout;
-        List<BubbleLayout.Bubble> choices = layout.bubbles.stream().filter(b -> b != child).toList();
+        List<BubbleLayout.Bubble> choices = layout.bubbles.stream().filter(o -> o != b).toList();
         if (choices.isEmpty()) { toast("Create another bubble first.", INFO); return; }
-        LinkedHashSet<String> chosen = new LinkedHashSet<>();
-        for (BubbleLayout.Bubble p : layout.parentsOf(child)) chosen.add(p.id);
+        Map<String, LinkRow> rows = new HashMap<>();
+        LinkedHashSet<String> order = new LinkedHashSet<>();
+        for (BubbleLayout.Bubble o : choices) rows.put(o.id, new LinkRow());
+        for (BubbleLayout.Connection c : layout.connections(b)) {
+            BubbleLayout.Bubble other = c.other(b);
+            LinkRow r = rows.get(other.id);
+            if (r == null) continue;
+            r.on = true;
+            r.mode = c.mode();
+            r.otherControls = c.child() == b;
+            if (r.otherControls) order.add(other.id);
+        }
+        List<BubbleLayout.Edge> initial = pendingEdges(layout, b, rows, order, null);
         chooserScroll = chooserTarget = 0;
-        final float row = 44;
-        open(new Modal("Controlled by", "Every bubble you tick can hand jobs to “" + child.name + "”. The first one ticked is its main controller.", "Save") {
-            float width() { return 440; }
+        final float row = 56;
+        open(new Modal("Connections", "Tick a bubble to connect it to “" + b.name + "”, then choose how. Hierarchy hands jobs down; communication lets the agents on both sides ask each other for help.", "Save") {
+            float width() { return 540; }
             float bodyHeight() { return Math.min(CHOOSER_ROWS, choices.size()) * row - 4; }
 
             void body(float x, float y, float w) {
@@ -991,53 +1080,119 @@ final class Overlays {
                 float viewH = bodyHeight(), maxScroll = Math.max(0, choices.size() * row - 4 - viewH);
                 chooserTarget = Ui.clamp(chooserTarget, 0, maxScroll);
                 chooserScroll = ui.ease("chooser.scroll", chooserTarget, 18);
-                ui.region("parent.list", x, y, w, viewH, Ui.CURSOR_ARROW, null);
+                ui.region("conn.list", x, y, w, viewH, Ui.CURSOR_ARROW, null);
                 gpu.clip(x - 2, y - 2, w + 4, viewH + 4);
-                String primary = chosen.isEmpty() ? null : chosen.iterator().next();
+                List<String> controllers = new ArrayList<>();
+                for (BubbleLayout.Edge e : pendingEdges(layout, b, rows, order, null)) if (e.otherControls() && e.mode() != BubbleLayout.Link.TALK) controllers.add(e.other());
                 for (int i = 0; i < choices.size(); i++) {
-                    var b = choices.get(i);
-                    float ry = y + i * row - chooserScroll;
+                    BubbleLayout.Bubble o = choices.get(i);
+                    float ry = y + i * row - chooserScroll, rh = row - 4;
                     if (ry + row < y || ry > y + viewH) continue;
-                    String id = "parent." + i;
-                    boolean on = chosen.contains(b.id);
-                    String why = on ? null : layout.whyNotParent(child, b);
-                    boolean disabled = why != null;
-                    ui.region(id, x, ry, w, row - 4, disabled ? Ui.CURSOR_ARROW : Ui.CURSOR_HAND, disabled ? null : () -> { if (!chosen.remove(b.id)) chosen.add(b.id); });
-                    float hoverT = ui.ease("hover." + id, !disabled && ui.hover(id)), onT = ui.ease("on." + id + "." + b.id, on);
-                    gpu.pushOpacity(disabled ? .45f : 1);
-                    Render2D.fillRound(gpu, x, ry, w, row - 4, 8, Ui.mix(Ui.mix(0xff141414, 0xff1a1a1a, hoverT), 0xff1f1f1f, onT));
-                    // Checkbox: a raised square that turns light and shows a tick when on.
-                    float bx = x + 12, by = ry + (row - 4) / 2 - 8;
+                    LinkRow r = rows.get(o.id);
+                    String id = "conn." + i;
+                    String[] why = directions(layout, b, o, rows, order);
+                    boolean hierarchyOk = why[0] == null || why[1] == null;
+                    // A ticked hierarchy row whose direction the other ticks now refuse turns to the allowed one.
+                    if (r.on && r.mode != BubbleLayout.Link.TALK && why[r.otherControls ? 0 : 1] != null && hierarchyOk) setDirection(r, o, why[0] == null, order);
+                    String refused = r.on && r.mode != BubbleLayout.Link.TALK && !hierarchyOk ? why[r.otherControls ? 0 : 1] : null;
+                    ui.region(id, x, ry, w, rh, Ui.CURSOR_HAND, () -> {
+                        if (r.on) { r.on = false; order.remove(o.id); return; }
+                        r.on = true;
+                        if (why[0] == null) { r.mode = BubbleLayout.Link.HIERARCHY; setDirection(r, o, true, order); }
+                        else if (why[1] == null) { r.mode = BubbleLayout.Link.HIERARCHY; setDirection(r, o, false, order); }
+                        else r.mode = BubbleLayout.Link.TALK;
+                    });
+                    float hoverT = ui.ease("hover." + id, ui.hover(id)), onT = ui.ease("on." + id + "." + o.id, r.on);
+                    Render2D.fillRound(gpu, x, ry, w, rh, 8, Ui.mix(Ui.mix(0xff141414, 0xff1a1a1a, hoverT), 0xff1f1f1f, onT));
+                    float bx = x + 12, by = ry + rh / 2 - 8;
                     Render2D.fillRound(gpu, bx, by, 16, 16, 4.5f, Ui.mix(Ui.mix(0xff333333, 0xff3c3c3c, hoverT), 0xffe9e9e9, onT));
                     if (onT > .01f) app.icons.draw("ui/check", bx + 2, by + 2, 12, Ui.alpha(0xff0a0a0a, onT));
-                    float tx = bx + 16 + 12, cy = ry + (row - 4) / 2;
-                    int count = b.members.size();
-                    String detail = disabled ? why.startsWith("That would create a loop") ? "Reports to “" + child.name + "”, would loop" : why
-                            : b.id.equals(primary) && chosen.size() > 1 ? "Main controller" : count + (count == 1 ? " agent" : " agents");
-                    float dw = Math.min(w * .5f, gpu.textWidth(detail, 11, GpuContext.REGULAR));
-                    detail = gpu.ellipsize(detail, w * .5f, 11, GpuContext.REGULAR);
-                    gpu.textMid(gpu.ellipsize(b.name, w - (tx - x) - dw - 24, 12.5f, GpuContext.REGULAR), tx, cy, 12.5f, Ui.mix(Ui.TEXT_2, Ui.TEXT, Math.max(onT, hoverT)), GpuContext.REGULAR);
-                    gpu.textMid(detail, x + w - 12 - gpu.textWidth(detail, 11, GpuContext.REGULAR), cy, 11, disabled ? Ui.mix(Ui.AMBER, Ui.TEXT_3, .45f) : Ui.TEXT_3, GpuContext.REGULAR);
-                    if (disabled) ui.tooltip(id, why);
-                    gpu.popOpacity();
+                    float tx = bx + 16 + 12, segW = 62, segH = 24, segX = x + w - 12 - segW * 3, segY = ry + (rh - segH) / 2;
+                    float textRight = r.on ? segX - 8 - 24 - 12 : x + w - 90;
+                    String detail;
+                    boolean warn = false;
+                    if (r.notice != null && ui.time - r.noticeAt < 3) { detail = r.notice; warn = true; ui.wake(r.noticeAt + 3); }
+                    else if (refused != null) { detail = refused; warn = true; }
+                    else if (!r.on) detail = null;
+                    else if (r.mode == BubbleLayout.Link.TALK) detail = "Can ask each other for help";
+                    else {
+                        detail = r.otherControls ? "Controls “" + b.name + "”" + (controllers.size() >= 2 && controllers.getFirst().equals(o.id) ? " · main controller" : "")
+                                : "Takes jobs from “" + b.name + "”";
+                        if (r.mode == BubbleLayout.Link.BOTH) detail += " · can ask each other";
+                    }
+                    float nameY = detail == null ? ry + rh / 2 : ry + 18;
+                    gpu.textMid(gpu.ellipsize(o.name, textRight - tx, 12.5f, GpuContext.REGULAR), tx, nameY, 12.5f, Ui.mix(Ui.TEXT_2, Ui.TEXT, Math.max(onT, hoverT)), GpuContext.REGULAR);
+                    if (detail != null) gpu.textMid(gpu.ellipsize(detail, textRight - tx, 11, GpuContext.REGULAR), tx, ry + 36, 11, warn ? Ui.mix(Ui.AMBER, Ui.TEXT_3, .45f) : Ui.TEXT_3, GpuContext.REGULAR);
+                    if (!r.on) {
+                        int count = o.members.size();
+                        String members = count + (count == 1 ? " agent" : " agents");
+                        gpu.textMid(members, x + w - 12 - gpu.textWidth(members, 11, GpuContext.REGULAR), ry + rh / 2, 11, Ui.TEXT_3, GpuContext.REGULAR);
+                        continue;
+                    }
+                    // How: three segments, and for hierarchy a swap of who controls whom.
+                    BubbleLayout.Link[] modes = BubbleLayout.Link.values();
+                    Render2D.fillRound(gpu, segX, segY, segW * 3, segH, 6, 0xff2a2a2a);
+                    for (int k = 0; k < 3; k++) {
+                        BubbleLayout.Link mode = modes[k];
+                        String seg = id + ".seg." + k;
+                        boolean disabled = mode != BubbleLayout.Link.TALK && !hierarchyOk;
+                        String reason = disabled ? (why[0] != null ? why[0] : why[1]) : null;
+                        float sx = segX + k * segW;
+                        ui.region(seg, sx, segY, segW, segH, disabled ? Ui.CURSOR_ARROW : Ui.CURSOR_HAND, () -> {
+                            if (disabled) { r.notice = reason; r.noticeAt = app.ui.time; return; }
+                            BubbleLayout.Link was = r.mode;
+                            r.mode = mode;
+                            if (mode != BubbleLayout.Link.TALK && (was == BubbleLayout.Link.TALK || why[r.otherControls ? 0 : 1] != null)) setDirection(r, o, why[0] == null, order);
+                        });
+                        ui.tooltip(seg, disabled ? reason : LINK_TIPS[k]);
+                        boolean selected = r.mode == mode;
+                        float segHover = ui.ease("hover." + seg, !disabled && ui.hover(seg)), selT = ui.ease("sel." + seg + "." + o.id, selected);
+                        gpu.pushOpacity(disabled ? .45f : 1);
+                        if (segHover > .01f && selT < .99f) Render2D.fillRound(gpu, sx, segY, segW, segH, 6, Ui.alpha(0xff333333, segHover));
+                        if (selT > .01f) Render2D.fillRound(gpu, sx, segY, segW, segH, 6, Ui.alpha(0xffe9e9e9, selT));
+                        String label = LINK_LABELS[k];
+                        gpu.textMid(label, sx + (segW - gpu.textWidth(label, 11.5f, GpuContext.MEDIUM)) / 2, segY + segH / 2, 11.5f, Ui.mix(Ui.TEXT_2, 0xff0a0a0a, selT), GpuContext.MEDIUM);
+                        gpu.popOpacity();
+                    }
+                    if (r.mode != BubbleLayout.Link.TALK) {
+                        String swap = id + ".swap";
+                        String reverse = why[r.otherControls ? 1 : 0];
+                        float sw = 24, sx = segX - 8 - sw;
+                        ui.region(swap, sx, segY, sw, segH, reverse == null ? Ui.CURSOR_HAND : Ui.CURSOR_ARROW, () -> {
+                            if (reverse != null) { r.notice = reverse; r.noticeAt = app.ui.time; return; }
+                            setDirection(r, o, !r.otherControls, order);
+                        });
+                        ui.tooltip(swap, reverse == null ? "Swap who controls whom" : reverse);
+                        float swapHover = ui.ease("hover." + swap, reverse == null && ui.hover(swap));
+                        gpu.pushOpacity(reverse == null ? 1 : .45f);
+                        Render2D.fillRound(gpu, sx, segY, sw, segH, 6, Ui.mix(0xff2a2a2a, 0xff383838, swapHover));
+                        app.icons.draw("ui/arrow-up-down", sx + (sw - 13) / 2, segY + (segH - 13) / 2, 13, Ui.mix(Ui.TEXT_2, Ui.TEXT, swapHover));
+                        gpu.popOpacity();
+                    }
                 }
                 gpu.unclip();
             }
 
             boolean submit() {
-                List<BubbleLayout.Bubble> parents = new ArrayList<>();
-                for (String id : chosen) {
-                    BubbleLayout.Bubble p = layout.byId(id);
-                    if (p != null) parents.add(p);
-                }
-                if (parents.equals(layout.parentsOf(child))) return true;
-                return app.change(() -> layout.setParents(child, parents), BubbleLayout.controllersMessage(child, parents));
+                List<BubbleLayout.Edge> edges = pendingEdges(layout, b, rows, order, null);
+                if (edges.equals(initial)) return true;
+                List<BubbleLayout.Connection> before = layout.connections(b);
+                if (!app.change(() -> layout.applyConnections(b, edges), null)) return false;
+                String message = BubbleLayout.connectionsMessage(b, before, layout.connections(b));
+                if (message != null) toast(message, OK);
+                return true;
             }
         });
     }
 
-    /** Wheel over the controller chooser. */
-    void scrollChooser(double dy) { chooserTarget -= (float) dy * 44 * 1.5f; }
+    /** Points a hierarchy row one way: the other bubble controls this one (joining the controllers' order last) or not. */
+    private static void setDirection(LinkRow r, BubbleLayout.Bubble other, boolean otherControls, LinkedHashSet<String> order) {
+        r.otherControls = otherControls;
+        if (otherControls) order.add(other.id); else order.remove(other.id);
+    }
+
+    /** Wheel over the Connections dialog's list. */
+    void scrollConnections(double dy) { chooserTarget -= (float) dy * 56 * 1.5f; }
 
     void help() {
         String[][] rows = {
@@ -1045,6 +1200,8 @@ final class Overlays {
                 {"Double-click", "Edit agent, rename bubble or add agent"},
                 {"Drag agent", "Move it into another bubble, or out to start one"},
                 {"Drag link handle", "Give a bubble power over another"},
+                {"Drag talk handle", "Let two bubbles' agents ask each other for help"},
+                {"Right-click a link", "Change or remove a connection"},
                 {"Right-click", "Team actions for agents, bubbles and code"},
                 {"Shift-click / Shift-drag", "Select several agents"},
                 {"Middle-drag / Scroll", "Pan and zoom the canvas"},

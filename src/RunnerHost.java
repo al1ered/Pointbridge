@@ -7,12 +7,18 @@ import java.util.*;
  * worker thread and must hand the change to the UI thread itself.
  */
 interface RunnerHost {
-    /** Immutable copy of one bubble: members lead first; parents are its controllers, primary first (none for the main bubble). */
-    record Bubble(String id, String name, List<String> members, List<String> parents) {
+    /**
+     * Immutable copy of one bubble: members lead first; parents are its controllers, primary first (none for the main
+     * bubble); talk the controllers whose connection also communicates (a subset of parents).
+     */
+    record Bubble(String id, String name, List<String> members, List<String> parents, List<String> talk) {
         public Bubble {
             members = List.copyOf(members);
             parents = List.copyOf(parents);
+            talk = talk == null ? List.of() : List.copyOf(talk);
         }
+
+        public Bubble(String id, String name, List<String> members, List<String> parents) { this(id, name, members, parents, List.of()); }
 
         /** A bubble with one controller ("" for none). */
         public Bubble(String id, String name, List<String> members, String parent) { this(id, name, members, parent == null || parent.isEmpty() ? List.of() : List.of(parent)); }
@@ -26,8 +32,35 @@ interface RunnerHost {
         boolean shared() { return parents.size() > 1; }
     }
 
-    /** Immutable copy of the team and settings taken when a job starts. */
-    record Snapshot(List<Team.Agent> agents, List<Bubble> bubbles, String rootId, Path project, Path storage, boolean isolate, int rounds) {
+    /** Immutable copy of the team and settings taken when a job starts; {@code peers} are the communication-only pairs of bubble ids. */
+    record Snapshot(List<Team.Agent> agents, List<Bubble> bubbles, String rootId, Path project, Path storage, boolean isolate, int rounds, List<List<String>> peers) {
+        public Snapshot {
+            peers = peers == null ? List.of() : peers.stream().map(List::copyOf).toList();
+        }
+
+        Snapshot(List<Team.Agent> agents, List<Bubble> bubbles, String rootId, Path project, Path storage, boolean isolate, int rounds) {
+            this(agents, bubbles, rootId, project, storage, isolate, rounds, List.of());
+        }
+
+        /** How two bubbles are connected: "hierarchy", "both", "talk", or null when they aren't. */
+        String mode(Bubble x, Bubble y) {
+            if (x == null || y == null || x.id().equals(y.id())) return null;
+            if (y.parents().contains(x.id())) return y.talk().contains(x.id()) ? "both" : "hierarchy";
+            if (x.parents().contains(y.id())) return x.talk().contains(y.id()) ? "both" : "hierarchy";
+            for (List<String> p : peers) if (p.size() == 2 && ((p.get(0).equals(x.id()) && p.get(1).equals(y.id())) || (p.get(0).equals(y.id()) && p.get(1).equals(x.id())))) return "talk";
+            return null;
+        }
+
+        /** Bubbles whose agents may ask {@code b}'s for help: its controllers with communication, bubbles it controls with it, then its peers. */
+        List<Bubble> talkPartners(Bubble b) {
+            List<Bubble> out = new ArrayList<>();
+            if (b == null) return out;
+            for (Bubble p : parentsOf(b)) if (b.talk().contains(p.id()) && !out.contains(p)) out.add(p);
+            for (Bubble c : children(b)) if (c.talk().contains(b.id()) && !out.contains(c)) out.add(c);
+            for (Bubble o : bubbles) if (!o.id().equals(b.id()) && "talk".equals(mode(b, o)) && !out.contains(o)) out.add(o);
+            return out;
+        }
+
         Team.Agent agent(String id) {
             for (Team.Agent a : agents) if (a.id().equals(id)) return a;
             return null;
@@ -81,6 +114,9 @@ interface RunnerHost {
 
     Snapshot snapshot();
 
+    /** The team as it is right now (a job's {@link #snapshot} is frozen when it starts): who may ask whom follows the live canvas. */
+    default Snapshot live() { return snapshot(); }
+
     /** The last {@code count} messages of a thread (any thread: hosts that keep them on the UI thread hand the read to it). */
     List<Conversations.Message> recent(String threadKey, int count);
 
@@ -123,6 +159,18 @@ interface RunnerHost {
     }
 
     void output(String agentId, String chunk);
+
+    /**
+     * A question one agent asked another (see HelpDesk): {@code from} asked {@code to}; {@code by} answers it (another member
+     * of {@code to}'s bubble after a usage-limit hand-off). {@code state} is waiting, answering, answered, failed or stopped;
+     * {@code process} is the consult turn's id while it answers (else null); {@code endedAt} is 0 while it's open.
+     */
+    record Ask(int id, String from, String fromBubble, String to, String toBubble, String by, String question, String state, long startedAt, long endedAt, String process) {
+        boolean open() { return state.equals("waiting") || state.equals("answering"); }
+    }
+
+    /** A question started, changed state or ended. */
+    default void askChanged(Ask ask) { }
 
     void running(boolean running, String status);
 

@@ -135,6 +135,13 @@ object Processes {
         return relative.takeIf { it.isNotBlank() && relative.split('/').none { seg -> seg == ".." || seg.startsWith(".") } }
     }
 
+    /**
+     * A workflow step's totals: the last line of its output (“Workflow review-auth: Review the auth module — running ·
+     * 23.1k tokens · 16 tool calls · 1m 12s”), or null before any arrived.
+     */
+    fun workflowTotals(step: ProcessStep): String? =
+        step.output?.trimEnd()?.substringAfterLast('\n')?.trim()?.takeIf { step.kind == "workflow" && it.isNotEmpty() }
+
     /** The last [n] lines of a long output, with a leading ellipsis line when cut. */
     fun lastLines(text: String, n: Int): String {
         val lines = text.trimEnd().split("\n")
