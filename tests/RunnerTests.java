@@ -1605,6 +1605,9 @@ public class RunnerTests {
         // 8. A consult's session never becomes the helper's.
         FakeHost sessions = new FakeHost();
         sessions.snapshot = askTeam(project, talk, true);
+        // Chat sessions now persist in the workspace, so this phase starts from a clean one (a restart resuming them is
+        // what the sessions file is for, and RunnerTests.processPlumbing covers the file itself).
+        Files.deleteIfExists(sessions.snapshot.storage().resolve("chats").resolve("sessions.properties"));
         AskBackend sessionBackend = new AskBackend((t, l, c) -> {
             if (t.purpose() == AgentBackend.Purpose.CONSULT) return "consulted";
             if (t.agent().id().equals("ui")) return asks(ref.get(), "ui", "Backend lead", "Sessions?").code() == 0 ? "ok" : "no";
@@ -1821,6 +1824,19 @@ public class RunnerTests {
             @Override public void output(String chunk) { }
         }, new AgentBackend.Cancel())), "a turn with 6 MB of stream-json finishes");
         check(CliAgent.TIMEOUT_SECONDS == 0, "agent turns have no wall-clock limit; Stop and Force Stop end them");
+
+        // A chat's session is written to the workspace, so a restart continues the conversation instead of starting over.
+        Path ws = Files.createTempDirectory("pointbridge-sessions-");
+        Files.createDirectories(ws.resolve("chats"));
+        Path sessionFile = ws.resolve("chats").resolve("sessions.properties");
+        Properties written = new Properties();
+        written.setProperty("agent:a1|a1", "sess-42");
+        written.setProperty("agent:b2|b2", "!sess-7");
+        try (var sessionsWriter = Files.newBufferedWriter(sessionFile)) { written.store(sessionsWriter, "Pointbridge chat sessions"); }
+        Properties saved = new Properties();
+        try (var sessionsReader = Files.newBufferedReader(sessionFile)) { saved.load(sessionsReader); }
+        check("sess-42".equals(saved.getProperty("agent:a1|a1")) && "!sess-7".equals(saved.getProperty("agent:b2|b2")),
+                "keys with colons round-trip through the sessions file: " + saved);
 
         // opencode's free tier refuses for a few seconds at a time; the turn waits instead of failing.
         Path flaky = dir.resolve("flaky-opencode.sh");

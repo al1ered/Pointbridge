@@ -1,7 +1,11 @@
 import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -46,6 +50,8 @@ final class TeamRunner implements Execution {
     private final Map<String, String> chatSessions = new ConcurrentHashMap<>();
     /** Direct chats (by {@link #sessionKey}) whose agent was interrupted in its last turn there: the next turn is told. */
     private final Set<String> interruptedChats = ConcurrentHashMap.newKeySet();
+    /** The workspace whose sessions are loaded, so a project switch reads that project's file instead of reusing this one's. */
+    private Path sessionsFor;
     /** How the last message to each chat went ({@link #lastDelivery}). */
     private final Map<String, String> deliveries = new ConcurrentHashMap<>();
     /** Each agent's latest work, chat or report reply (clipped), which its consults get as context. */
@@ -57,6 +63,53 @@ final class TeamRunner implements Execution {
     private String lastStatus = "Ready";
 
     TeamRunner(GpuWorkspace app) { this(new AppHost(app), new CliAgent()); }
+
+    /**
+     * Chat sessions survive a restart: they live in the project's workspace, so after a quit, a crash or an update the next
+     * message in a chat continues the conversation the agent already had instead of starting from nothing.
+     */
+    private synchronized void loadSessions(Path storage) {
+        if (storage == null || storage.equals(sessionsFor)) return;
+        sessionsFor = storage;
+        chatSessions.clear();
+        interruptedChats.clear();
+        Path file = storage.resolve("chats").resolve("sessions.properties");
+        if (!Files.isReadable(file)) return;
+        Properties p = new Properties();
+        try (Reader r = Files.newBufferedReader(file)) {
+            p.load(r);
+        } catch (IOException | IllegalArgumentException e) {
+            return; // a broken file just means the chats start fresh
+        }
+        for (String key : p.stringPropertyNames()) {
+            String value = p.getProperty(key, "");
+            if (value.startsWith("!")) { interruptedChats.add(key); value = value.substring(1); }
+            if (!value.isBlank()) chatSessions.put(key, value);
+        }
+    }
+
+    private synchronized void saveSessions() {
+        Path storage = sessionsFor;
+        if (storage == null) return;
+        Properties p = new Properties();
+        chatSessions.forEach((key, session) -> p.setProperty(key, (interruptedChats.contains(key) ? "!" : "") + session));
+        for (String key : interruptedChats) if (!chatSessions.containsKey(key)) p.setProperty(key, "!");
+        Path file = storage.resolve("chats").resolve("sessions.properties");
+        try {
+            Files.createDirectories(file.getParent());
+            Path temp = Files.createTempFile(file.getParent(), "sessions-", ".tmp");
+            try (Writer w = Files.newBufferedWriter(temp)) {
+                p.store(w, "Pointbridge chat sessions");
+            }
+            try {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            System.err.println("Pointbridge: couldn't save chat sessions: " + e.getMessage());
+        }
+    }
 
     TeamRunner(RunnerHost host, AgentBackend backend) { this(host, backend, MAX_PROCESSES, MAX_PER_PROVIDER); }
 
@@ -859,6 +912,7 @@ final class TeamRunner implements Execution {
             List<Note> taken = new ArrayList<>();
             List<Attachments.Attachment> files = new ArrayList<>();
             // The chat's session continues: after a reply or an interrupt, the CLI already has the conversation.
+            loadSessions(job.team.storage());
             String slot = sessionKey(chat(job.team, key), agent.id());
             String session = chatSessions.get(slot);
             if (session != null) job.sessions.put(agent.id(), session);
@@ -1294,6 +1348,7 @@ final class TeamRunner implements Execution {
         // A work turn the user stopped continues in the same CLI session, told it was cut short: that is what the chat's
         // "send a message to continue" note promises, and it is the difference between resuming an Opus turn and paying to
         // rebuild its whole context. A job that follows a finished one starts fresh, as before.
+        loadSessions(job.team.storage());
         String slot = sessionKey(chat(job.team, key), agent.id());
         boolean afterInterrupt = interruptedChats.remove(slot);
         if (afterInterrupt) {
@@ -1409,6 +1464,7 @@ final class TeamRunner implements Execution {
                             String slot = sessionKey(chat(job.team, threadKey), actor.id());
                             if (job.sessions.get(actor.id()) != null) chatSessions.put(slot, job.sessions.get(actor.id()));
                             if (cutShort[0]) interruptedChats.add(slot);
+                            saveSessions();
                         }
                     }
                     if (reply == null || reply.isBlank()) throw new IOException("returned an empty reply");
