@@ -432,10 +432,17 @@ final class CliAgent implements AgentBackend {
     /** Live CLIs (tests). */
     int liveCount() { return live.size(); }
 
+    /** opencode's free models are sometimes refused for a few seconds ("free tier can only be used from within OpenCode"). */
+    static final Pattern BUSY_PROVIDER = Pattern.compile(
+            "free tier can only be used|overloaded|temporarily unavailable|service unavailable|\\b503\\b", Pattern.CASE_INSENSITIVE);
+    /** Waits between attempts; usage limits are a different failure (LimitReached) and are never retried here. */
+    static long[] busyBackoffMillis = {3_000, 8_000, 20_000};
+    static final java.util.concurrent.atomic.AtomicInteger busyRetries = new java.util.concurrent.atomic.AtomicInteger();
+
     @Override
     public String run(Turn turn, Listener listener, Cancel cancel) throws Exception {
         try {
-            return runWithThinking(turn, listener, cancel);
+            return runBusyTolerant(turn, listener, cancel);
         } catch (IOException e) {
             // A session that can't be continued (gone, or refused) must not cost the turn: start a fresh one.
             String why = e.getMessage() == null ? "" : e.getMessage();
@@ -447,7 +454,33 @@ final class CliAgent implements AgentBackend {
             resumeRetries.incrementAndGet();
             listener.step("warn", "Couldn't continue the earlier session; starting a fresh one", null, why, null);
             listener.note(turn.agent().name() + "'s earlier session couldn't be continued; it started a fresh one.");
-            return runWithThinking(turn.fresh(RunnerPrompts.LOST_SESSION), listener, cancel);
+            return runBusyTolerant(turn.fresh(RunnerPrompts.LOST_SESSION), listener, cancel);
+        }
+    }
+
+    /**
+     * Runs a turn, waiting out a provider that is briefly refusing (opencode's free tier, a rate limit): the turn is worth
+     * more than the few seconds, and a refusal that isn't transient still fails on the last attempt.
+     */
+    private String runBusyTolerant(Turn turn, Listener listener, Cancel cancel) throws Exception {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return runWithThinking(turn, listener, cancel);
+            } catch (IOException e) {
+                String why = e.getMessage() == null ? "" : e.getMessage();
+                if (attempt >= busyBackoffMillis.length || cancel.cancelled() || !BUSY_PROVIDER.matcher(why).find()) throw e;
+                long wait = busyBackoffMillis[attempt];
+                busyRetries.incrementAndGet();
+                listener.output("(" + Providers.label(turn.agent().provider()) + " is busy: " + clip(why, 120) + "; retrying in " + wait / 1000 + "s)\n");
+                listener.step("warn", Providers.label(turn.agent().provider()) + " is busy, retrying in " + wait / 1000 + "s", null, why, null);
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                cancel.check();
+            }
         }
     }
 

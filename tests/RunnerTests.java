@@ -1822,6 +1822,28 @@ public class RunnerTests {
         }, new AgentBackend.Cancel())), "a turn with 6 MB of stream-json finishes");
         check(CliAgent.TIMEOUT_SECONDS == 0, "agent turns have no wall-clock limit; Stop and Force Stop end them");
 
+        // opencode's free tier refuses for a few seconds at a time; the turn waits instead of failing.
+        Path flaky = dir.resolve("flaky-opencode.sh");
+        Files.writeString(flaky, "#!/bin/sh\ncat > /dev/null\nn=$(cat \"$(dirname \"$0\")/tries.txt\" 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > \"$(dirname \"$0\")/tries.txt\"\n"
+                + "if [ $n -lt 3 ]; then echo 'Error from provider (Console): OpenCode'\"'\"'s free tier can only be used from within OpenCode' >&2; exit 1; fi\n"
+                + "cat '" + fixture("opencode-stream.jsonl").toAbsolutePath() + "'\n");
+        flaky.toFile().setExecutable(true);
+        long[] backoff = CliAgent.busyBackoffMillis;
+        CliAgent.busyBackoffMillis = new long[]{10, 10, 10};
+        int retriesBefore = CliAgent.busyRetries.get();
+        try {
+            CliAgent flakyAgent = new CliAgent(Map.of("opencode", flaky.toString()));
+            var ocTurn = new AgentBackend.Turn(new Team.Agent("o", "O", "opencode", "", "R", ""), AgentBackend.Purpose.WORK, "SYS", "p", dir, true);
+            check(!flakyAgent.run(ocTurn, new AgentBackend.Listener() {
+                @Override public void activity(String kind, String detail, String path) { }
+                @Override public void doing(String text) { }
+                @Override public void output(String chunk) { }
+            }, new AgentBackend.Cancel()).isBlank(), "a busy provider is waited out, not failed");
+            check(CliAgent.busyRetries.get() - retriesBefore == 2, "two retries: " + (CliAgent.busyRetries.get() - retriesBefore));
+        } finally {
+            CliAgent.busyBackoffMillis = backoff;
+        }
+
         // A one-shot turn that ran a workflow: its progress lines stay out of the raw output (a short line stands in), and
         // the reply is the answer given after the workflow; a workflow Claude Code stopped at its ceiling is an error step.
         Path workflowFixture = fixture("claude-workflow.jsonl").toAbsolutePath();
