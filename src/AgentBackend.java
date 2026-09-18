@@ -26,9 +26,19 @@ interface AgentBackend {
      * @param freshPrompt the prompt to use instead when {@code resume} can't be continued and a fresh session starts (null: {@code prompt});
      *                    a prompt that continues a session leaves out what the session already knows
      */
-    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume, String freshPrompt) {
+    record Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume, String freshPrompt,
+                String modelOverride, String effortOverride, String permissionMode) {
         public Turn {
             images = images == null ? List.of() : List.copyOf(images);
+        }
+
+        public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume, String freshPrompt) {
+            this(agent, purpose, system, prompt, dir, canEdit, readDir, images, resume, freshPrompt, null, null, null);
+        }
+
+        /** The same turn run as another model, effort or permission mode (Budget mode, the router's difficulty, Plan first). */
+        Turn as(String modelOverride, String effortOverride, String permissionMode) {
+            return new Turn(agent, purpose, system, prompt, dir, canEdit, readDir, images, resume, freshPrompt, modelOverride, effortOverride, permissionMode);
         }
 
         public Turn(Team.Agent agent, Purpose purpose, String system, String prompt, Path dir, boolean canEdit, Path readDir, List<Path> images, String resume) {
@@ -43,7 +53,14 @@ interface AgentBackend {
             this(agent, purpose, system, prompt, dir, canEdit, null, List.of(), null, null);
         }
 
-        Turn fresh() { return new Turn(agent, purpose, system, freshPrompt != null ? freshPrompt : prompt, dir, canEdit, readDir, images, null, null); }
+        Turn fresh() { return fresh(null); }
+
+        /** The same turn started over without a session, told (when {@code preamble} is given) why it lost the earlier one. */
+        Turn fresh(String preamble) {
+            String text = freshPrompt != null ? freshPrompt : prompt;
+            if (preamble != null) text = preamble + "\n\n" + text;
+            return new Turn(agent, purpose, system, text, dir, canEdit, readDir, images, null, null, modelOverride, effortOverride, permissionMode);
+        }
 
         /** Turns a user can talk into and interrupt like a CLI session: direct chats and work. */
         boolean conversational() { return purpose == Purpose.CHAT || purpose == Purpose.WORK; }
@@ -72,6 +89,15 @@ interface AgentBackend {
 
         /** The CLI session the turn ran in, when the CLI can continue it ({@link Turn#resume}). */
         default void session(String id) { }
+
+    /** Something the chat should say in its own right, outside the turn's process (a session that couldn't be continued). */
+    default void note(String text) { }
+
+    /**
+     * How much of the plan's windows the account has used, as the CLI reports it on every turn: percentages 0-100 and when
+     * the five-hour window resets (epoch millis, 0 when unknown). Shown as a meter, so a run isn't started into a wall.
+     */
+    default void limits(int fiveHourPct, int sevenDayPct, long resetsAt) { }
 
         /**
          * A reply the agent gave while its turn keeps running (a workflow it started is still going, or it answered a

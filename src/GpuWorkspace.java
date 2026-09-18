@@ -79,6 +79,21 @@ final class GpuWorkspace {
     }
     String selected, repo = Path.of("").toAbsolutePath().toString(), status = "Ready";
     boolean busy, unsaved;
+    /** The plan's five-hour and seven-day usage as the CLIs last reported it (-1: not reported yet), and when the short window resets. */
+    int limitFivePct = -1, limitSevenPct = -1;
+    /** Budget mode (see {@link #setBudget}); saved with the project's settings. */
+    boolean budgetMode;
+    /** Cap a turn's effort by the router's difficulty (see {@link #setEffortFromDifficulty}); saved with the settings. */
+    boolean effortFromDifficulty;
+    long limitResetsAt;
+
+    /** A CLI reported the account's plan usage (UI thread). */
+    void setLimits(int five, int seven, long resetsAt) {
+        limitFivePct = five;
+        limitSevenPct = seven;
+        limitResetsAt = resetsAt;
+        dirty = true;
+    }
     double runStarted;
     /** Folder the current or last team run worked in (a worktree when runs are isolated). */
     Path runDir;
@@ -689,6 +704,7 @@ final class GpuWorkspace {
 
     private void mouse(int button, int action, int mods) {
         dirty = true;
+        ui.mouseMods = mods;
         if (action == GLFW_PRESS) {
             if (button == GLFW_MOUSE_BUTTON_LEFT) {
                 String focusBefore = ui.focus;
@@ -772,6 +788,11 @@ final class GpuWorkspace {
         // A focused terminal takes every key but its own copy and paste, Alt+F12 and zoom (above).
         if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus) && !viewer.isOpen() && terminalPanel.key(key, mods)) return;
         if (menuBar != null && !viewer.isOpen() && menuBar.key(key, mods)) { swallowChar = true; return; }
+        // 1-6 answer a question an agent is putting to you in the open chat, when you aren't typing into anything.
+        if (!ctrl && !shift && key >= GLFW_KEY_1 && key <= GLFW_KEY_6 && ui.focus == null && chat != null && chat.answerByNumber(key - GLFW_KEY_1)) {
+            swallowChar = true;
+            return;
+        }
         if (ctrl && !shift && key == GLFW_KEY_B && !viewer.isOpen()) { buildShortcut(); return; }
         if (viewer.isOpen()) { viewer.key(key, mods); return; }
         if ("code".equals(ui.focus)) {
@@ -1703,6 +1724,22 @@ final class GpuWorkspace {
         return switch (name == null ? "" : name) { case "collapsed" -> PROCESS_COLLAPSED; case "expanded" -> PROCESS_EXPANDED; case "hidden" -> PROCESS_HIDDEN; default -> -1; };
     }
 
+    /** Budget mode: Claude turns run as sonnet at xhigh instead of opus at ultracode, until it is switched off again. */
+    void setBudget(boolean value) {
+        budgetMode = value;
+        saveSettings();
+        if (overlays != null) overlays.toast(value ? "Budget mode on: Claude agents run as sonnet, thinking at most xhigh."
+                : "Budget mode off: agents run as the team says.", Overlays.INFO);
+    }
+
+    /** Effort from difficulty: the router's verdict caps a Claude turn's thinking, until it is switched off again. */
+    void setEffortFromDifficulty(boolean value) {
+        effortFromDifficulty = value;
+        saveSettings();
+        if (overlays != null) overlays.toast(value ? "Effort from difficulty on: small requests think at high, medium at xhigh."
+                : "Effort from difficulty off: agents think at the effort the team says.", Overlays.INFO);
+    }
+
     void setIsolateRuns(boolean value) {
         isolateRuns = value;
         saveSettings();
@@ -1768,6 +1805,8 @@ final class GpuWorkspace {
             pacer.cap = frameCap(p.getProperty("frameRate", String.valueOf(FramePacer.DEFAULT_CAP)));
             gpuChoice = GpuChoice.NVIDIA.equals(p.getProperty("gpu")) ? GpuChoice.NVIDIA : GpuChoice.INTEGRATED;
             isolateRuns = Boolean.parseBoolean(p.getProperty("isolateRuns", "true"));
+            budgetMode = Boolean.parseBoolean(p.getProperty("budget", "false"));
+            effortFromDifficulty = Boolean.parseBoolean(p.getProperty("effortFromDifficulty", "false"));
             discussionRounds = Math.max(0, Math.min(3, Integer.parseInt(p.getProperty("discussionRounds", "1"))));
             Palette.apply(Palette.byId(p.getProperty("theme", "pointbridge-dark")));
             sounds = switch (p.getProperty("sounds", "normal")) {
@@ -1808,6 +1847,8 @@ final class GpuWorkspace {
             p.setProperty("frameRate", pacer.cap <= 0 ? "display" : Integer.toString(pacer.cap));
             p.setProperty("gpu", gpuChoice);
             p.setProperty("isolateRuns", Boolean.toString(isolateRuns));
+            p.setProperty("budget", Boolean.toString(budgetMode));
+            p.setProperty("effortFromDifficulty", Boolean.toString(effortFromDifficulty));
             p.setProperty("discussionRounds", Integer.toString(discussionRounds));
             p.setProperty("theme", Palette.current().id());
             p.setProperty("sounds", sounds == Sounds.OFF ? "off" : sounds == Sounds.QUIET ? "quiet" : "normal");

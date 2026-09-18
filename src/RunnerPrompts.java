@@ -303,7 +303,9 @@ final class RunnerPrompts {
      */
     static String askBlock(RunnerHost.Snapshot live, Team.Agent self, Path script) {
         List<Team.Agent> partners = HelpDesk.partners(live, self.id());
-        if (partners.isEmpty() || script == null) return "";
+        if (script == null) return "";
+        // Asking the person needs no connection: even an agent with no teammates to ask can put a question to them.
+        if (partners.isEmpty()) return userAskBlock(self, script);
         StringBuilder b = new StringBuilder("You can ask teammates in connected bubbles for help while you work. They answer from a separate read-only turn: they can read the project but won't edit it or do your job.\n");
         for (Team.Agent a : partners) {
             RunnerHost.Bubble home = live.groupOf(a.id());
@@ -317,12 +319,33 @@ final class RunnerPrompts {
         b.append("It waits up to about 90 seconds; if the answer isn't ready it prints a number to use with ").append(script).append(" --wait <number>. Ask only when their knowledge really helps, at most ")
                 .append(HelpDesk.PER_TURN).append(" questions per turn. ").append(script).append(" --list shows who is free.");
         if ("codex".equals(self.provider())) b.append("\nAllow the command up to 2 minutes (for example timeout_ms 120000).");
+        b.append("\n\n").append(userAskBlock(self, script));
+        return b.toString();
+    }
+
+    /** How to put a question to the person, which needs no connection and waits far longer than a teammate's answer. */
+    static final String USER_ASK = "You can also ask the user, who answers on the PC or their phone:";
+
+    private static String userAskBlock(Team.Agent self, Path script) {
+        StringBuilder b = new StringBuilder(USER_ASK + "\n");
+        b.append(script).append(" you \"<the decision, in one question>\" --options \"Keep both|Replace the old one\" --header \"Overwrite?\"\n");
+        b.append(script).append(" you \"<question>\"   (no --options: they answer in their own words; --header is optional, ")
+                .append(HelpDesk.HEADER_MAX).append(" characters)\n");
+        long minutes = Math.max(1, HelpDesk.userAskMillis / 60_000);
+        b.append("Ask only for a decision you genuinely can't make yourself, ")
+                .append(HelpDesk.USER_PER_TURN == 1 ? "once per turn" : "at most " + HelpDesk.USER_PER_TURN + " per turn")
+                .append(". It waits about ").append(minutes)
+                .append(" minutes; if nobody answers you're told so and should carry on, saying what you assumed.");
+        if ("codex".equals(self.provider())) b.append("\nAllow this command up to 25 minutes (for example timeout_ms 1500000).");
         return b.toString();
     }
 
     /** When a continuing chat's partners changed since its session was told: the new block, or that asking is over. */
     static String askChanged(String block) {
-        return block == null || block.isEmpty() ? "You can no longer ask other bubbles for help." : block;
+        if (block == null || block.isEmpty()) return "You can no longer ask other bubbles for help.";
+        // Only the user is left to ask: say the teammates are gone, then how to reach the user.
+        if (block.startsWith(USER_ASK)) return "You can no longer ask other bubbles for help.\n\n" + block;
+        return block;
     }
 
     /** The turn in which {@code helper} answers {@code asker}'s question: read-only, short, from the asker's working folder. */
@@ -371,6 +394,9 @@ final class RunnerPrompts {
     static final String MESSAGES = "New messages from the user, oldest first:";
 
     static final String INTERRUPTED = "The user interrupted your previous turn before it finished; anything you had not done yet was not done.";
+
+    /** Told to an agent whose session was gone when its turn started, so it doesn't answer as if it remembered the thread. */
+    static final String LOST_SESSION = "Your earlier session could not be continued, so you are starting fresh: everything you need is written out below, and nothing you remember from before is loaded.";
 
     /**
      * A direct chat's next message for a session that continues (the CLI already has the conversation and the rules): just

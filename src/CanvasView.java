@@ -557,6 +557,8 @@ final class CanvasView {
     }
 
     private static boolean onLink(RunnerHost.Ask ask, BubbleLayout.Connection c) {
+        // A question put to the user travels on no connection: it has no bubble at the other end.
+        if (ask.forUser() || ask.fromBubble() == null || ask.toBubble() == null) return false;
         return (ask.fromBubble().equals(c.a().id) && ask.toBubble().equals(c.b().id)) || (ask.fromBubble().equals(c.b().id) && ask.toBubble().equals(c.a().id));
     }
 
@@ -1725,7 +1727,7 @@ final class CanvasView {
             if (!app.selection.contains(agent)) { app.selection.clear(); app.selection.add(agent); }
             items.add(Overlays.Item.of("message-square", "Chat with " + a.name(), () -> app.openChat(Conversations.agentKey(agent))));
             items.add(Overlays.Item.of("pencil", "Edit agent…\tE", () -> app.overlays.agentEditor(agent)));
-            if (app.execution != null && app.execution.agentBusy(agent)) {
+            if (app.execution != null && app.execution.agentTurnRunning(agent)) {
                 items.add(Overlays.Item.of("square", "Interrupt " + a.name(), () -> app.execution.interruptAgent(agent)));
                 items.add(Overlays.Item.of("x", "Force Stop " + a.name() + "'s Turn", () -> app.execution.stopAgent(agent)));
             }

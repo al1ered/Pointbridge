@@ -244,7 +244,8 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
                     Size.small, pal.text2, maxLines = 3, modifier = Modifier.weight(1f))
                 if (working) {
                     Spacer(Modifier.width(8.dp))
-                    Button("Interrupt", height = 32.dp) { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
+                    // Interrupt, not kill: the agent keeps its session and its next turn carries on.
+                    Button("Interrupt", height = 32.dp) { nav.stop(dev.pointbridge.remote.net.StopTarget.Agent(id), snapshot?.caps.orEmpty()) }
                 }
             }
             Spacer(Modifier.height(16.dp))

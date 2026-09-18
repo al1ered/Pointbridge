@@ -82,6 +82,7 @@ fun SettingsScreen(nav: Nav) {
         if (settings == null) return@LaunchedEffect
         val current = mapOf("theme" to settings.theme, "backdrop" to settings.backdrop, "sounds" to settings.sounds,
             "reducedMotion" to settings.reducedMotion, "isolateRuns" to settings.isolateRuns, "discussionRounds" to settings.discussionRounds,
+            "budget" to settings.budget,
             "processView" to settings.processView)
         pending.keys.filter { current[it] == pending[it] }.forEach { pending.remove(it) }
     }
@@ -165,6 +166,13 @@ fun SettingsScreen(nav: Nav) {
                     Setting("Team runs work in") {
                         val isolated = (pending["isolateRuns"] as? Boolean) ?: settings.isolateRuns
                         Segmented(listOf("Isolated worktree", "Project folder"), if (isolated) 0 else 1, icons = listOf(R.drawable.ic_git_branch, R.drawable.ic_folder)) { set("isolateRuns", it == 0) }
+                    }
+                    if ("limits" in snapshot?.caps.orEmpty()) {
+                        Hairline(color = p.hairline)
+                        Setting("Claude spending", "Budget mode runs every Claude turn as sonnet, thinking at most at xhigh") {
+                            val budget = (pending["budget"] as? Boolean) ?: settings.budget
+                            Segmented(listOf("Full", "Budget"), if (budget) 1 else 0, icons = listOf(R.drawable.ic_sparkles, R.drawable.ic_square)) { set("budget", it == 1) }
+                        }
                     }
                     Hairline(color = p.hairline)
                     Setting("Bubble discussions") {

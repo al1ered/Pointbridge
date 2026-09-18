@@ -18,6 +18,7 @@ public class ProcessTests {
 
     public static void main(String[] args) throws Exception {
         streams();
+        planUsage();
         workflows();
         asking();
         commands();
@@ -34,6 +35,35 @@ public class ProcessTests {
             endpoints(rig);
         }
         System.out.println("PASS: Claude/Codex/opencode/Qwen steps and results, thinking flags, caps and budgets, summaries, linking for chats, meetings, plans, reports, failures, hand-offs and stops, saving with kept turns and folded chats, phone summaries, /v1/chat/process and process events");
+    }
+
+    /**
+     * The plan's windows, exactly as Claude Code sends them: rate_limit_info.unifiedWindows is an OBJECT keyed five_hour /
+     * seven_day, and a utilization above 1 is legitimate once a window is over its cap. Read as a list, this reported
+     * nothing at all and the meter never drew.
+     */
+    static void planUsage() {
+        Recorder r = new Recorder();
+        var cs = new CliAgent.ClaudeStream(Path.of("/tmp"));
+        cs.line("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed_warning\",\"resetsAt\":1789000000,"
+                + "\"rateLimitType\":\"five_hour\",\"utilization\":0.78,\"unifiedWindows\":{"
+                + "\"five_hour\":{\"utilization\":0.78,\"resetsAt\":1789000000},"
+                + "\"seven_day\":{\"utilization\":0.19,\"resetsAt\":1789500000}}}}", r);
+        check(r.limits.equals(List.of("78/19/1789000000000")), "both windows, with resetsAt in millis");
+
+        Recorder over = new Recorder();
+        new CliAgent.ClaudeStream(Path.of("/tmp")).line(
+                "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"five_hour\":{\"utilization\":1.15,\"resetsAt\":1789000000}}}}", over);
+        check(over.limits.equals(List.of("100/-1/1789000000000")), "over its cap reads 100%, and an unreported window stays unknown");
+
+        Recorder single = new Recorder();
+        new CliAgent.ClaudeStream(Path.of("/tmp")).line(
+                "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"rateLimitType\":\"seven_day\",\"utilization\":0.4,\"resetsAt\":1789000000}}", single);
+        check(single.limits.equals(List.of("-1/40/0")), "one window named by rateLimitType, when no unifiedWindows came");
+
+        Recorder none = new Recorder();
+        new CliAgent.ClaudeStream(Path.of("/tmp")).line("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\"}}", none);
+        check(none.limits.isEmpty(), "nothing reported when nothing was said");
     }
 
     // ── Streams ───────────────────────────────────────────────────────────
@@ -57,6 +87,8 @@ public class ProcessTests {
         @Override public void result(String call, String output, Integer exit, boolean failed) { results.add(new Result(call, output, exit, failed)); }
         @Override public void doing(String text) { doing.add(text); }
         @Override public void output(String chunk) { }
+        final List<String> limits = new ArrayList<>();
+        @Override public void limits(int five, int seven, long resetsAt) { limits.add(five + "/" + seven + "/" + resetsAt); }
 
         Step first(String kind) { return steps.stream().filter(s -> s.kind().equals(kind)).findFirst().orElse(null); }
     }
@@ -442,7 +474,7 @@ public class ProcessTests {
         check(host.book.live("agent:ui", k -> k).size() == 1, "the running turn is live");
         runner.stop();
         check(runner.awaitIdle(10_000), "stopped");
-        AgentProcess.Run stopped = only(host.find("agent:ui", m -> m.text().startsWith("Stopped by you")), "the stop note");
+        AgentProcess.Run stopped = only(host.find("agent:ui", m -> m.text().startsWith("Force stopped by you")), "the stop note");
         check(stopped.status == AgentProcess.Status.STOPPED && stopped.steps.size() == 3, "a stopped turn goes under the stop note: " + stopped.summaryJson());
     }
 
@@ -481,9 +513,9 @@ public class ProcessTests {
         check(blocking.chatBusy("bubble:b1"), "the main chat counts as busy while the forwarded turn runs");
         blocking.stopChat("bubble:b1");
         check(blocking.awaitIdle(10_000), "stopped from the main chat");
-        AgentProcess.Run stoppedCopy = only(live.find("bubble:b1", m -> m.text().startsWith("Stopped by you")), "the stop note in the main chat");
+        AgentProcess.Run stoppedCopy = only(live.find("bubble:b1", m -> m.text().startsWith("Force stopped by you")), "the stop note in the main chat");
         check(stoppedCopy.status == AgentProcess.Status.STOPPED && stoppedCopy.agent.equals("core"), "the stopped copy goes under it: " + stoppedCopy.summaryJson());
-        check(live.find("agent:core", m -> m.text().startsWith("Stopped by you")) != null, "the agent's chat says so too");
+        check(live.find("agent:core", m -> m.text().startsWith("Force stopped by you")) != null, "the agent's chat says so too");
 
         // A request routed to a team: its turns are live in the main chat, and what the team says in its chat shows there too.
         Host teamHost = new Host();

@@ -36,7 +36,59 @@ public class RunnerTests {
         worktrees();
         processPlumbing();
         helpDesk();
+        perTurnCost();
         System.out.println("PASS: JSON, Claude/Codex/opencode/Qwen streams, limit detection, command lines with model/effort/extra args, effort caps and sessions, shell-style splitting, plan parsing with AFTER, meetings on request, recursion, shared bubbles, reports, hand-off, direct chat, follow-ups, stops per job and agent, concurrency and caps, dependencies, interrupts and messages into running turns, routing, worktrees and process handling, asking for help (who may ask whom, consult lane, slot lending, cycles, stops, limits, hand-off, pending and --wait, live permissions, prompts, one-shot slots, the run summary)");
+    }
+
+    /**
+     * What a turn actually runs as. Budget mode rewrites every Claude turn, consults included; the router's difficulty
+     * only caps a turn when the user has asked for it, because an agent chosen for ultracode must not be talked down by
+     * a guess about someone else's work.
+     */
+    static void perTurnCost() throws Exception {
+        Path project = Files.createTempDirectory("pointbridge-cost-");
+        List<Team.Agent> agents = new ArrayList<>(team(project, 0, false, "claude").agents());
+        // The lead routes, and the UI engineer is the expensive seat: opus at ultracode.
+        agents.set(0, agents.getFirst().withRoutes(true));
+        agents.set(3, new Team.Agent("ui-dev", "UI engineer", "claude", "opus", "Implements panels.", "ui", "ultracode", ""));
+        RunnerHost.Snapshot snap = new RunnerHost.Snapshot(agents, team(project, 0, false, "claude").bubbles(), "b1",
+                project, project.resolve(".pointbridge"), false, 1);
+
+        // Off (the default): the router calls it small and the agent still thinks at ultracode.
+        AgentBackend.Turn work = costTurn(snap, project, false, false);
+        check(work.effortOverride() == null && work.modelOverride() == null, "nothing is rewritten by default: " + work.effortOverride());
+        check(CliAgent.effort(work).equals("ultracode"), "the agent runs at what the user chose: " + CliAgent.effort(work));
+
+        // On: a small request is capped at high, and the turn says so rather than quietly shortening.
+        AgentBackend.Turn capped = costTurn(snap, project, false, true);
+        check("high".equals(capped.effortOverride()), "a small request is capped: " + capped.effortOverride());
+        check(capped.modelOverride() == null, "the model is untouched by the difficulty cap: " + capped.modelOverride());
+
+        // Budget mode: opus becomes sonnet and the top efforts become xhigh, whatever the router said.
+        AgentBackend.Turn cheap = costTurn(snap, project, true, false);
+        check("sonnet".equals(cheap.modelOverride()) && "xhigh".equals(cheap.effortOverride()), "budget mode rewrites both: " + cheap);
+
+        // A consult is a paid Claude turn too, so it is rewritten the same way (it never passes through the job's tuning).
+        AgentBackend.Turn consult = new AgentBackend.Turn(agents.get(3), AgentBackend.Purpose.CONSULT, "S", "P", project, false);
+        check(TeamRunner.budgeted(consult, true).modelOverride().equals("sonnet"), "a consult follows budget mode");
+        check(TeamRunner.budgeted(consult, false) == consult, "and is untouched when it is off");
+        check(TeamRunner.budgeted(new AgentBackend.Turn(agents.get(1), AgentBackend.Purpose.CONSULT, "S", "P", project, false), true).modelOverride() == null,
+                "a Codex agent is not rewritten");
+    }
+
+    /** One routed work turn, with the two cost switches set: returns the turn the backend was actually asked to run. */
+    static AgentBackend.Turn costTurn(RunnerHost.Snapshot snap, Path project, boolean budget, boolean fromDifficulty) throws Exception {
+        FakeHost host = new FakeHost();
+        host.snapshot = snap;
+        host.budget = budget;
+        host.effortFromDifficulty = fromDifficulty;
+        FakeBackend backend = new FakeBackend(t -> t.purpose() == AgentBackend.Purpose.ROUTE
+                ? "{\"difficulty\":\"small\",\"target\":\"UI engineer\",\"why\":\"a panel tweak\"}" : "done");
+        TeamRunner runner = new TeamRunner(host, backend);
+        runner.sendToBubble("b1", "Round the panel corners");
+        check(runner.awaitIdle(20_000), "the routed run finished");
+        runner.close();
+        return backend.turns.stream().filter(t -> t.purpose() == AgentBackend.Purpose.CHAT).findFirst().orElseThrow();
     }
 
     // ── JSON ──────────────────────────────────────────────────────────────
@@ -297,10 +349,18 @@ public class RunnerTests {
         check(!CliAgent.claudeCommand(new AgentBackend.Turn(new Team.Agent("h", "H", "claude", "opus", "Role", "", "high", ""), AgentBackend.Purpose.WORK, "S", "P", dir, true)).contains("--allowedTools"), "other efforts add nothing");
         List<String> consult = CliAgent.claudeCommand(new AgentBackend.Turn(ultra, AgentBackend.Purpose.CONSULT, "S", "P", dir, false));
         check(consult.subList(consult.size() - 7, consult.size()).equals(List.of("--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Workflow")), "a consult can't run workflows or the shell: " + consult);
-        check(consult.get(consult.indexOf("--effort") + 1).equals("high"), "a consult thinks at most at high: " + consult);
+        check(consult.get(consult.indexOf("--effort") + 1).equals("medium"), "a consult thinks at most at medium: " + consult);
         check(CliAgent.effort(new AgentBackend.Turn(new Team.Agent("l", "L", "claude", "opus", "R", "", "low", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).equals("low")
                 && CliAgent.effort(new AgentBackend.Turn(new Team.Agent("l", "L", "claude", "opus", "R", "", "", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).isEmpty()
-                && CliAgent.effort(new AgentBackend.Turn(new Team.Agent("c", "C", "codex", "", "R", "", "max", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).equals("high"), "consult effort caps");
+                && CliAgent.effort(new AgentBackend.Turn(new Team.Agent("c", "C", "codex", "", "R", "", "max", ""), AgentBackend.Purpose.CONSULT, "S", "P", dir, false)).equals("medium"), "consult effort caps");
+        // Per-turn overrides: Budget mode and the router's difficulty change what a turn runs as without touching the team.
+        var budgeted = new AgentBackend.Turn(ultra, AgentBackend.Purpose.WORK, "S", "P", dir, true).as("sonnet", "xhigh", null);
+        List<String> cheap = CliAgent.claudeCommand(budgeted);
+        check(cheap.get(cheap.indexOf("--model") + 1).equals("sonnet") && cheap.get(cheap.indexOf("--effort") + 1).equals("xhigh"), "overrides win over the agent: " + cheap);
+        check(!CliAgent.liveSignature(cheap, budgeted).equals(CliAgent.liveSignature(CliAgent.claudeCommand(new AgentBackend.Turn(ultra, AgentBackend.Purpose.WORK, "S", "P", dir, true)),
+                new AgentBackend.Turn(ultra, AgentBackend.Purpose.WORK, "S", "P", dir, true))), "a changed override starts a fresh live session");
+        List<String> planning = CliAgent.claudeCommand(new AgentBackend.Turn(ultra, AgentBackend.Purpose.CHAT, "S", "P", dir, true).as(null, null, "plan"));
+        check(planning.get(planning.indexOf("--permission-mode") + 1).equals("plan"), "plan mode replaces acceptEdits: " + planning);
         List<String> decide = CliAgent.claudeCommand(new AgentBackend.Turn(ultra, AgentBackend.Purpose.DECIDE, "S", "P", dir, false));
         check(decide.get(decide.indexOf("--effort") + 1).equals("medium") && decide.getLast().equals("Bash"), "plans stay at medium, without the Workflow denial: " + decide);
         check(!AgentBackend.Purpose.CONSULT.coordination() && !new AgentBackend.Turn(ultra, AgentBackend.Purpose.CONSULT, "S", "P", dir, false).conversational(), "a consult is neither coordination nor conversational");
@@ -477,12 +537,20 @@ public class RunnerTests {
         final List<Act> activity = Collections.synchronizedList(new ArrayList<>());
         final List<String> running = Collections.synchronizedList(new ArrayList<>());
         final Map<String, Set<String>> typing = new ConcurrentHashMap<>();
+        final Map<Integer, RunnerHost.Ask> asks = new ConcurrentHashMap<>();
         final StringBuilder output = new StringBuilder();
         volatile Path runDir;
         volatile boolean runIsolated;
+        volatile boolean budget, effortFromDifficulty;
         Snapshot snapshot;
 
         @Override public Snapshot snapshot() { return snapshot; }
+
+        @Override public boolean budget() { return budget; }
+
+        @Override public boolean effortFromDifficulty() { return effortFromDifficulty; }
+
+        @Override public void askChanged(Ask ask) { asks.put(ask.id(), ask); }
 
         @Override public synchronized List<Conversations.Message> recent(String key, int count) {
             var all = conversations.thread(key).messages;
@@ -897,7 +965,7 @@ public class RunnerTests {
         check(!runner.busy(), "not busy right after the last job stops");
         check("Stopped".equals(host.statuses.get("lead")), "running agent marked Stopped: " + host.statuses);
         check(host.running.getLast().equals("false:Stopped"), "status Stopped: " + host.running);
-        check(host.thread("bubble:b1").getLast().text().startsWith("Stopped by you."), "stop message");
+        check(host.thread("bubble:b1").getLast().text().startsWith("Force stopped by you."), "stop message");
         check(runner.awaitIdle(5000), "workers exit after stop");
         check(backend.sawCancel, "the backend turn was cancelled");
         int messages = host.thread("bubble:b1").size();
@@ -1099,6 +1167,19 @@ public class RunnerTests {
         runner.sendToAgent("ui", "Thanks");
         check(runner.awaitIdle(5000) && "live-ui".equals(backend.turns.getLast().resume()) && !backend.turns.getLast().prompt().contains(RunnerPrompts.INTERRUPTED), "later turns carry on normally");
 
+        // Force stop: the CLIs are ended outright, but the session was reported as the turn started, so the next message
+        // continues the killed turn's conversation and tells the agent it was cut short.
+        runner.sendToAgent("ui", "Refactor the panel");
+        check(waitUntil(() -> backend.running.contains("ui"), 5000), "a turn to force stop");
+        runner.stopChat("agent:ui");
+        check(runner.awaitIdle(5000), "a force stopped job winds down");
+        check(host.thread("agent:ui").getLast().text().startsWith("Force stopped by you."), "the force stop note: " + host.thread("agent:ui").getLast().text());
+        runner.sendToAgent("ui", "Carry on from there");
+        check(runner.awaitIdle(5000), "continued after a force stop");
+        AgentBackend.Turn afterKill = backend.turns.getLast();
+        check("live-ui".equals(afterKill.resume()), "the next turn continues the force stopped turn's session: " + afterKill.resume());
+        check(afterKill.prompt().startsWith(RunnerPrompts.INTERRUPTED), "and is told it was cut short: " + afterKill.prompt());
+
         // Interrupting a team job: the running work ends, the job doesn't go on to later steps or a report.
         int before = backend.turns.size();
         runner.sendToBubble("b2", "Build and review");
@@ -1113,10 +1194,16 @@ public class RunnerTests {
         check(!after.contains("ui:WORK") && !after.contains("ui:REPORT"), "no later step or report after the interrupt: " + after);
         check(after.contains("ui-dev:CHAT"), "the waiting chat message still got its turn: " + after);
 
-        // Interrupting one agent: its turn ends, the job carries on.
+        // Interrupting one agent: its turn ends, the job carries on. Stop in the member's own chat means exactly this: the chat
+        // has no job of its own working there (chatBusy), but its agent is running a turn for the team (agentRunningIn), and the
+        // composer stops only that turn.
         runner.sendToBubble("b2", "Build and document");
         check(waitUntil(() -> backend.running.contains("ui-dev"), 5000), "parallel jobs running");
-        runner.interruptAgent("ui-dev");
+        check(!runner.chatBusy("agent:ui-dev"), "the member's own chat has no job working in it");
+        check("ui-dev".equals(runner.agentRunningIn("agent:ui-dev")), "but its agent is working for the team: " + runner.agentRunningIn("agent:ui-dev"));
+        check(runner.agentRunningIn("bubble:b2") == null, "a bubble chat is never one agent's turn: " + runner.agentRunningIn("bubble:b2"));
+        check(runner.agentRunningIn("agent:ui") == null, "and an idle member's chat shows no Stop: " + runner.agentRunningIn("agent:ui"));
+        runner.interruptAgent(runner.agentRunningIn("agent:ui-dev"));
         check(runner.awaitIdle(5000), "the job finishes without that turn");
         check(host.thread("bubble:b2").stream().anyMatch(m -> m.text().equals("Interrupted UI engineer's turn.")), "the agent's interrupt note: " + authorsKinds(host.thread("bubble:b2")));
         check(backend.turns.stream().anyMatch(t -> t.agent().id().equals("ui") && t.purpose() == AgentBackend.Purpose.REPORT), "the rest of the job went on to its report");
@@ -1544,16 +1631,21 @@ public class RunnerTests {
         sessionRunner.sendToAgent("be", "Third");
         check(sessionRunner.awaitIdle(5000), "be's third chat");
         String third = sessionBackend.turns.getLast().prompt();
-        check(third.endsWith("\n\nYou can no longer ask other bubbles for help."), "a lost connection is said: " + third);
+        check(third.contains("You can no longer ask other bubbles for help.") && third.contains(RunnerPrompts.USER_ASK), "a lost connection is said, and the user is still askable: " + third);
         check(sessionBackend.turns.getLast().freshPrompt() != null && !sessionBackend.turns.getLast().freshPrompt().contains("You can ask teammates"), "and the fresh prompt has no block");
         String work = RunnerPrompts.work(new RunnerPrompts.Context(askTeam(project, talk, true), project, false, "x"), askTeam(project, talk, true).bubble("b2"), askTeam(project, talk, true).agent("ui"), "x", "the user",
                 RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("ui"), HelpDesk.scriptPath("ui")));
         check(work.contains("- Stay within your job; keep changes focused. Do not commit, create branches or start other agents; asking the teammates listed above is fine.")
                 && work.indexOf("You can ask teammates") < work.indexOf("Your job, from"), "work prompt: " + work);
         String codexBlock = RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("be2"), HelpDesk.scriptPath("be2"));
-        check(codexBlock.endsWith("Allow the command up to 2 minutes (for example timeout_ms 120000).") && RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("lead"), HelpDesk.scriptPath("lead")).contains("Render lead"),
-                "Codex gets a timeout hint: " + codexBlock);
-        check(RunnerPrompts.askBlock(askTeam(project, List.of(), false), askTeam(project, List.of(), false).agent("ui"), HelpDesk.scriptPath("ui")).isEmpty(), "no partners, no block");
+        check(codexBlock.contains("Allow the command up to 2 minutes (for example timeout_ms 120000).")
+                && codexBlock.endsWith("Allow this command up to 25 minutes (for example timeout_ms 1500000).")
+                && RunnerPrompts.askBlock(askTeam(project, talk, true), askTeam(project, talk, true).agent("lead"), HelpDesk.scriptPath("lead")).contains("Render lead"),
+                "Codex gets a timeout hint for both kinds of question: " + codexBlock);
+        // No teammates to ask, but the user is always askable: no connection is needed for that.
+        String alone = RunnerPrompts.askBlock(askTeam(project, List.of(), false), askTeam(project, List.of(), false).agent("ui"), HelpDesk.scriptPath("ui"));
+        check(!alone.contains("You can ask teammates") && alone.startsWith(RunnerPrompts.USER_ASK), "no partners: only the user can be asked: " + alone);
+        check(RunnerPrompts.askBlock(askTeam(project, List.of(), false), askTeam(project, List.of(), false).agent("ui"), null).isEmpty(), "no script, no block");
 
         // 9. Out of quota: a teammate in the helper's bubble answers for it.
         FakeHost quota = new FakeHost();

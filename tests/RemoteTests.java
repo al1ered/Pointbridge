@@ -23,6 +23,8 @@ import java.util.stream.Stream;
 public class RemoteTests {
     static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
 
+    static double num(Object o) { return o instanceof Number n ? n.doubleValue() : Double.NaN; }
+
     static final String TOKEN = "test-token-123";
     static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
@@ -649,15 +651,30 @@ public class RemoteTests {
         rig.deliveredTo = "";
         Map<String, Object> during = rig.json(rig.get("/v1/state"));
         check("j7".equals(Json.str(during, "run", "jobs", 0, "id")) && "ui".equals(Json.str(during, "run", "jobs", 0, "working", 0)) && "Tidy up".equals(Json.str(during, "run", "jobs", 0, "title")), "the snapshot lists jobs: " + Json.at(during, "run"));
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\"}")).get("ok")) && rig.sent.contains("interrupt agent ui"), "an agent is interrupted by default");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\",\"mode\":\"kill\"}")).get("ok")) && rig.sent.contains("stop agent ui"), "or stopped outright");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\"}")).get("ok")) && rig.sent.contains("interrupt job j7")
-                && Boolean.FALSE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j9\"}")).get("ok")), "interrupt one job");
+        // Stop means interrupt in every shape, and says what it did; only mode "kill" ends the CLIs outright.
+        var stopAgent = rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\"}"));
+        check(Boolean.TRUE.equals(stopAgent.get("ok")) && rig.sent.contains("interrupt agent ui")
+                && String.valueOf(stopAgent.get("message")).startsWith("Interrupted ") && String.valueOf(stopAgent.get("message")).endsWith("'s turn.")
+                && num(stopAgent.get("acted")) == 1, "an agent is interrupted by default: " + stopAgent);
+        var killAgent = rig.json(rig.post("/v1/run/stop", "{\"agent\":\"ui\",\"mode\":\"kill\"}"));
+        check(Boolean.TRUE.equals(killAgent.get("ok")) && rig.sent.contains("stop agent ui")
+                && String.valueOf(killAgent.get("message")).startsWith("Force stopped ") && String.valueOf(killAgent.get("message")).endsWith("'s turn."), "or stopped outright: " + killAgent);
+        check(Boolean.FALSE.equals(rig.json(rig.post("/v1/run/stop", "{\"agent\":\"core\"}")).get("ok")), "an idle agent is refused");
+        var stopJob = rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\"}"));
+        check(Boolean.TRUE.equals(stopJob.get("ok")) && rig.sent.contains("interrupt job j7")
+                && "Interrupted the job — send a message to continue.".equals(stopJob.get("message"))
+                && Boolean.FALSE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j9\"}")).get("ok")), "interrupt one job: " + stopJob);
         check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"job\":\"j7\",\"mode\":\"kill\"}")).get("ok")) && rig.sent.contains("stop job j7"), "kill one job");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\"}")).get("ok")) && rig.sent.contains("interrupt chat bubble:b1"), "interrupt what works in a chat");
+        var stopChat = rig.json(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\"}"));
+        check(Boolean.TRUE.equals(stopChat.get("ok")) && rig.sent.contains("interrupt chat bubble:b1") && num(stopChat.get("acted")) == 1, "interrupt what works in a chat: " + stopChat);
         check(rig.post("/v1/run/stop", "{\"key\":\"bubble:b1\",\"mode\":\"gently\"}").statusCode() == 400, "an unknown mode is a bad request");
         check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{\"mode\":\"interrupt\"}")).get("ok")) && rig.sent.contains("interrupt job j7"), "everything can be interrupted too");
-        check(Boolean.TRUE.equals(rig.json(rig.post("/v1/run/stop", "{}")).get("ok")) && rig.sent.contains("stop"), "stop everything kills by default");
+        rig.sent.clear();
+        var stopAll = rig.json(rig.post("/v1/run/stop", "{}"));
+        check(Boolean.TRUE.equals(stopAll.get("ok")) && !rig.sent.contains("stop") && rig.sent.contains("interrupt job j7")
+                && "Interrupted the job — send a message to continue.".equals(stopAll.get("message")), "an empty body interrupts, it never kills: " + stopAll + " " + rig.sent);
+        var killAll = rig.json(rig.post("/v1/run/stop", "{\"mode\":\"kill\"}"));
+        check(Boolean.TRUE.equals(killAll.get("ok")) && rig.sent.contains("stop") && "Force stopped everything.".equals(killAll.get("message")), "killing everything asks for it: " + killAll);
         rig.ui(() -> { rig.app.busy = false; rig.busyAgents.clear(); return null; });
     }
 

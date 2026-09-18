@@ -24,6 +24,12 @@ data class ProcessSummary(
 data class ProcessStep(
     val i: Int, val kind: String, val at: Long, val title: String, val text: String?, val path: String?,
     val output: String?, val exit: Int?, val failed: Boolean,
+    /** The step this one ran under — a subagent's work under its Task step — as the PC names it; null at the top. */
+    val parent: String? = null,
+    /** This step's own name, when the PC sends one, so its children can point at it. */
+    val call: String? = null,
+    /** The question this step is about (REMOTE.md, asks), or 0. */
+    val ask: Int = 0,
 ) {
     /** How it's drawn: web searches and page fetches get their own look. */
     val look: String get() = if (kind == "search" && (title.startsWith("Web search:") || title.startsWith("Fetched "))) "web" else kind
@@ -50,9 +56,19 @@ object ProcessParse {
         )
     }
 
+    /**
+     * Where a step's own name can arrive; a child's `p` is matched against it, then against the parent's index. Only
+     * these two: a looser guess would hang a subagent's steps under the wrong parent, and being wrong is worse than
+     * the flat list an unmatched parent falls back to.
+     */
+    private val ID_FIELDS = listOf("c", "call")
+
     fun step(o: JSONObject) = ProcessStep(
         o.optInt("i"), o.optString("kind"), o.optLong("at"), o.optString("title"), o.str("text"), o.str("path"), o.str("output"),
         if (o.has("exit") && !o.isNull("exit")) o.optInt("exit") else null, o.optBoolean("failed"),
+        o.str("p")?.takeIf { it.isNotEmpty() },
+        ID_FIELDS.firstNotNullOfOrNull { name -> o.str(name)?.takeIf { it.isNotEmpty() } },
+        o.optInt("ask"),
     )
 
     fun summaries(a: JSONArray?): List<ProcessSummary> = if (a == null) emptyList() else List(a.length()) { summary(a.getJSONObject(it)) }
@@ -67,7 +83,60 @@ object ProcessParse {
     }
 }
 
+/** A step with the steps that ran under it. [more] children the PC sent were dropped to keep the list readable. */
+data class StepTree(val step: ProcessStep, val children: List<ProcessStep> = emptyList(), val more: Int = 0)
+
+/** One line of a `todo` step; [state] is `done`, `doing` or `todo`. */
+data class Todo(val state: String, val text: String)
+
 object Processes {
+    /** How many steps of one subagent are drawn; the rest are counted in the parent's “+N more”. */
+    const val MAX_CHILDREN = 60
+
+    /**
+     * [steps] as a one-deep tree: a step whose parent names an earlier step's own name (or its index) hangs under it.
+     * Anything else stays where it is — which is also what a desktop that sends no parents gives, so an unresolvable
+     * parent degrades to today's flat list instead of an invented tree.
+     */
+    fun tree(steps: List<ProcessStep>, maxChildren: Int = MAX_CHILDREN): List<StepTree> {
+        if (steps.none { it.parent != null }) return steps.map { StepTree(it) }
+        val at = HashMap<String, Int>()
+        val tops = ArrayList<ProcessStep>(steps.size)
+        val children = HashMap<Int, ArrayList<ProcessStep>>()
+        val dropped = HashMap<Int, Int>()
+        for (s in steps) {
+            val parent = s.parent?.let { at[it] }
+            if (parent == null) {
+                val index = tops.size
+                tops += s
+                s.call?.let { at.putIfAbsent(it, index) }
+                at.putIfAbsent(s.i.toString(), index)
+            } else {
+                val list = children.getOrPut(parent) { ArrayList() }
+                if (list.size < maxChildren) list += s else dropped[parent] = (dropped[parent] ?: 0) + 1
+            }
+        }
+        return tops.mapIndexed { index, s -> StepTree(s, children[index].orEmpty(), dropped[index] ?: 0) }
+    }
+
+    /** A `todo` step's checklist: lines of "- [x] done", "- [>] in progress", "- [ ] pending". */
+    fun todos(text: String?): List<Todo> {
+        if (text.isNullOrBlank()) return emptyList()
+        val out = ArrayList<Todo>()
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.length < 6 || line[1] != ' ' || line[2] != '[' || line[4] != ']') continue
+            if (line[0] != '-' && line[0] != '*') continue
+            val body = line.substring(5).trim()
+            if (body.isEmpty()) continue
+            out += Todo(when (line[3].lowercaseChar()) { 'x' -> "done"; '>' -> "doing"; else -> "todo" }, body)
+        }
+        return out
+    }
+
+    /** "3 of 7 done", under a todo step whose title the PC didn't set. */
+    fun todoLabel(todos: List<Todo>): String = todos.count { it.state == "done" }.toString() + " of " + todos.size + " done"
+
     /** [old] with [new] steps added, a step with an index already there replacing it; in index order. */
     fun merge(old: List<ProcessStep>, new: List<ProcessStep>): List<ProcessStep> {
         if (new.isEmpty()) return old

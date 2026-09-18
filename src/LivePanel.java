@@ -280,7 +280,35 @@ final class LivePanel {
             }
             default -> right = onlyToggle(right, cy, w < 720);
         }
-        return right;
+        return limitMeter(right, cy);
+    }
+
+    /**
+     * The plan's five-hour window as a thin meter: the thing to look at before starting a big run. Amber from 75%, red from
+     * 90%; nothing is drawn until a CLI has reported it.
+     */
+    private float limitMeter(float right, float cy) {
+        if (app.limitFivePct < 0) return right;
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        int pct = Math.max(0, Math.min(100, app.limitFivePct));
+        String label = pct + "%";
+        float labelW = gpu.textWidth(label, 10.5f, GpuContext.MONO);
+        float barW = 44, w = barW + 6 + labelW;
+        float bx = right - w;
+        int colour = pct >= 90 ? Ui.RED : pct >= 75 ? Ui.AMBER : Ui.TEXT_3;
+        Render2D.fillRound(gpu, bx, cy - 2.5f, barW, 5, 2.5f, 0xff2a2a2a);
+        if (pct > 0) Render2D.fillRound(gpu, bx, cy - 2.5f, Math.max(3, barW * pct / 100f), 5, 2.5f, colour);
+        gpu.textMid(label, bx + barW + 6, cy + .5f, 10.5f, colour, GpuContext.MONO);
+        StringBuilder tip = new StringBuilder(pct + "% of your 5-hour window used");
+        if (app.limitSevenPct >= 0) tip.append(", ").append(app.limitSevenPct).append("% of the 7-day one");
+        if (app.limitResetsAt > 0) {
+            long left = app.limitResetsAt - System.currentTimeMillis();
+            if (left > 0) tip.append(" — resets in ").append(left >= 3_600_000 ? (left / 3_600_000) + "h " + (left % 3_600_000) / 60_000 + "m" : (left / 60_000) + "m");
+        }
+        ui.region("live.limits", bx, cy - 11, w, 22, Ui.CURSOR_ARROW, null);
+        ui.tooltip("live.limits", tip.toString());
+        return bx - 10;
     }
 
     private float onlyToggle(float right, float cy, boolean compact) {
@@ -693,11 +721,12 @@ final class LivePanel {
             if (!leaving) {
                 // A filled stop square, like the chat composer's.
                 String sid = "live.job.stop." + job.id();
-                ui.region(sid, stopX, cy - 12, 24, 24, Ui.CURSOR_HAND, () -> app.execution.interruptJob(job.id()));
+                ui.region(sid, stopX, cy - 12, 24, 24, Ui.CURSOR_HAND,
+                        () -> { if (ui.shiftClick()) app.execution.stopJob(job.id()); else app.execution.interruptJob(job.id()); });
                 float stopHover = ui.ease("hover." + sid, ui.hover(sid));
                 Render2D.fillRound(gpu, stopX, cy - 12, 24, 24, 7, Ui.mix(0xff1e1e1e, 0xff2e2e2e, stopHover));
                 Render2D.fillRound(gpu, stopX + 8, cy - 4, 8, 8, 2, Ui.mix(Ui.TEXT_3, Ui.TEXT, stopHover));
-                ui.tooltip(sid, "Interrupt this job (agents keep their conversations)");
+                ui.tooltip(sid, "Stop this job: the agents stop and keep their conversations — Shift-click to force stop");
             }
 
             // Who: the first working agent's icon and the names, or who it waits for.

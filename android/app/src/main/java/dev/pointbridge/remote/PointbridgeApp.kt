@@ -74,9 +74,14 @@ class PointbridgeApp : Application() {
     }
 
     private fun notify(event: RemoteEvent) {
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        // A question that closed takes its notification with it, whether or not new ones may be posted.
+        if (event is RemoteEvent.QuestionEnded) {
+            runCatching { NotificationManagerCompat.from(this).cancel(questionNotification(event.id)) }
+            return
+        }
         if (!prefs.notifications.value) return
         val foreground = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         val nm = NotificationManagerCompat.from(this)
         val snap = remote.snapshot.value
         when (event) {
@@ -111,6 +116,24 @@ class PointbridgeApp : Application() {
                     .build()
                 runCatching { nm.notify(RUN_NOTIFICATION, notification) }
             }
+            is RemoteEvent.Question -> {
+                // The whole point of the phone: the agent is stuck on a question and the user is away from the PC.
+                if (foreground) return
+                val ask = event.ask
+                val who = snap?.team?.agent(ask.from)?.name ?: "An agent"
+                val notification = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+                    .setSmallIcon(R.drawable.ic_messages_square)
+                    .setContentTitle("$who is asking you")
+                    .setContentText(ask.headline.take(240))
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(ask.question.take(600)))
+                    .setAutoCancel(true)
+                    .setContentIntent(open(event.key))
+                    .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .build()
+                runCatching { nm.notify(questionNotification(ask.id), notification) }
+            }
+            is RemoteEvent.QuestionEnded -> Unit
             is RemoteEvent.BuildDone -> {
                 if (foreground || event.result.stopped) return
                 val r = event.result
@@ -127,6 +150,9 @@ class PointbridgeApp : Application() {
             }
         }
     }
+
+    /** One notification per open question, so answering it anywhere takes the notification away. */
+    private fun questionNotification(id: Int): Int = QUESTION_NOTIFICATION + id
 
     private fun line(author: String, message: dev.pointbridge.remote.net.Message, group: Boolean): String {
         val clean = dev.pointbridge.remote.ui.chats.preview(message).take(240)
@@ -154,6 +180,8 @@ class PointbridgeApp : Application() {
         const val CHANNEL_CONNECTION = "connection"
         const val RUN_NOTIFICATION = 2
         const val BUILD_NOTIFICATION = 3
+        /** Question notifications count up from here (one per ask id). */
+        const val QUESTION_NOTIFICATION = 1000
         const val CRASH_FILE = "last-crash.txt"
         lateinit var instance: PointbridgeApp
             private set

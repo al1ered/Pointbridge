@@ -720,9 +720,11 @@ internal class CanvasController {
         linkHits.clear()
         val nowMs = System.currentTimeMillis()
         val reduced = s.settings.reducedMotion || animScale() <= 0.0
-        val openIds = s.asks.mapTo(HashSet()) { it.id }
+        // Only questions between agents travel along a connection; the user's are answered in the chat.
+        val agentAsks = s.asks.filter { it.agentAsk }
+        val openIds = agentAsks.mapTo(HashSet()) { it.id }
         askSeen.keys.retainAll(openIds)
-        for (ask in s.asks) askSeen.getOrPut(ask.id) { nowMs }
+        for (ask in agentAsks) askSeen.getOrPut(ask.id) { nowMs }
         returning.removeAll { nowMs - it.startMs > RETURN_MS }
         pulsing = false
         val line = pal.map(K.LINE)
@@ -735,7 +737,7 @@ internal class CanvasController {
             if (from === to) continue
             val pts = linkCurve(from, to) ?: continue
             for (i in 0 until pts.size / 2) { pts[i * 2] = sx(pts[i * 2]); pts[i * 2 + 1] = sy(pts[i * 2 + 1]) }
-            val asks = s.asks.filter { conn.joins(it.fromBubble, it.toBubble) }
+            val asks = agentAsks.filter { conn.joins(it.fromBubble, it.toBubble) }
             val hot = conn.a == focus || conn.b == focus || pressedLink?.joins(conn.a, conn.b) == true ||
                 menuLink?.joins(conn.a, conn.b) == true || asks.isNotEmpty()
             val hotT = eased.ease("link.hot." + Team.pair(conn.a, conn.b), hot, dt)

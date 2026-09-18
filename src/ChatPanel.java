@@ -131,6 +131,18 @@ final class ChatPanel {
         if (draft.isBlank() && thread.pending.isEmpty() || app.execution == null) return;
         // Never refused while something runs: a busy agent gets the message as soon as its current turn ends.
         String text = draft.value().strip();
+        // A free-text question waiting here takes the message as its answer, rather than starting another turn.
+        RunnerHost.Ask question = openQuestion(key);
+        if (question != null && question.options().isEmpty() && !text.isEmpty() && thread.pending.isEmpty()) {
+            // Answer first, clear second: a question that closed while the message was being typed must not eat the text.
+            String refused = app.execution.answerQuestion(question.id(), List.of(), text);
+            if (refused != null) {
+                if (app.overlays != null) app.overlays.toast(refused + " Send again to say it in the chat instead.", Overlays.WARN);
+                return;
+            }
+            draft.set("");
+            return;
+        }
         List<Attachments.Attachment> files = List.copyOf(thread.pending);
         draft.set("");
         thread.pending.clear();
@@ -434,9 +446,13 @@ final class ChatPanel {
         thread.unread = 0;
         float composerH = composerHeight(thread, w - 24);
         float composerY = y + h - 12 - composerH;
+        RunnerHost.Ask question = openQuestion(key);
+        float askH = question == null ? 0 : questionHeight(question, w - 24);
+        float askY = composerY - askH - 8;
         float top = y + HEADER + 1;
-        drawMessages(key, thread, x, top, w, composerY - 8 - top);
+        drawMessages(key, thread, x, top, w, (askH > 0 ? askY : composerY) - 8 - top);
         drawHeader(key, thread, x, y, w);
+        if (question != null) drawQuestion(question, x + 12, askY, w - 24, askH);
         drawComposer(key, thread, x + 12, composerY, w - 24, composerH);
     }
 
@@ -1620,6 +1636,135 @@ final class ChatPanel {
         });
     }
 
+    // ── A question for you ────────────────────────────────────────────────
+
+    /**
+     * The question an agent is putting to the user in this chat, or null: its own chat, or the chat its turn is working in
+     * (an agent in a team job asks from the bubble's chat, which is where the user is watching).
+     */
+    RunnerHost.Ask openQuestion(String key) {
+        List<RunnerHost.Ask> open = openQuestions(key);
+        return open.isEmpty() ? null : open.get(0);
+    }
+
+    /** Every question open in this chat, oldest first: the card shows the first and says how many are behind it. */
+    List<RunnerHost.Ask> openQuestions(String key) {
+        if (app.asks.isEmpty()) return List.of();
+        String chat = app.chatKey(key);
+        List<RunnerHost.Ask> out = new ArrayList<>();
+        for (RunnerHost.Ask ask : app.asks.values()) {
+            if (!ask.forUser() || !ask.open()) continue;
+            if (app.chatKey(Conversations.agentKey(ask.from())).equals(chat)) { out.add(ask); continue; }
+            for (AgentProcess.Run run : app.processes.all())
+                if (run.running() && run.agent.equals(ask.from()) && app.chatKey(run.key).equals(chat)) { out.add(ask); break; }
+        }
+        return out;
+    }
+
+    private static final float ASK_PAD = 12, ASK_OPTION = 28;
+
+    private float questionHeight(RunnerHost.Ask ask, float w) {
+        int lines = app.ui.layout(ask.question(), w - 2 * ASK_PAD, 12.5f).size();
+        float text = Math.min(4, Math.max(1, lines)) * 18;
+        float options = ask.options().isEmpty() ? 20 : optionRows(ask, w) * (ASK_OPTION + 6);
+        return ASK_PAD + 16 + text + 6 + options + ASK_PAD;
+    }
+
+    private int optionRows(RunnerHost.Ask ask, float w) {
+        int rows = 1;
+        float cx = 0, room = w - 2 * ASK_PAD;
+        for (RunnerHost.Ask.Option o : ask.options()) {
+            float ow = optionWidth(o);
+            if (cx > 0 && cx + ow > room) { rows++; cx = 0; }
+            cx += ow + 6;
+        }
+        return rows;
+    }
+
+    private float optionWidth(RunnerHost.Ask.Option o) {
+        return Math.min(240, app.gpu.textWidth(o.label(), 12, GpuContext.MEDIUM) + 34);
+    }
+
+    /** The card: who is asking, what they asked, and the answers they offered (keys 1-6 pick one). */
+    private void drawQuestion(RunnerHost.Ask ask, float x, float y, float w, float h) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        Render2D.fillRound(gpu, x, y, w, h, 12, 0xff1b1a16);
+        Render2D.strokeRound(gpu, x, y, w, h, 12, 1, Ui.alpha(Ui.AMBER, .35f));
+        Team.Agent from = app.agent(ask.from());
+        int open = openQuestions(activeKey() == null ? "" : activeKey()).size();
+        String who = (from == null ? "An agent" : from.name()) + " is asking you" + (open > 1 ? " (1 of " + open + ")" : "");
+        float ty = y + ASK_PAD + 6;
+        gpu.textMid(who, x + ASK_PAD, ty, 11.5f, Ui.AMBER, GpuContext.MEDIUM);
+        if (ask.header() != null && !ask.header().isBlank()) {
+            float hx = x + ASK_PAD + gpu.textWidth(who, 11.5f, GpuContext.MEDIUM) + 8;
+            float hw = gpu.textWidth(ask.header(), 10.5f, GpuContext.MEDIUM) + 12;
+            if (hx + hw < x + w - ASK_PAD) {
+                Render2D.fillRound(gpu, hx, ty - 8, hw, 16, 8, 0xff2a2822);
+                gpu.textMid(ask.header(), hx + 6, ty, 10.5f, Ui.TEXT_2, GpuContext.MEDIUM);
+            }
+        }
+        // A way out: the agent is told nobody answered and carries on, rather than the chat staying captured.
+        String skip = "chat.answer.skip." + ask.id();
+        float sx = x + w - ASK_PAD - 14;
+        ui.region(skip, sx - 4, ty - 12, 22, 22, Ui.CURSOR_HAND, () -> {
+            if (app.execution != null) app.execution.stopQuestion(ask.id());
+        });
+        gpu.textMid("\u00d7", sx + 3, ty, 14, ui.hover(skip) ? Ui.TEXT : Ui.TEXT_3, GpuContext.REGULAR);
+        ui.tooltip(skip, "Skip this question — the agent is told nobody answered and carries on");
+        if (ask.deadlineAt() > 0) {
+            long left = ask.deadlineAt() - System.currentTimeMillis();
+            String when = left <= 0 ? "time is up" : left >= 60_000 ? (left / 60_000) + " min left" : (left / 1000) + "s left";
+            float ww = gpu.textWidth(when, 10.5f, GpuContext.REGULAR);
+            gpu.textMid(when, sx - 10 - ww, ty, 10.5f, Ui.TEXT_3, GpuContext.REGULAR);
+            ui.wake(ui.time + 1);
+        }
+        float qy = ty + 18;
+        List<int[]> lines = ui.layout(ask.question(), w - 2 * ASK_PAD, 12.5f);
+        for (int i = 0; i < Math.min(4, lines.size()); i++) {
+            int[] span = lines.get(i);
+            String line = ask.question().substring(span[0], span[1]);
+            if (i == 3 && lines.size() > 4) line = gpu.ellipsize(line + " …", w - 2 * ASK_PAD, 12.5f, GpuContext.REGULAR);
+            gpu.textMid(line, x + ASK_PAD, qy + i * 18, 12.5f, Ui.TEXT, GpuContext.REGULAR);
+        }
+        float oy = qy + Math.min(4, Math.max(1, lines.size())) * 18 + 6;
+        if (ask.options().isEmpty()) {
+            gpu.textMid("Your next message here answers #" + ask.id() + ".", x + ASK_PAD, oy + 8, 11.5f, Ui.TEXT_3, GpuContext.REGULAR);
+            return;
+        }
+        float ox = x + ASK_PAD;
+        int n = 0;
+        for (RunnerHost.Ask.Option option : ask.options()) {
+            float ow = optionWidth(option);
+            if (ox > x + ASK_PAD && ox + ow > x + w - ASK_PAD) { ox = x + ASK_PAD; oy += ASK_OPTION + 6; }
+            String id = "chat.answer." + ask.id() + "." + n;
+            String label = option.label();
+            ui.region(id, ox, oy, ow, ASK_OPTION, Ui.CURSOR_HAND, () -> answer(ask.id(), label));
+            float hoverT = ui.ease("hover." + id, ui.hover(id));
+            Render2D.fillRound(gpu, ox, oy, ow, ASK_OPTION, 8, Ui.mix(0xff2b2a24, 0xff3a382e, hoverT));
+            gpu.textMid(String.valueOf(n + 1), ox + 10, oy + ASK_OPTION / 2, 10.5f, Ui.TEXT_3, GpuContext.MONO);
+            gpu.textMid(gpu.ellipsize(label, ow - 32, 12, GpuContext.MEDIUM), ox + 22, oy + ASK_OPTION / 2, 12, Ui.TEXT, GpuContext.MEDIUM);
+            ox += ow + 6;
+            n++;
+        }
+    }
+
+    /** Answers the open question in the active chat with one of the options it offered (free text goes through send()). */
+    void answer(int id, String label) {
+        if (app.execution == null || label == null) return;
+        String refused = app.execution.answerQuestion(id, List.of(label), null);
+        if (refused != null && app.overlays != null) app.overlays.toast(refused, Overlays.WARN);
+    }
+
+    /** Number keys 1-6 answer the open question in this chat; returns whether one was. */
+    boolean answerByNumber(int index) {
+        String key = activeKey();
+        RunnerHost.Ask ask = key == null ? null : openQuestion(key);
+        if (ask == null || index < 0 || index >= ask.options().size()) return false;
+        answer(ask.id(), ask.options().get(index).label());
+        return true;
+    }
+
     // ── Composer ──────────────────────────────────────────────────────────
 
     private float composerHeight(Conversations.Thread thread, float w) {
@@ -1650,9 +1795,18 @@ final class ChatPanel {
         ui.iconButton("chat.attach", "paperclip", x + 6, by, bs, 16, "Attach a file, a screenshot or a web page", () -> attachMenu(key, x + 6, by));
         // Stop sits beside Send while something works in this chat and interrupts it, like Esc in a CLI: the conversation is
         // kept, and sending stays possible (a message goes into the turn that's running, or waits for the agent's next one).
-        if (app.execution != null && app.execution.chatBusy(key)) {
+        // In a bubble or group chat it stops every turn working there and the plan waits; in an agent's own chat, where no job
+        // of its own runs, it stops that agent's turn only and the job it works for carries on. Shift-click forces.
+        String solo = app.execution == null ? null : app.execution.agentRunningIn(key);
+        boolean jobHere = solo == null && app.execution != null && app.execution.chatBusy(key);
+        if (jobHere || solo != null) {
             float sx = bx - bs - 6;
-            ui.region("chat.stop", sx, by, bs, bs, Ui.CURSOR_HAND, () -> app.execution.interruptChat(key));
+            ui.region("chat.stop", sx, by, bs, bs, Ui.CURSOR_HAND, () -> {
+                boolean force = ui.shiftClick();
+                if (jobHere) { if (force) app.execution.stopChat(key); else app.execution.interruptChat(key); }
+                else if (force) app.execution.stopAgent(solo);
+                else app.execution.interruptAgent(solo);
+            });
             float hoverT = ui.ease("hover.chat.stop", ui.hover("chat.stop"));
             float pressT = ui.ease("press.chat.stop", ui.held("chat.stop") ? 1 : 0, 30);
             gpu.pushTransform();
@@ -1660,7 +1814,9 @@ final class ChatPanel {
             Render2D.fillRound(gpu, sx, by, bs, bs, 8, Ui.mix(0xff2e2e2e, 0xff383838, hoverT));
             Render2D.fillRound(gpu, sx + bs / 2 - 4.5f, by + bs / 2 - 4.5f, 9, 9, 2, Ui.TEXT);
             gpu.popTransform();
-            ui.tooltip("chat.stop", "Interrupt: the agent stops and keeps the conversation, so your next message continues it");
+            ui.tooltip("chat.stop", jobHere
+                    ? "Stop: the agents stop, keep their conversations, and the plan waits for you — Shift-click to force stop"
+                    : "Stop " + title(key) + "'s turn — the rest of the job goes on. Shift-click to force stop");
         }
         {
             boolean enabled = !thread.draft.isBlank() || !thread.pending.isEmpty();

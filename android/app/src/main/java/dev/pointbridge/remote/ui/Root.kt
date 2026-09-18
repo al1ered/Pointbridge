@@ -249,6 +249,8 @@ private fun BottomBar(nav: Nav) {
     val snapshot by nav.remote.snapshot.collectAsState()
     val marks by nav.app.prefs.readMarks.collectAsState()
     val unread = snapshot?.chats?.sumOf { c -> (marks[c.markKey]?.let { (c.lastSeq - it).coerceAtLeast(0) } ?: 0L) }?.toInt() ?: 0
+    // An agent waiting on an answer marks the tab even when nothing is unread.
+    val asking = snapshot?.asks?.any { it.open } == true
     val slide by animateFloatAsState(nav.tab.ordinal.toFloat(), spring(dampingRatio = .82f, stiffness = 520f), label = "tab")
     Column(Modifier.fillMaxWidth().background(p.panel)) {
         BoxWithConstraints(Modifier.fillMaxWidth().height(62.dp)) {
@@ -276,6 +278,10 @@ private fun BottomBar(nav: Nav) {
                     ) {
                         Box(Modifier.padding(top = 12.dp).size(22.dp)) {
                             Icon(TAB_ICONS[i], color, 21.dp, Modifier.align(Alignment.Center))
+                            if (tab == Tab.CHATS && unread == 0 && asking) {
+                                Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-3).dp).size(9.dp)
+                                    .clip(RoundedCornerShape(5.dp)).background(p.amber))
+                            }
                             if (tab == Tab.CHATS && unread > 0) {
                                 val count = if (unread > 99) "99+" else unread.toString()
                                 Box(Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-5).dp).height(17.dp).widthIn(min = 17.dp)

@@ -52,11 +52,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pointbridge.remote.R
 import dev.pointbridge.remote.net.ActivityRow
+import dev.pointbridge.remote.net.Asks
 import dev.pointbridge.remote.net.Changes
 import dev.pointbridge.remote.net.Job
 import dev.pointbridge.remote.net.Jobs
+import dev.pointbridge.remote.net.Limits
 import dev.pointbridge.remote.net.OutputLine
 import dev.pointbridge.remote.net.Snapshot
+import dev.pointbridge.remote.net.StopTarget
+import dev.pointbridge.remote.net.Stops
 import dev.pointbridge.remote.ui.Dialog
 import dev.pointbridge.remote.ui.Nav
 import dev.pointbridge.remote.ui.chats.oneLine
@@ -136,7 +140,12 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                     Txt(if (snap.run.jobs.size > 1) "${snap.run.jobs.size} jobs" else snap.run.status, Size.body, p.text, FontWeight.Medium, Modifier.weight(1f, fill = false))
                     if (snap.run.startedAt > 0) Txt("   " + elapsed(now - snap.run.startedAt), Size.secondary, p.text3, family = Mono)
                     Spacer(Modifier.weight(1f))
-                    Button(if (snap.run.jobs.size > 1) "Stop all" else "Stop", height = 34.dp, icon = R.drawable.ic_square) { nav.run("/v1/run/stop", quiet = true) }
+                    // Stop interrupts everything (the agents keep their sessions); a long press force stops.
+                    StopChip(
+                        Stops.allLabel(snap.caps, snap.run.jobs.size, snap.run.concurrent),
+                        onClick = { nav.stop(StopTarget.Everything, snap.caps, snap.run.concurrent) },
+                        onLongClick = { nav.forceStop(StopTarget.Everything) },
+                    )
                 } else {
                     Txt("Live", Size.body, p.text, FontWeight.Medium)
                     Spacer(Modifier.width(12.dp))
@@ -145,10 +154,15 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                     Txt(line, Size.secondary, p.text3, modifier = Modifier.weight(1f))
                 }
                 Spacer(Modifier.width(8.dp))
+                // Budget mode changes what every Claude turn runs as, so it stands next to the number it is there to protect.
+                if (snap.settings.budget) BudgetPill(Modifier.padding(end = 8.dp))
+                snap.limits?.let { LimitsMeter(it, Modifier.padding(end = 8.dp)) }
                 Icon(R.drawable.ic_chevron_down, p.text3, 18.dp, Modifier.rotate(180f * (1 - progress)))
             }
             if (progress > 0.01f) {
                 Column(Modifier.fillMaxSize().alpha((progress * 1.6f).coerceAtMost(1f))) {
+                    snap.limits?.let { LimitsLine(it) }
+                    QuestionsBand(nav, snap)
                     JobsBand(nav, snap, now)
                     val count = snap.changes?.count ?: 0
                     Segmented(listOf("Activity", "Changes" + if (count > 0) "  $count" else "", "Output"), tab, Modifier.padding(horizontal = 14.dp), height = 38.dp) { tab = it }
@@ -161,6 +175,102 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** Stop, with a long press for the force stop behind it. */
+@Composable
+private fun StopChip(label: String, onClick: () -> Unit, onLongClick: () -> Unit) {
+    val p = pal
+    Row(
+        Modifier.height(34.dp).clip(RoundedCornerShape(10.dp)).background(p.c(0xff262626))
+            .rowPress(onLongClick = onLongClick, onClick = onClick).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(R.drawable.ic_square, p.text, 17.dp)
+        Spacer(Modifier.width(8.dp))
+        Txt(label, Size.secondary, p.text, FontWeight.Medium)
+    }
+}
+
+/** Budget mode is on: answers are shorter and cheaper on purpose, which should never be a mystery. */
+@Composable
+private fun BudgetPill(modifier: Modifier = Modifier) {
+    val p = pal
+    Box(modifier.clip(RoundedCornerShape(7.dp)).background(p.c(0x33d9a441)).padding(horizontal = 6.dp, vertical = 1.dp)) {
+        Txt("Budget", Size.tiny, p.amber, FontWeight.Medium)
+    }
+}
+
+/** How much of Claude's five-hour window is spent: the number that says whether the next prompt will land. */
+@Composable
+private fun LimitsMeter(limits: Limits, modifier: Modifier = Modifier) {
+    val p = pal
+    val pct = limits.pct ?: return
+    val color = when {
+        pct >= 90 -> p.red
+        pct >= 75 -> p.amber
+        else -> p.text3
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(34.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(p.c(0xff2a2a2a))) {
+            Box(Modifier.fillMaxWidth(pct / 100f).height(3.dp).clip(RoundedCornerShape(2.dp)).background(color))
+        }
+        Spacer(Modifier.width(6.dp))
+        Txt("$pct%", Size.tiny, color, FontWeight.Medium, family = Mono)
+    }
+}
+
+/** The same numbers spelled out, once the sheet is open. */
+@Composable
+private fun LimitsLine(limits: Limits) {
+    val p = pal
+    val resets = limits.resetsAt.takeIf { it > 0 }?.let { "  ·  resets " + TIME.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault())) } ?: ""
+    // Only the windows the PC actually reported: a missing one is unknown, not zero.
+    val parts = listOfNotNull(
+        limits.fiveHourPct?.let { "$it% of 5 hours" },
+        limits.sevenDayPct?.let { "$it% of 7 days" },
+    )
+    if (parts.isEmpty()) return
+    val pct = limits.pct ?: 0
+    Txt(
+        "Claude usage  " + parts.joinToString("  ·  ") + resets,
+        Size.small, if (pct >= 90) p.red else if (pct >= 75) p.amber else p.text3,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+    )
+}
+
+/** Questions the agents are waiting on the user for, across every chat (REMOTE.md, asks). */
+@Composable
+private fun QuestionsBand(nav: Nav, snap: Snapshot) {
+    val p = pal
+    val running by nav.remote.running.collectAsState()
+    val asks = Asks.open(snap.asks)
+    if (asks.isEmpty()) return
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(asks.size) { while (true) { delay(1000); now = System.currentTimeMillis() } }
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
+        for (ask in asks) {
+            val who = snap.team.agent(ask.from)?.name ?: "An agent"
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.c(0xff1b1b1b))
+                    .rowPress { nav.openChat(Asks.chatKey(ask, running)) }.padding(start = 12.dp, end = 12.dp, top = 9.dp, bottom = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(R.drawable.ic_messages_square, p.amber, 17.dp)
+                Spacer(Modifier.width(11.dp))
+                Column(Modifier.weight(1f)) {
+                    Txt("$who is asking you", Size.secondary, p.text, FontWeight.Medium)
+                    Spacer(Modifier.height(2.dp))
+                    Txt(oneLine(ask.headline), Size.small, p.text3)
+                }
+                Asks.remaining(ask.deadlineAt, now)?.let {
+                    Spacer(Modifier.width(8.dp))
+                    Txt(it, Size.small, p.text3, family = Mono)
+                }
+            }
+            Spacer(Modifier.height(4.dp))
         }
     }
 }
@@ -205,9 +315,11 @@ private fun JobRow(nav: Nav, snap: Snapshot, job: Job, now: Long) {
             Txt(listOfNotNull(where, Jobs.who(job, names)).joinToString("   "), Size.small, if (job.waiting) p.amber else p.text3)
         }
         if (job.startedAt > 0) Txt(elapsed(now - job.startedAt), Size.small, p.text3, family = Mono, modifier = Modifier.padding(horizontal = 6.dp))
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).pressable(pressedScale = .9f) {
-            nav.run("/v1/run/stop", org.json.JSONObject().put("job", job.id), quiet = true)
-        }, contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.size(36.dp).clip(RoundedCornerShape(10.dp))
+                .rowPress(onLongClick = { nav.forceStop(StopTarget.Job(job.id)) }) { nav.stop(StopTarget.Job(job.id), snap.caps) },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(p.text2))
         }
     }

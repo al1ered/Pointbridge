@@ -137,6 +137,22 @@ interface RunnerHost {
 
     void state(String agentId, String status, String doing);
 
+    /** The account's plan usage, as a CLI last reported it (see {@link AgentBackend.Listener#limits}). */
+    default void limits(int fiveHourPct, int sevenDayPct, long resetsAt) { }
+
+    /**
+     * Budget mode is on: every Claude turn runs as sonnet instead of opus and at most at xhigh instead of ultracode, for this
+     * run only — nothing is written to the team, so turning it off restores the full layout at once.
+     */
+    default boolean budget() { return false; }
+
+    /**
+     * Effort from the router's difficulty is on: a request the router called trivial or small caps a Claude turn's thinking
+     * at high, and a medium one at xhigh. Off by default — the router is guessing about someone else's work, and an agent
+     * the user chose ultracode for should not be quietly talked down.
+     */
+    default boolean effortFromDifficulty() { return false; }
+
     void clearStates();
 
     void activity(String agentId, String kind, String detail, String path);
@@ -165,8 +181,25 @@ interface RunnerHost {
      * of {@code to}'s bubble after a usage-limit hand-off). {@code state} is waiting, answering, answered, failed or stopped;
      * {@code process} is the consult turn's id while it answers (else null); {@code endedAt} is 0 while it's open.
      */
-    record Ask(int id, String from, String fromBubble, String to, String toBubble, String by, String question, String state, long startedAt, long endedAt, String process) {
+    record Ask(int id, String from, String fromBubble, String to, String toBubble, String by, String question, String state, long startedAt, long endedAt, String process,
+               String kind, String header, List<Option> options, boolean multi, String detail, long deadlineAt, String answer) {
+        /** One answer offered for a question put to the user. */
+        record Option(String label, String description) {}
+
+        public Ask {
+            options = options == null ? List.of() : List.copyOf(options);
+            kind = kind == null ? "agent" : kind;
+        }
+
+        /** A question one agent asked another, as 0.9.9 had them. */
+        public Ask(int id, String from, String fromBubble, String to, String toBubble, String by, String question, String state, long startedAt, long endedAt, String process) {
+            this(id, from, fromBubble, to, toBubble, by, question, state, startedAt, endedAt, process, "agent", null, List.of(), false, null, 0, null);
+        }
+
         boolean open() { return state.equals("waiting") || state.equals("answering"); }
+
+        /** Put to the user rather than to a teammate: {@code to} is the reserved id "you". */
+        boolean forUser() { return !"agent".equals(kind); }
     }
 
     /** A question started, changed state or ended. */

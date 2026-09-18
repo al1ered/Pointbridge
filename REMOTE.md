@@ -50,7 +50,10 @@ The snapshot, the same object the `state` event carries:
   "run": {"busy": false, "status": "Ready", "startedAt": 0, "isolated": true,
           "jobs": [{"id": "j3", "key": "agent:ui", "title": "Round the panel corners", "team": false, "startedAt": 0, "working": ["ui"], "queued": []}]},
   "settings": {"theme": "pointbridge-dark", "backdrop": "gravity", "sounds": "normal",
-               "reducedMotion": false, "isolateRuns": true, "discussionRounds": 1},
+               "reducedMotion": false, "isolateRuns": true, "discussionRounds": 1, "budget": false,
+               "effortFromDifficulty": false},
+  "limits": {"fiveHourPct": 62, "sevenDayPct": 18, "resetsAt": 0},
+  "caps": ["stopModes", "limits", "questions"],
   "providers": [{"id": "claude", "label": "Claude Code", "icon": "claude", "modelHint": "Default (e.g. opus, sonnet)",
                  "models": [{"label": "Default", "value": ""}, {"label": "Opus", "value": "opus"}],
                  "efforts": [{"label": "Default", "value": ""}, {"label": "High", "value": "high"}]}],
@@ -67,7 +70,12 @@ The snapshot, the same object the `state` event carries:
   },
   "processes": [{"id": "9f2c1d0a7b3e4f55", "key": "agent:bd1", "agent": "bd1", "purpose": "consult", "label": "Answering UiDesigner1's question", "startedAt": 0}],
   "asks": [{"id": 12, "from": "ui1", "fromBubble": "b2", "to": "bd1", "toBubble": "b4", "by": "bd1",
-            "question": "Which endpoint returns the chunk list?", "state": "answering", "startedAt": 0, "process": "9f2c1d0a7b3e4f55"}],
+            "question": "Which endpoint returns the chunk list?", "state": "answering", "startedAt": 0, "process": "9f2c1d0a7b3e4f55",
+            "kind": "agent", "header": null, "options": [], "multi": false, "detail": null, "deadlineAt": 0, "answer": null},
+           {"id": 13, "from": "ui1", "fromBubble": "b2", "to": "you", "toBubble": null, "by": null,
+            "question": "Which should I do?", "state": "waiting", "startedAt": 0, "process": null,
+            "kind": "question", "header": "Overwrite?", "multi": false, "detail": null, "deadlineAt": 0, "answer": null,
+            "options": [{"label": "Keep both", "description": null}, {"label": "Replace the old one", "description": null}]}],
   "chats": [{"key": "bubble:b1", "title": "Management", "group": true, "bubble": "b1", "agent": null,
              "count": 12, "lastSeq": 11, "epoch": 0, "team": null, "typing": ["planner"], "working": false,
              "last": {"seq": 11, "author": "planner", "authorName": "Planner", "kind": "TEXT", "at": 0, "text": "…"}}],
@@ -102,11 +110,28 @@ The snapshot, the same object the `state` event carries:
 - `warning` is a sentence the agent editor shows under Effort, or `null`: "Ultracode needs Claude Code's Workflow tool,
   but these arguments deny it. Remove "Workflow" from permissions.deny in --settings." or "Haiku can't run ultracode;
   Claude Code falls back to its normal effort." It doesn't block saving.
-- `asks` lists open questions between agents (see [Asking for help](#jobs)), oldest first. `from` asked
-  `to`; `by` is the agent answering (another member of `to`'s bubble after a usage-limit hand-off). `fromBubble` and
-  `toBubble` name the connection the question travels on. `question` is cut to 300 characters. `state` is `waiting`
-  (queued for a process slot or behind another question to that agent) or `answering` (its consult turn runs:
-  `process` is that turn's id, in `by`'s chat; `null` while waiting).
+- `asks` lists open questions, oldest first — between agents (see [Asking for help](#jobs)) and **to the user**.
+  `from` asked `to`; `by` is the agent answering (another member of `to`'s bubble after a usage-limit hand-off).
+  `fromBubble` and `toBubble` name the connection the question travels on. `question` is cut to 300 characters.
+  `state` is `waiting` (queued for a process slot or behind another question to that agent) or `answering` (its consult
+  turn runs: `process` is that turn's id, in `by`'s chat; `null` while waiting).
+- **Questions for the user.** `kind` is `agent` (a teammate answers, as before) or `question` (the user does). For a
+  user's question `to` is the reserved id `"you"`, `toBubble` and `by` are `null`, `process` is `null`, and:
+  `header` is a short chip label (≤ 24 characters) or `null`; `options` are the answers offered, `[]` for free text
+  (2–6 entries, each `{"label","description"}`, `description` currently always `null`); `multi` says whether several may
+  be chosen (always `false` today); `detail` is longer background or `null`; `deadlineAt` is when it gives up (epoch
+  millis) — show it as a countdown; `answer` is what it was answered with once it ends, cut to 300 characters.
+  The question belongs to the chat its asking agent is working in: match `from` against a running entry of `processes`
+  and use that entry's `key`, falling back to the agent's own chat. Nobody answering never costs a job: at the deadline
+  the agent is told "No answer from the user in 30 minutes — use your best judgement and say what you assumed." and
+  carries on. A turn may have only one question open with the user at a time. Older desktops send none of these fields; treat a missing `kind` as `agent`.
+- `limits` is how much of the Claude plan's windows the account has used, as the CLIs last reported it, and when the
+  five-hour window resets (`0` when unknown). The whole object is **absent** until a CLI has said, so draw nothing then,
+  and either percentage is **absent on its own** when that window wasn't reported — don't read a missing one as `0`,
+  which is the most reassuring possible wrong answer. A window past its cap reads `100`. Amber from 75%, red from 90%.
+- `caps` lists what this desktop understands beyond 0.9.9, so one phone can talk to both: `stopModes` (`/v1/run/stop`
+  never kills unless asked, and answers `message`/`acted`), `limits`, `questions` (`asks` carry the fields above and
+  `/v1/ask/answer` exists). An older desktop sends no `caps` at all: treat it as `[]`.
 - `icon` is the provider icon name from `Icons.provider(provider, model)` without the `providers/`
   prefix: claude, openai, gemini, qwen, mistral, grok, deepseek, opencode.
 - `x`/`y` are world units (rounded to 0.5) as the desktop's physics has them right now. Bubble `x`/`y` is
@@ -198,7 +223,7 @@ scanned changes are served (`404` otherwise, including before the first scan). C
 | `activity` | `{"rows":[…]}` new activity rows |
 | `output` | `{"lines":[…]}` new output lines, at most 400 per event |
 | `run` | `{"busy":false,"status":"Done","startedAt":0,"endedAt":0}` sent when a run starts or ends, for notifications |
-| `ask` | `{"id": 12, "state": "answered", "from": "ui1", "fromBubble": "b2", "to": "bd1", "toBubble": "b4", "by": "bd1", "endedAt": 0}` sent once when a question ends; `state` is `answered`, `failed` or `stopped`. The snapshot's `asks` changes at the same time (a `state` event follows). Phones use it for the answer's return animation on the link |
+| `ask` | `{"id": 12, "state": "answered", "from": "ui1", "fromBubble": "b2", "to": "bd1", "toBubble": "b4", "by": "bd1", "kind": "agent", "answer": null, "endedAt": 0}` sent once when a question ends; `state` is `answered`, `failed` or `stopped`. `kind` is `agent` or `question` (put to the user); `answer` is what a user's question was answered with, cut to 300 characters, else `null`. The snapshot's `asks` changes at the same time (a `state` event follows). Phones use it for the answer's return animation on the link |
 
 Every 15 s the server sends a `: ping` comment. The phone reconnects with backoff when the stream drops
 and reloads `/v1/state` on reconnect.
@@ -212,7 +237,7 @@ and reloads `/v1/state` on reconnect.
 | `/v1/feedback` | `{"key","attachment","marks":[{"x","y","w","h","note"}],"text"?}` | *Send feedback*: draws the numbered marks onto a copy of the image, stores it as a new attachment and sends it to `key` like `/v1/chat/send`, with the notes written out under `text`. Marks are in the image's pixels; at least one, at most 50. Answers `data:` the new attachment |
 | `/v1/capture` | `{"url","width"?,"height"?,"full"?}` | screenshots a web page on the PC with headless Chrome (`width`×`height` CSS pixels, default 1440×900; `full` captures the whole page height) into a new attachment. Only http and https pages (an address without a scheme gets `https://`, or `http://` for localhost and IP addresses). Answers `data:` the attachment, or `ok:false` when the address isn't one, no Chrome is installed or the page fails to load |
 | `/v1/capture/screen` | `{}` | screenshots the PC's screen (`grim` on Wayland) into a new attachment. Answers `data:` the attachment |
-| `/v1/run/stop` | `{"job"?,"agent"?,"key"?,"mode"?}` | `job`: that job (`ok:false` when it isn't running). `agent`: the turn that agent is running (its job carries on without it; turns waiting for the agent go ahead). `key`: the jobs working in that chat. These **interrupt** unless `mode` is `"kill"`: running turns end at once but the agents keep their sessions, and the job starts nothing further (see [Jobs](#jobs)). With none of the three: everything, killed unless `mode` is `"interrupt"`. Any other `mode` is `400` |
+| `/v1/run/stop` | `{"job"?,"agent"?,"key"?,"mode"?}` | **Stop, in every shape, means interrupt**: the turns end now, every agent keeps its session, and the job starts nothing further (see [Jobs](#jobs)). `job`: that job (`ok:false` `That job isn't running.` otherwise). `agent`: that agent's turn only — its job carries on, and turns waiting for it go ahead (`ok:false` when it isn't running a turn). `key`: what works in that chat; when no job works there but the chat's own agent is running a turn for a team job, that turn alone. With none of the three: every job. Only `mode: "kill"` force stops (the CLIs are ended outright; the sessions are still kept). Any other `mode` is `400`. Answers `{"ok":true,"acted":<how many>,"message":"…"}` — `Interrupted the job — send a message to continue.`, `Interrupted 2 jobs — send a message to continue.`, `Interrupted <Agent>'s turn.`, `Force stopped the job.`, `Force stopped everything.`, `Force stopped <Agent>'s turn.`, or `Nothing is running.` / `Nothing is running here.` with `acted: 0`. **An empty body no longer kills**: 0.9.9 and older treat `{}` as force-stop-everything, so send `{"mode":"interrupt"}` explicitly unless `caps` contains `stopModes` |
 | `/v1/team/save` | `{}` | saves the team and bubbles |
 | `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?, "routes"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
 | `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?,"routes"?}` | like the agent editor's Save. Leaving out `effort`, `args` or `routes` keeps the agent's current value; an effort the new provider doesn't offer is then cleared. Refused while the agent is working or has work waiting |
@@ -225,11 +250,12 @@ and reloads `/v1/state` on reconnect.
 | `/v1/bubble/parents` | `{"id","parents":["…"]}` | replaces the controllers, in order (duplicates dropped; `[]` detaches from all). Kept controllers keep their communication (`talk`); a removed controller's connection goes entirely (its communication too); `peers` are untouched. Refused as a whole, with the desktop's reason as `error`, when an id is unknown, the bubble is listed as its own controller, the bubble is the main bubble, or a controller already reports to the bubble (a loop). `message` is the desktop's toast: “A” now has power over “B”, “B” now takes jobs from “A” and “C”, or “B” no longer reports to a bubble, with ", and they can no longer ask each other for help" (one) or "; “A” and “C” can no longer ask it for help" (several) appended when communication was lost, and "; its Communication connections stay" appended to a `[]` detach that leaves *Communication* connections behind (they are never part of what a detach removes) |
 | `/v1/bubble/link` | `{"a","b","mode":"hierarchy"\|"both"\|"talk"\|null}` | sets the one connection between two bubbles, replacing whatever connected them (either direction): `hierarchy` and `both` make `a` control `b` (`b`'s controllers gain `a` at the end, or keep its place when it already was one; `both` also sets communication); `talk` makes a *Communication* connection; `null` removes the connection. Refused as a whole with the desktop's reason as `error`: `There's no bubble “x”.`, `A bubble can't connect to itself.`, `The main bubble takes requests from you. Make another bubble main first.`, `That would create a loop: “A” already reports to “B”.`; the old connection then stays. Any other `mode` (or none) is `400`. `message` is the desktop's toast, e.g. `“Lead” now has power over “Ui”, and their agents can ask each other for help`, `“Ui” and “Render” can now ask each other for help`, `“Lead” and “Ui” can no longer ask each other for help; “Lead” still has power over “Ui”`, `“Ui” no longer reports to “Lead”, and they can no longer ask each other for help`; no `message` when nothing changed |
 | `/v1/bubble/connections` | `{"id","connections":[{"id","mode":"hierarchy"\|"both"\|"talk","controls":"them"\|"this"}]}` | the *Connections* dialog's Save: the complete set of `id`'s connections (bubbles left out are disconnected from it; connections between other bubbles are untouched). `controls` says who has power for `hierarchy`/`both` (`them`: the listed bubble controls `id`; `this`: `id` controls it) and is ignored for `talk`. Entries with `controls:"them"` give `id`'s controllers in order, the first being its main controller; `id` is appended to the controllers of `this` bubbles that didn't have it. At most 60 entries; each bubble once; `400` for a bad `mode` or `controls`, a missing `controls` on hierarchy/both, or a repeated id. Refused as a whole with the same reasons as `/v1/bubble/link` (checked in order, so two entries that would loop together are refused too). `message`: one change's toast as above, or `Updated “B”'s connections: <first two>; and <n> more` |
-| `/v1/ask/stop` | `{"id": 12}` | stops an open question: its consult turn is ended and the asker is told “#12 was stopped by you.” `ok:false` with `There's no open question #12.` when it isn't open |
+| `/v1/ask/stop` | `{"id": 12}` | stops an open question: for one between agents its consult turn is ended and the asker is told “#12 was stopped by you.”; for one put to the user it is answered at once with the timeout answer, so the agent carries on. `ok:false` with `There's no open question #12.` when it isn't open |
+| `/v1/ask/answer` | `{"id": 12, "option": "Keep both"}`, `{"id": 12, "options": ["A","B"]}` or `{"id": 12, "text": "free text"}` | answers a question an agent put to the user (`kind` other than `agent`). Use `option`/`options` when the ask offers `options` (`options` only when `multi`), `text` when it offers none. Answers `{"ok":true,"message":"Answered #12."}`; `ok:false` with the reason when it can't be taken — `There's no open question #12.` (it closed meanwhile), `“X” isn't one of the options: A, B.`, `Choose one of: A, B.`, `That question takes one answer.` (one label only unless `multi`), or `The answer is empty.`. `400` when neither an option nor text is given |
 | `/v1/bubble/main` | `{"id"}` | *Make main bubble*. Promoting a bubble removes its controllers (and their communication); the old main bubble then reports to it, keeping communication if their connection had it, and a *Communication* connection between the two becomes *Hierarchy + communication* |
 | `/v1/bubble/group` | `{"ids":[…],"name"}` | *Group selection into bubble* |
 | `/v1/changes/apply` | `{}` | *Apply to project* for an isolated run (no confirm step; the phone asks first) |
-| `/v1/settings` | any of the `settings` keys | applies and saves each, as the Settings dialog does |
+| `/v1/settings` | any of the `settings` keys | applies and saves each, as the Settings dialog does. `{"budget": true}` is **Budget mode**: every Claude turn then runs as `sonnet` instead of `opus` and thinks at most at `xhigh` instead of `ultracode`/`max`, for as long as it is on. Nothing is written to the team, so turning it off restores the full layout at once. `{"effortFromDifficulty": true}` additionally lets the router's verdict cap a turn's thinking (a request it calls trivial or small at `high`, medium at `xhigh`); **off by default**, because the router is guessing about someone else's work, and the turn says so with a `warn` step when it fires |
 
 `provider` must be an id from `providers` and `effort` one of that provider's effort values, else `400`.
 `args` must split shell-style (no unclosed quote or trailing backslash), else `400` with the reason.
@@ -268,14 +294,42 @@ that agent's next turn.
   and a system note “Delivered to <agent> while it works.”; the reply covers it. Other CLIs (opencode, Qwen Code), and
   agents busy in another chat, take it as their next turn instead. Those CLI processes stay open between turns (closed
   after 10 idle minutes, at most 3 idle at once, and when Pointbridge quits); a later turn resumes the session.
-- **Interrupting.** Stopping a job, an agent or a chat interrupts by default, like Esc in a CLI: its running turns end at
-  once with their processes marked `interrupted`, the agents keep their sessions (what they read and did), turns waiting
-  for their agent don't start, and the job doesn't go on to later steps or a report. The chat says “Interrupted by you.
-  Send a message to continue.” holding the interrupted turns (for one agent's interrupt in a team job, “Interrupted
-  <agent>'s turn.”, and the rest of the job goes on). The next message in a direct chat continues the same session and
-  tells the agent it was interrupted. A message that was waiting for an interrupted turn still gets its turn. A CLI that
-  can't be interrupted in place has its process ended, reported the same way (opencode still continues its session).
-  `mode: "kill"`, the agent menu's *Force stop* and *Stop everything* end the processes and say “Stopped by you.” as before.
+- **Stopping.** Three words, used everywhere:
+  - **Stop** — the turns running here end now, the CLIs are *asked* to stop, every session is kept, the chat says what
+    happened, and the next message continues. This is what every plain Stop button does, on the desktop and the phone.
+  - **Force stop** — the CLIs are ended outright (Shift-click on the desktop, long-press on the phone, `mode:"kill"`).
+    The sessions are still kept; only the step that was in flight is lost.
+  - **Stop everything** — Force stop applied to every job (the Team menu, closing the window, quitting). Quitting also
+    forgets which session each chat was on, so the next launch starts every agent fresh.
+
+  Stop's scope follows where it was pressed:
+
+  | pressed | hits |
+  |---|---|
+  | the composer in a bubble or group chat, or in the chat a routed request came in | every turn working in that chat; the job holds (no later plan steps) |
+  | the composer in an agent's own chat, while it works for a team job | that agent's turn only; the job carries on |
+  | a job row in the Live panel, or on the phone | that job |
+  | the canvas agent menu's *Interrupt X* | that agent's turn |
+
+  An interrupted turn's process is marked `interrupted`, turns waiting for their agent don't start, and the chat says
+  “Interrupted by you. Send a message to continue.” holding the interrupted turns (for one agent, “Interrupted
+  <agent>'s turn.”). A force stop says “Force stopped by you. Send a message to continue where it stopped.” The next
+  message in that chat continues the same session and tells the agent it was cut short — after an interrupt **and**
+  after a force stop, because every turn reports its session the moment its CLI says it rather than at the end. A
+  message that was waiting for a stopped turn still gets its turn.
+
+  What each CLI does when it is stopped:
+
+  | turn | Stop does | session kept |
+  |---|---|---|
+  | Claude live chat/work | `interrupt` control request in place, the process stays warm | yes |
+  | Claude live with a workflow | best-effort `stop_task` per task, then the interrupt; the turn ends as soon as the model goes quiet (≤ 2.5 s) or at the 12 s fuse | yes (a cold resume after the fuse) |
+  | Claude one-shot (planning, meetings, reports, routing) | its input is closed, then SIGTERM, then SIGKILL after 2.5 s | yes |
+  | a consult (one agent answering another) | SIGTERM, then SIGKILL after 1.5 s; Stop and Force stop do the same thing here | n/a — a consult is a throwaway turn, nothing resumes it |
+  | Codex through its app server | in place | yes |
+  | Codex `exec` one-shot | the same gentle stop | **no** — `exec` has no resume |
+  | opencode | the same gentle stop | yes (`--session`) |
+  | Qwen Code | the same gentle stop | **no** |
 - **Workflows.** A Claude Code agent on `ultracode` may run workflows (Claude Code's Workflow tool) in its chat and work
   turns. The turn keeps running until every workflow it started has finished and the agent has answered after them; what
   it says meanwhile (such as “Launched a workflow…”, or a reply to a message delivered while it waits) is posted to the
@@ -294,7 +348,17 @@ that agent's next turn.
   20 per job, 3 consult turns at once, one per asked agent at a time. While an agent waits for an answer its process
   slot is lent to others. Stopping or interrupting either side's turn, job or agent stops the question and tells the
   other side; so does `/v1/ask/stop`. Permission follows the canvas as it is now: removing a connection refuses new
-  questions at once. The run's summary line counts answered questions.
+  questions at once. The run's summary line counts answered questions. A consult thinks at most at `medium` effort, and
+  at most 2 run at once.
+- **Asking the user.** The same tool takes the reserved target `you`, which needs no connection and no teammate, so any
+  agent can use it: `ask you "Which should I do?" --options "Keep both|Replace the old one" --header "Overwrite?"`, or
+  without `--options` for an answer in the user's own words (`- <<'EOF' … EOF` for a long question, as before). It
+  appears in `asks` with `kind: "question"` (see [`/v1/state`](#get-v1state)), on the desktop as a card above the
+  composer of the chat the agent is working in (its options answer with a click or the keys 1–6; a free-text question is
+  answered by sending a message in that chat), and on the phone wherever that chat is shown. `/v1/ask/answer` takes the
+  answer. At most 3 per turn, counted apart from the 6 questions to teammates. If nobody answers within 30 minutes the
+  agent is told to carry on and say what it assumed, so a sleeping user never costs a job; the agent's tool waits 20
+  minutes and then prints the `--wait <number>` hint like any other question.
 - **Direct chats continue their session.** An agent's next turn in its direct chat, after a reply or an interrupt,
   continues the CLI session of its last one there (Claude Code, opencode, Codex through its app server), with only the
   new messages as its prompt; a CLI that can't continue it gets the recent conversation as before.
@@ -646,7 +710,8 @@ Activity for that turn, with the same wording, plus the full text behind each ro
     that had to be restated makes two);
   - "*Name* failed: …", "… hit its usage limit — handing the turn to …" and "… no teammate could take over …" hold the
     turn that failed or was handed off;
-  - "Stopped by you." holds the turns that were cut short (a note is posted in each chat that had one);
+  - "Interrupted by you. Send a message to continue." (or "Force stopped by you. Send a message to continue where it
+    stopped." for `mode:"kill"`) holds the turns that were cut short (a note is posted in each chat that had one);
   - a consult turn hangs under the system note “Answered …”, “Couldn't answer …” or “Stopped answering …” in the
     answering agent's chat.
   Rows that come after a turn but belong to it (the "Assigned … to …" rows after a plan, the report row after a job, a

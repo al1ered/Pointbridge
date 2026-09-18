@@ -32,8 +32,17 @@ interface Execution {
     /** Whether an agent has a turn running or waiting for it. */
     default boolean agentBusy(String agentId) { return false; }
 
+    /**
+     * Whether an agent has a turn running <em>now</em> — one a Stop can actually reach. Narrower than {@link #agentBusy},
+     * which also counts work merely queued: interrupting a queued agent does nothing, so nothing may offer to.
+     */
+    default boolean agentTurnRunning(String agentId) { return agentBusy(agentId); }
+
     /** Whether a job works in this chat (its own request, or a turn posting there right now). */
     default boolean chatBusy(String key) { return busy(); }
+
+    /** The agent running a turn in this chat when the chat is that agent's own and no job of its own works there; else null. */
+    default String agentRunningIn(String key) { return null; }
 
     /** Stops the jobs working in a chat. */
     default void stopChat(String key) { stop(); }
@@ -67,6 +76,9 @@ interface Execution {
 
     /** Stops an open question (its consult ends, the asker is told); false when it isn't open. */
     default boolean stopQuestion(int id) { return false; }
+
+    /** Answers a question an agent put to the user: the chosen labels, or free text. Returns null when taken, else why not. */
+    default String answerQuestion(int id, java.util.List<String> options, String text) { return "There's no open question #" + id + "."; }
 
     /** Ends agent processes kept alive between turns (Pointbridge is quitting). */
     default void close() { }

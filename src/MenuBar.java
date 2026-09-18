@@ -135,6 +135,8 @@ final class MenuBar {
                     row("group", "layers", "New &Bubble from Selection", "G", Via.WORKSPACE),
                     SEP,
                     row("save-team", "save", "&Save Team"),
+                    row("budget", "activity", "B&udget Mode"),
+                    row("effort-difficulty", "arrow-up-down", "&Effort from Difficulty"),
                     row("stop-run", "square", "S&top Everything"),
                     SEP,
                     row("save-template", "bookmark-plus", "Save &Layout as Template…"),
@@ -279,6 +281,8 @@ final class MenuBar {
         return switch (r.id()) {
             case "terminal" -> Overlays.Item.toggle(r.icon(), label, () -> app.terminalOpen, () -> run("terminal"), null);
             case "reduced-motion" -> Overlays.Item.toggle(r.icon(), label, () -> app.reducedMotion, () -> run("reduced-motion"), null);
+            case "budget" -> Overlays.Item.toggle(r.icon(), label, () -> app.budgetMode, () -> run("budget"), null);
+            case "effort-difficulty" -> Overlays.Item.toggle(r.icon(), label, () -> app.effortFromDifficulty, () -> run("effort-difficulty"), null);
             case "view-team" -> Overlays.Item.of(app.center == GpuWorkspace.Center.TEAM ? "check" : null, label, () -> run(r.id()));
             case "view-code" -> Overlays.Item.of(app.center == GpuWorkspace.Center.CODE ? "check" : null, label, () -> run(r.id()));
             default -> Overlays.Item.of(r.icon(), label, () -> run(r.id())).disabledWhen(disabled(r.id()));
@@ -381,6 +385,8 @@ final class MenuBar {
             case "view-code" -> app.center = GpuWorkspace.Center.CODE;
             case "terminal" -> app.toggleTerminal();
             case "reduced-motion" -> app.setReducedMotion(!app.reducedMotion);
+            case "budget" -> app.setBudget(!app.budgetMode);
+            case "effort-difficulty" -> app.setEffortFromDifficulty(!app.effortFromDifficulty);
             case "reveal" -> app.project.reveal(app.code.activePath());
             case "copy-reference" -> app.code.copyReference();
             case "add-agent" -> { app.center = GpuWorkspace.Center.TEAM; app.canvas.addAgentAtCenter(); }

@@ -93,7 +93,7 @@ fun NodesScreen(nav: Nav) {
     controller.palette = pal
     val snapshot by nav.remote.snapshot.collectAsState()
     LaunchedEffect(snapshot) { snapshot?.let(controller::onSnapshot) }
-    LaunchedEffect(controller) { nav.remote.askEnded.collect { controller.onAskEnded(it) } }
+    LaunchedEffect(controller) { nav.remote.askEnded.collect { if (it.agentAsk) controller.onAskEnded(it) } }
     val statusTop = with(density) { WindowInsets.statusBars.getTop(this).toDp().value }
     controller.topChrome = statusTop + 64f
     controller.bottomChrome = 84f
@@ -303,8 +303,10 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     // Interrupts only the turn it's running (it keeps its session); its job carries on, and turns waiting for it go ahead.
     // Force stop ends the process outright, for a turn that's stuck.
     if (snap.run.concurrent && dev.pointbridge.remote.net.Jobs.working(snap.run.jobs, id)) {
-        items += MenuItem(R.drawable.ic_square, "Interrupt ${a.name}") { nav.run("/v1/run/stop", JSONObject().put("agent", id), quiet = true) }
-        items += MenuItem(R.drawable.ic_x, "Force stop ${a.name}'s turn") { nav.run("/v1/run/stop", JSONObject().put("agent", id).put("mode", "kill"), quiet = true) }
+        items += MenuItem(R.drawable.ic_square, "Interrupt ${a.name}") { nav.stop(dev.pointbridge.remote.net.StopTarget.Agent(id), snap.caps) }
+        items += MenuItem(R.drawable.ic_x, "Force stop ${a.name}'s turn") {
+            nav.run("/v1/run/stop", dev.pointbridge.remote.net.Stops.body(dev.pointbridge.remote.net.StopTarget.Agent(id), kill = true))
+        }
     }
     if (home != null) {
         val lead = (home.lead ?: home.members.firstOrNull()) == id
@@ -315,8 +317,9 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
         ) {}
         items += MenuItem(R.drawable.ic_network, "Connections…") { nav.dialog = Dialog.Connections(home.id) }
     }
-    // Questions from other bubbles this agent is answering now (REMOTE.md, Asking for help).
-    for (ask in snap.asks.filter { it.by == id }) {
+    // Questions from other bubbles this agent is answering now (REMOTE.md, Asking for help). A question put to the
+    // user rides no connection and is answered in the chat, not here.
+    for (ask in snap.asks.filter { it.agentAsk && it.by == id }) {
         val asker = team.agent(ask.from)?.name ?: "a teammate"
         items += MenuItem(R.drawable.ic_square, "Stop answering $asker") { nav.run("/v1/ask/stop", JSONObject().put("id", ask.id), quiet = true) }
     }
@@ -403,7 +406,7 @@ private fun linkMenu(nav: Nav, snap: Snapshot, link: Team.Connection, x: Float, 
     }
     items += MenuItem(0, "", action = null)
     items += MenuItem(R.drawable.ic_trash_2, "Remove connection", danger = true) { set(link.a, link.b, null) }
-    val asks = snap.asks.filter { link.joins(it.fromBubble, it.toBubble) }
+    val asks = snap.asks.filter { it.agentAsk && link.joins(it.fromBubble, it.toBubble) }
     if (asks.isNotEmpty()) {
         items += MenuItem(0, "", action = null)
         val now = System.currentTimeMillis()
@@ -459,7 +462,8 @@ private fun Chrome(nav: Nav, c: CanvasController, snapshot: Snapshot?) {
         }
         // With both showing, their labels would push the last chips off the screen.
         val crowded = s.run.busy && s.team.unsaved
-        if (s.run.busy) Chip(R.drawable.ic_square, if (crowded) null else "Stop", p.text) { nav.run("/v1/run/stop") }
+        // Stop interrupts every job: the agents keep their sessions and the next message carries on.
+        if (s.run.busy) Chip(R.drawable.ic_square, if (crowded) null else "Stop", p.text) { nav.stop(dev.pointbridge.remote.net.StopTarget.Everything, s.caps, s.run.concurrent) }
         if (s.team.unsaved) Chip(R.drawable.ic_save, if (crowded) null else "Save", p.amber) { nav.run("/v1/team/save") }
         if (s.build != null) Chip(R.drawable.ic_hammer, null, if (s.build.running != null) p.green else p.text2) { nav.buildOpen = true }
         if (s.screen != null) Chip(R.drawable.ic_monitor, null, if (s.screen.live) p.green else p.text2) { nav.screenOpen = true }

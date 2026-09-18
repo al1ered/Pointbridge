@@ -114,6 +114,8 @@ final class TeamRunner implements Execution {
         /** The status it ended with; null while it runs. */
         volatile String ended;
         volatile Path dir;
+        /** How hard the router called this request (trivial/small/medium/large), when one routed it; null otherwise. */
+        volatile String difficulty;
         volatile boolean isolated;
         volatile String runId, branch;
         volatile Thread worker;
@@ -423,12 +425,43 @@ final class TeamRunner implements Execution {
 
     @Override public boolean agentBusy(String agentId) { return gate.busy(agentId) || helpDesk.answering(agentId); }
 
+    @Override public boolean agentTurnRunning(String agentId) { return gate.holder(agentId) != null || helpDesk.answering(agentId); }
+
     @Override public List<RunnerHost.Ask> asks() { return helpDesk.open(); }
 
     @Override public boolean stopQuestion(int id) { return helpDesk.stop(id, null); }
 
+    @Override public String answerQuestion(int id, List<String> options, String text) { return helpDesk.answer(id, options, text); }
+
     @Override public boolean chatBusy(String key) {
         for (Job job : jobs) if (job.live() && worksIn(job, key)) return true;
+        return false;
+    }
+
+    /**
+     * The agent running a turn in {@code key} when no job <em>belongs</em> to that chat, or null: Stop there then means "stop
+     * this agent's turn", and the job it works for carries on.
+     *
+     * <p>Deliberately not {@link #worksIn}: that one also drives {@link #chatBusy}, {@link #stopChat} and {@link
+     * #interruptChat}, and it counts a chat a job merely posts a turn in. A worker in a one-member bubble is exactly that
+     * case — its bubble chat folds to its own chat — and widening worksIn would make Stop there end the whole job again.
+     */
+    @Override public String agentRunningIn(String key) {
+        String id = Conversations.targetId(host.chatKey(key));
+        if (id == null || host.snapshot().agent(id) == null || jobOwns(key)) return null;
+        // holder, not busy: a queued agent has no turn to interrupt yet, and claiming otherwise would put a Stop button
+        // in its chat that does nothing — and hide the job-scoped Stop that would have worked.
+        return gate.holder(id) != null || helpDesk.answering(id) ? id : null;
+    }
+
+    /** A live job's own chat is {@code key} (its thread, or the chat a routed request came in): Stop there is the job's. */
+    private boolean jobOwns(String key) {
+        String chat = host.chatKey(key);
+        for (Job job : jobs) {
+            if (!job.live()) continue;
+            if (host.chatKey(job.threadKey).equals(chat)) return true;
+            if (job.mirror != null && host.chatKey(job.mirror).equals(chat)) return true;
+        }
         return false;
     }
 
@@ -611,6 +644,7 @@ final class TeamRunner implements Execution {
         String key = Conversations.bubbleKey(bubble.id());
         Job job = new Job(nextId(), key, request, files, host.attachments(), team, true, null);
         job.mirror = origin;
+        if (origin != null) job.difficulty = routedDifficulty.get(origin);
         List<RunnerPrompts.Line> earlier = lines(job, history);
         userMessage(key, request, files);
         Team.Agent router = mayRoute ? router(team, bubble) : null;
@@ -647,6 +681,7 @@ final class TeamRunner implements Execution {
             box.pending = new ArrayList<>(List.of(new Note(request, files)));
             job = new Job(nextId(), key, request, files, host.attachments(), team, false, box);
             job.mirror = origin;
+            if (origin != null) job.difficulty = routedDifficulty.get(origin);
             box.taker = job;
         }
         if (gate.busy(agent.id())) {
@@ -671,6 +706,53 @@ final class TeamRunner implements Execution {
     }
 
     private String nextId() { return "j" + ids.incrementAndGet(); }
+
+    /** The difficulty the router gave the request now being handed to a chat or a team, by the chat it came from. */
+    private final Map<String, String> routedDifficulty = new ConcurrentHashMap<>();
+
+    /**
+     * What a turn actually runs as. Two levers, applied per turn and never written to the team, so both are undone by a
+     * switch rather than by re-editing agents:
+     *
+     * <ul>
+     *   <li>Budget mode: opus becomes sonnet, and ultracode/max/xhigh become xhigh. The measured saving on a big run is
+     *       about two thirds, which is the difference between one prompt per five-hour window and three.</li>
+     *   <li>The router already says how hard a request is; a small one doesn't need the agent's top effort.</li>
+     * </ul>
+     *
+     * Both join the CLI's command line, so a changed override starts a fresh live session instead of silently reusing a
+     * process running the expensive model ({@link CliAgent#liveSignature}).
+     */
+    private AgentBackend.Turn tuned(Job job, AgentBackend.Turn t) {
+        if (!"claude".equals(t.agent().provider())) return t;
+        t = budgeted(t, host.budget());
+        // The router's difficulty is a guess about someone else's work, so it never quietly overrules an agent the user
+        // chose ultracode for: it caps effort only while "Effort from difficulty" is on, and says so in the turn.
+        String difficulty = job.difficulty;
+        if (!host.effortFromDifficulty() || difficulty == null || !t.conversational()) return t;
+        String cap = switch (difficulty) { case "trivial", "small" -> "high"; case "medium" -> "xhigh"; default -> null; };
+        if (cap == null) return t;
+        String now = t.effortOverride() != null ? t.effortOverride() : t.agent().effort().strip();
+        if (CliAgent.LEVELS.indexOf(now) <= CliAgent.LEVELS.indexOf(cap)) return t;
+        return t.as(t.modelOverride(), cap, t.permissionMode());
+    }
+
+    /**
+     * Budget mode's rewrite of a Claude turn: opus becomes sonnet, and ultracode/max/xhigh become xhigh. Nothing is written
+     * to the team, so the full layout comes back the moment the switch goes off.
+     *
+     * <p>Static and shared, so a consult a teammate asked for costs what the turn that asked for it costs ({@link HelpDesk}).
+     * Both overrides join the CLI's command line, so a changed one starts a fresh live session instead of silently reusing a
+     * process running the expensive model ({@link CliAgent#liveSignature}).
+     */
+    static AgentBackend.Turn budgeted(AgentBackend.Turn t, boolean budget) {
+        if (!budget || !"claude".equals(t.agent().provider())) return t;
+        String model = null, effort = null;
+        if (t.agent().model() != null && t.agent().model().toLowerCase(Locale.ROOT).contains("opus")) model = "sonnet";
+        String own = t.agent().effort().strip();
+        if (own.equals("ultracode") || own.equals("max") || own.equals("xhigh")) effort = "xhigh";
+        return model == null && effort == null ? t : t.as(model, effort, t.permissionMode());
+    }
 
     private void userMessage(String key, String text, List<Attachments.Attachment> files) {
         if (files.isEmpty()) host.message(key, "user", text, Conversations.Kind.TEXT);
@@ -700,9 +782,11 @@ final class TeamRunner implements Execution {
             job.runningProcesses.clear();
             job.unattached.clear();
             String where = job.teamRun && job.dir != null ? " " + whereChanges(job, false) : "";
-            host.message(job.threadKey, "system", "Stopped by you." + where, Conversations.Kind.SYSTEM, List.of(), held.remove(job.threadKey));
-            held.forEach((key, ids) -> host.message(key, "system", "Stopped by you.", Conversations.Kind.SYSTEM, List.of(), ids));
-            if (job.mirror != null) host.message(job.mirror, "system", "Stopped by you." + where, Conversations.Kind.SYSTEM, List.of(), copies);
+            // The CLIs were ended outright, but each turn reported its session as it started: the conversations are still there.
+            String note = "Force stopped by you. Send a message to continue where it stopped.";
+            host.message(job.threadKey, "system", note + where, Conversations.Kind.SYSTEM, List.of(), held.remove(job.threadKey));
+            held.forEach((key, ids) -> host.message(key, "system", note, Conversations.Kind.SYSTEM, List.of(), ids));
+            if (job.mirror != null) host.message(job.mirror, "system", note + where, Conversations.Kind.SYSTEM, List.of(), copies);
             // Messages still waiting for this job's turn are dropped with it, so the next message starts a turn of its own.
             if (job.mailbox != null) synchronized (job.mailbox) {
                 if (job.mailbox.taker == job) { job.mailbox.pending = null; job.mailbox.taker = null; }
@@ -912,6 +996,7 @@ final class TeamRunner implements Execution {
             RunnerPrompts.Target t = route.target();
             RunnerHost.Bubble toTeam = t.bubble() ? job.team.bubble(t.id()) : route.large() ? teamLedBy(job.team, t.id()) : null;
             // The work then shows in this chat as well as the one it's sent to (see Job.mirror).
+            routedDifficulty.put(key, route.difficulty());
             if (toTeam != null) {
                 say(job, key, "system", "Sent to “" + toTeam.name() + "” (" + why + ").", Conversations.Kind.SYSTEM, List.of(), held);
                 lastRoute.put(chat(job.team, key), "the “" + toTeam.name() + "” team");
@@ -922,6 +1007,7 @@ final class TeamRunner implements Execution {
                 lastRoute.put(chat(job.team, key), target.name());
                 submitChat(job.team, target, job.request, job.requestFiles, key, false, true);
             }
+            routedDifficulty.remove(key);
             finish(job, "Routed");
         } catch (AgentBackend.Stopped stopped) {
             // stop() already reported it; an interrupt is reported once the job has wound down.
@@ -1197,7 +1283,6 @@ final class TeamRunner implements Execution {
 
     /** The ask block for an agent's work or chat prompt ("" when it may ask nobody or its script can't be written). */
     private String askBlock(RunnerHost.Snapshot live, Team.Agent agent) {
-        if (HelpDesk.partners(live, agent.id()).isEmpty()) return "";
         try {
             return RunnerPrompts.askBlock(live, agent, HelpDesk.script(agent));
         } catch (IOException e) {
@@ -1206,8 +1291,18 @@ final class TeamRunner implements Execution {
     }
 
     private Outcome work(Job job, RunnerHost.Bubble bubble, Team.Agent agent, String task, List<Attachments.Attachment> files, String assignedBy, String key) throws AgentBackend.Stopped {
+        // A work turn the user stopped continues in the same CLI session, told it was cut short: that is what the chat's
+        // "send a message to continue" note promises, and it is the difference between resuming an Opus turn and paying to
+        // rebuild its whole context. A job that follows a finished one starts fresh, as before.
+        String slot = sessionKey(chat(job.team, key), agent.id());
+        boolean afterInterrupt = interruptedChats.remove(slot);
+        if (afterInterrupt) {
+            String session = chatSessions.get(slot);
+            if (session != null) job.sessions.putIfAbsent(agent.id(), session);
+        }
         Outcome done = turn(job, bubble, agent, AgentBackend.Purpose.WORK, key, "Working", "Starting on the job", true, files,
-                a -> RunnerPrompts.work(job.context(), bubble, a, job.withFiles(task, files), assignedBy, askBlock(live(job), a)));
+                a -> (afterInterrupt ? RunnerPrompts.INTERRUPTED + "\n\n" : "")
+                        + RunnerPrompts.work(job.context(), bubble, a, job.withFiles(task, files), assignedBy, askBlock(live(job), a)));
         if (done != null) {
             say(job, key, done.by().id(), done.text().strip(), Conversations.Kind.REPORT, done.files(), done.processes());
             activity(job, done.by().id(), "report", RunnerPrompts.headline(done.text(), 140), null);
@@ -1279,20 +1374,42 @@ final class TeamRunner implements Execution {
                 AgentBackend.Turn t = resume != null && continued != null
                         ? new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), continued.apply(actor), dir, canEdit, readDir(job), images(job, files), resume, text)
                         : new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), text, dir, canEdit, readDir(job), images(job, files), resume);
+                AgentBackend.Turn asked = budgeted(t, host.budget());
+                t = tuned(job, t);
+                // The router's difficulty lowered this agent's own effort: say so in the turn, so a short answer from an
+                // agent the user pays ultracode for is never a mystery.
+                boolean capped = t.effortOverride() != null && !t.effortOverride().equals(asked.effortOverride());
                 state(job, actor.id(), status, doing);
                 typing(job, threadKey, actor.id(), true);
                 output(job, actor.id(), "── " + actor.name() + " · " + actor.provider() + " ──\n");
                 String process = startProcess(job, threadKey, actor, purpose, doing);
+                if (capped) host.processStep(process, "warn", "Thinking at " + t.effortOverride() + " — the router called this "
+                        + job.difficulty, null, null, null);
                 if (t.conversational()) job.conversational.put(process, actor.id());
                 // Work and chat turns may ask agents in connected bubbles for help while they run.
                 Runnable closeAsks = t.conversational() ? helpDesk.open(new HelpDesk.Askable(job, actor, process, threadKey, leave, cancel)) : () -> { };
                 try {
                     String reply;
+                    boolean[] cutShort = {false};
                     try {
-                        reply = backend.run(t, listener(job, actor, status, process, threadKey), cancel);
+                        try {
+                            reply = backend.run(t, listener(job, actor, status, process, threadKey), cancel);
+                        } catch (AgentBackend.Interrupted | AgentBackend.Stopped e) {
+                            // Only a Stop of any kind makes the next turn hear RunnerPrompts.INTERRUPTED, which names the
+                            // user. A crash, an empty reply or a usage limit ended the turn too, but the user did nothing.
+                            cutShort[0] = true;
+                            throw e;
+                        }
                     } finally {
-                        if (purpose == AgentBackend.Purpose.CHAT && job.sessions.get(actor.id()) != null)
-                            chatSessions.put(sessionKey(chat(job.team, threadKey), actor.id()), job.sessions.get(actor.id()));
+                        // However a chat turn ended — a reply, an interrupt, a force stop, a crash — the chat keeps the
+                        // session it ran, so the next message continues it rather than paying to rebuild the context. A work
+                        // turn only leaves its session behind when the user cut it short, which is what the chat's "send a
+                        // message to continue" note promises; a job that finished still starts the next one fresh.
+                        if (purpose == AgentBackend.Purpose.CHAT || (purpose == AgentBackend.Purpose.WORK && cutShort[0])) {
+                            String slot = sessionKey(chat(job.team, threadKey), actor.id());
+                            if (job.sessions.get(actor.id()) != null) chatSessions.put(slot, job.sessions.get(actor.id()));
+                            if (cutShort[0]) interruptedChats.add(slot);
+                        }
                     }
                     if (reply == null || reply.isBlank()) throw new IOException("returned an empty reply");
                     job.failed.remove(actor.id());
@@ -1305,7 +1422,7 @@ final class TeamRunner implements Execution {
                     return new Outcome(actor, shared.text(), shared.files(), process);
                 } catch (AgentBackend.Interrupted e) {
                     if (job.stopped) throw new AgentBackend.Stopped();
-                    if (purpose == AgentBackend.Purpose.CHAT) interruptedChats.add(sessionKey(chat(job.team, threadKey), actor.id()));
+                    // interruptedChats was recorded by the finally above, whatever ended the turn.
                     if (job.interrupted) {
                         // The whole job was interrupted: interrupted(job) ends this turn's process with the others and says so once.
                         state(job, actor.id(), "Interrupted", null);
@@ -1425,6 +1542,8 @@ final class TeamRunner implements Execution {
             @Override public void doing(String text) { state(job, agent.id(), status, text); }
             @Override public void output(String chunk) { TeamRunner.this.output(job, agent.id(), chunk); }
             @Override public void session(String id) { if (id != null && !id.isBlank()) job.sessions.put(agent.id(), id); }
+            @Override public void note(String text) { if (text != null && !text.isBlank()) say(job, threadKey, "system", text.strip(), Conversations.Kind.SYSTEM); }
+            @Override public void limits(int five, int seven, long resetsAt) { host.limits(five, seven, resetsAt); }
             // What the agent says while its turn keeps running (a workflow still goes) is posted at once; the final reply holds the process.
             @Override public void interim(String text) { if (text != null && !text.isBlank()) say(job, threadKey, agent.id(), text.strip(), Conversations.Kind.TEXT); }
         };
@@ -1777,6 +1896,11 @@ final class TeamRunner implements Execution {
                 if (on) typing.add(agentId); else typing.remove(agentId);
             });
         }
+
+        @Override public void limits(int five, int seven, long resetsAt) { app.post(() -> app.setLimits(five, seven, resetsAt)); }
+
+        @Override public boolean budget() { return app.budgetMode; }
+        @Override public boolean effortFromDifficulty() { return app.effortFromDifficulty; }
 
         @Override public void state(String agentId, String status, String doing) {
             app.post(() -> {

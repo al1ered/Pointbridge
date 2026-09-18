@@ -73,6 +73,9 @@ class ProcessOpen(private val map: SnapshotStateMap<String, Boolean>, private va
     fun toggleLive(id: String) { map["live:$id"] = !live(id) }
     fun step(id: String, i: Int): Boolean = map["$id#$i"] == true
     fun toggleStep(id: String, i: Int) { map["$id#$i"] = !step(id, i) }
+    /** The steps a subagent ran under step [i]; they start hidden, however the turn itself is shown. */
+    fun kids(id: String, i: Int): Boolean = map["$id#kids$i"] == true
+    fun toggleKids(id: String, i: Int) { map["$id#kids$i"] = !kids(id, i) }
 }
 
 private fun icon(look: String): Int = when (look) {
@@ -85,6 +88,8 @@ private fun icon(look: String): Int = when (look) {
     "command" -> R.drawable.ic_square_terminal
     "task" -> R.drawable.ic_network
     "ask" -> R.drawable.ic_messages_square
+    "question" -> R.drawable.ic_circle_help
+    "todo" -> R.drawable.ic_list_tree
     "workflow" -> R.drawable.ic_workflow
     "report" -> R.drawable.ic_circle_check
     "handoff" -> R.drawable.ic_refresh_cw
@@ -179,7 +184,8 @@ fun LiveTurn(nav: Nav, key: String, run: ProcessSummary, group: Boolean, team: T
                 Timeline(nav, key, summary, null, open, Modifier.fillMaxWidth())
             } else if (data.steps.isNotEmpty()) {
                 Spacer(Modifier.height(5.dp))
-                for (step in data.steps.takeLast(RECENT)) {
+                // A subagent's steps belong under the step that started it, not in the turn's latest few.
+                for (step in data.steps.filter { it.parent == null }.takeLast(RECENT)) {
                     Row(Modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(icon(step.look), if (step.look == "error" || step.failed) p.red else p.text3, 13.dp)
                         Spacer(Modifier.width(7.dp))
@@ -253,7 +259,13 @@ fun Timeline(nav: Nav, key: String, run: ProcessSummary, echo: String?, open: Pr
             else -> {
                 val steps = data.steps
                 val skip = if (echo != null && steps.isNotEmpty() && Processes.echoes(steps.last(), echo)) steps.last().i else -1
-                for (step in steps) if (step.i != skip) StepRow(nav, run.id, step, root, open)
+                // Subagents and workflows hang their steps under the step that started them; a desktop that sends no
+                // parents (or a parent this phone can't place) gives the flat list it always did.
+                val tree = remember(steps) { Processes.tree(steps) }
+                for (node in tree) if (node.step.i != skip) {
+                    StepRow(nav, run.id, node.step, root, open)
+                    if (node.children.isNotEmpty()) ChildSteps(nav, run.id, node, root, open)
+                }
                 val note = when {
                     !summary.kept -> "The steps of this turn are no longer kept."
                     summary.dropped > 0 -> summary.dropped.toString() + if (summary.dropped == 1) " more step wasn't kept." else " more steps weren't kept."
@@ -262,6 +274,25 @@ fun Timeline(nav: Nav, key: String, run: ProcessSummary, echo: String?, open: Pr
                 }
                 note?.let { Txt(it, Size.small, p.text4, maxLines = 2) }
             }
+        }
+    }
+}
+
+/** What a subagent did, indented under the step that started it and hidden until asked for. */
+@Composable
+private fun ChildSteps(nav: Nav, id: String, node: dev.pointbridge.remote.net.StepTree, root: String, open: ProcessOpen) {
+    val p = pal
+    val shown = open.kids(id, node.step.i)
+    val n = node.children.size + node.more
+    Column(Modifier.padding(start = 22.dp)) {
+        Txt(
+            if (shown) "Hide ${if (n == 1) "step" else "$n steps"}" else "Show ${if (n == 1) "1 step" else "$n steps"}",
+            Size.small, p.text3, FontWeight.Medium,
+            Modifier.padding(top = 3.dp).pressable(pressedScale = .97f) { open.toggleKids(id, node.step.i) }.padding(vertical = 2.dp),
+        )
+        if (shown) Column(Modifier.padding(top = 5.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            for (child in node.children) StepRow(nav, id, child, root, open)
+            if (node.more > 0) Txt("+${node.more} more", Size.small, p.text4)
         }
     }
 }
@@ -311,6 +342,14 @@ private fun StepRow(nav: Nav, id: String, step: ProcessStep, root: String, open:
                         }
                     }
                 }
+                "todo" -> {
+                    // One step for the whole plan, replaced in place as the agent ticks items off.
+                    val todos = remember(step.text, step.output) { Processes.todos(step.text ?: step.output) }
+                    Txt(step.title.ifBlank { "Plan: " + Processes.todoLabel(todos) }, Size.small, p.text2)
+                    if (todos.isEmpty()) Txt(clean(step.body), Size.small, p.text3, maxLines = if (isOpen) Int.MAX_VALUE else 4, lineHeight = 17.sp)
+                    else Box(Modifier.padding(top = 3.dp)) { TodoList(todos) }
+                }
+                "question" -> QuestionStep(step.title, step.text, step.output)
                 "task" -> {
                     Txt(step.title, Size.small, p.text2)
                     if (step.text != null) {

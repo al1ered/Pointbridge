@@ -89,6 +89,10 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     val pending = mutableStateMapOf<String, SnapshotStateList<Pending>>()
     /** The last send per chat the PC said waits for a busy agent (REMOTE.md, Jobs). */
     val queuedSends = mutableStateMapOf<String, dev.pointbridge.remote.net.QueuedSend>()
+    /** Questions answered from this phone, by ask id, so the card says so before the PC's next snapshot. */
+    val answeredAsks = mutableStateMapOf<Int, String>()
+    /** Chats whose next message runs in plan mode (the composer's Plan first chip). */
+    val planFirst = mutableStateMapOf<String, Boolean>()
     var viewer by mutableStateOf<Viewer?>(null)
     var markup by mutableStateOf<Markup?>(null)
     /** The PC's screen is open full screen. */
@@ -126,6 +130,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
         folders.clear()
         drafts.clear()
         queuedSends.clear()
+        answeredAsks.clear()
+        planFirst.clear()
         pending.values.forEach { list -> list.forEach { it.job?.cancel() } }
         pending.clear()
         viewer = null
@@ -177,6 +183,32 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
             if (!result.ok) toast(if (result.error == "Not found" && path in NEWER_COMMANDS) "Update Pointbridge on the PC to use this." else result.error ?: "That didn't work.", ToastKind.WARN)
             else if (!quiet && !result.message.isNullOrBlank()) toast(result.message, ToastKind.OK)
             then(result)
+        }
+    }
+
+    /**
+     * Stop: the turns running there end now, the agents keep their conversations and the next message continues.
+     * An untargeted stop on a PC too old to promise that asks first.
+     */
+    fun stop(target: dev.pointbridge.remote.net.StopTarget, caps: Set<String>, concurrent: Boolean = false) {
+        val warn = if (target == dev.pointbridge.remote.net.StopTarget.Everything) dev.pointbridge.remote.net.Stops.allConfirm(caps, concurrent) else null
+        val go = { run("/v1/run/stop", dev.pointbridge.remote.net.Stops.body(target)) }
+        if (warn == null) go()
+        else dialog = Dialog.Confirm(dev.pointbridge.remote.net.Stops.STOP_ALL_TITLE, warn, dev.pointbridge.remote.net.Stops.STOP_ALL_ACTION, danger = true) { go() }
+    }
+
+    /** Force stop, after a confirm: the CLIs end outright and only the step they were mid-way through is lost. */
+    fun forceStop(target: dev.pointbridge.remote.net.StopTarget) {
+        dialog = Dialog.Confirm(dev.pointbridge.remote.net.Stops.FORCE_TITLE, dev.pointbridge.remote.net.Stops.FORCE_TEXT, dev.pointbridge.remote.net.Stops.FORCE_ACTION, danger = true) {
+            run("/v1/run/stop", dev.pointbridge.remote.net.Stops.body(target, kill = true))
+        }
+    }
+
+    /** Answers an open question the PC is waiting on (REMOTE.md, /v1/ask/answer). */
+    fun answerAsk(id: Int, labels: List<String> = emptyList(), text: String? = null) {
+        answeredAsks[id] = labels.joinToString(", ").ifBlank { text.orEmpty().trim() }
+        run("/v1/ask/answer", dev.pointbridge.remote.net.Asks.answerBody(id, labels, text), quiet = true) { result ->
+            if (!result.ok) answeredAsks.remove(id)
         }
     }
 
@@ -249,8 +281,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
 
     companion object {
         const val MAX_ATTACHMENTS = 10
-        /** Commands desktops up to Pointbridge 0.9.8 don't know (connection modes and asking for help). */
-        private val NEWER_COMMANDS = setOf("/v1/bubble/link", "/v1/bubble/connections", "/v1/ask/stop")
+        /** Commands desktops up to Pointbridge 0.9.9 don't know (connection modes, asking for help, answering). */
+        private val NEWER_COMMANDS = setOf("/v1/bubble/link", "/v1/bubble/connections", "/v1/ask/stop", "/v1/ask/answer")
         val IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
     }
 }

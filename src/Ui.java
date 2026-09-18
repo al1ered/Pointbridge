@@ -120,6 +120,12 @@ final class Ui {
     /** Blocks everything below (menus, modals). */
     void blocker(String id, Runnable click) { region(id, 0, 0, w, h, CURSOR_ARROW, click); }
 
+    /** Modifiers of the mouse event being handled (set by the window before press and release). */
+    int mouseMods;
+
+    /** Shift was held for the click being handled: the "harder" variant of a button (force stop). */
+    boolean shiftClick() { return (mouseMods & GLFW_MOD_SHIFT) != 0; }
+
     boolean hover(String id) { return id.equals(hot); }
     boolean hoverPrefix(String prefix) { return hot != null && hot.startsWith(prefix); }
     boolean held(String id) { return id.equals(pressed) && id.equals(hot); }

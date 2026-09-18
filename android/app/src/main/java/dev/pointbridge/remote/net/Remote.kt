@@ -35,6 +35,10 @@ sealed interface RemoteEvent {
     data class Messages(val key: String, val messages: List<Message>) : RemoteEvent
     data class RunChanged(val busy: Boolean, val status: String) : RemoteEvent
     data class BuildDone(val result: BuildResult) : RemoteEvent
+    /** An agent is waiting for the user to answer something; [key] is the chat holding the question. */
+    data class Question(val ask: Ask, val key: String) : RemoteEvent
+    /** That question closed (answered here, answered on the PC, or it timed out). */
+    data class QuestionEnded(val id: Int) : RemoteEvent
 }
 
 /** One chat's loaded messages, oldest first. */
@@ -275,8 +279,10 @@ class Remote(private val context: Context) {
                         scope.launch { loadChat(chat.key) }
                     }
                 }
+                val hadAsks = _snapshot.value?.asks.orEmpty()
                 _snapshot.value = snap
                 syncRunning(snap.processes, reload = first)
+                questions(hadAsks, snap.asks)
                 if (lastBusy != null && lastBusy != snap.run.busy) _events.tryEmit(RemoteEvent.RunChanged(snap.run.busy, snap.run.status))
                 lastBusy = snap.run.busy
                 if (first) {
@@ -307,7 +313,10 @@ class Remote(private val context: Context) {
                 _events.tryEmit(RemoteEvent.Messages(key, messages))
             }
             "process" -> onProcess(json)
-            "ask" -> _askEnded.tryEmit(Parse.askEnded(json))
+            "ask" -> {
+                val ended = Parse.askEnded(json)
+                if (ended.agentAsk) _askEnded.tryEmit(ended) else _events.tryEmit(RemoteEvent.QuestionEnded(ended.id))
+            }
             "activity" -> if (liveLoaded) {
                 val rows = Parse.activityRows(json)
                 _activity.update { old -> (old + rows.filter { r -> old.isEmpty() || r.seq > old.last().seq }).takeLast(1500) }
@@ -333,6 +342,12 @@ class Remote(private val context: Context) {
                 _output.update { old -> (old + lines.filter { l -> old.isEmpty() || l.seq > old.last().seq }).takeLast(3000) }
             }
         }
+    }
+
+    /** Questions for the user that opened or closed between two snapshots, so the phone can notify about them. */
+    private fun questions(before: List<Ask>, now: List<Ask>) {
+        for (ask in now) if (ask.open && before.none { it.id == ask.id }) _events.tryEmit(RemoteEvent.Question(ask, Asks.chatKey(ask, _running.value)))
+        for (old in before) if (old.open && now.none { it.id == old.id }) _events.tryEmit(RemoteEvent.QuestionEnded(old.id))
     }
 
     // ── Agent process ─────────────────────────────────────────────────────

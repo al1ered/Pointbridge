@@ -71,6 +71,62 @@ class ProcessTest {
         assertEquals("consult", consult.purpose)
     }
 
+    /**
+     * Subagents and workflows send their steps with the step that started them named in `p`. The phone hangs them under
+     * it when it can place it — by the parent's own name, or by its index — and otherwise leaves them where they are,
+     * which is what a desktop that sends no parents gives anyway.
+     */
+    @Test
+    fun subagentStepsHangUnderTheirParent() {
+        fun s(i: Int, kind: String, title: String, parent: String? = null, call: String? = null) = ProcessStep(i, kind, 0, title, null, null, null, null, false, parent, call)
+        val byName = Processes.tree(listOf(
+            s(0, "think", "Planning"),
+            s(1, "task", "Agent: auth-reader", call = "toolu_1"),
+            s(2, "read", "Read Auth.java", parent = "toolu_1"),
+            s(3, "command", "./gradlew build", parent = "toolu_1"),
+            s(4, "message", "Done"),
+        ))
+        assertEquals(listOf(0, 1, 4), byName.map { it.step.i })
+        assertEquals(listOf(2, 3), byName[1].children.map { it.i })
+        assertEquals(0, byName[1].more)
+        assertTrue(byName[0].children.isEmpty())
+        // A desktop that names the parent by its index reads the same.
+        val byIndex = Processes.tree(listOf(s(0, "task", "Agent: x"), s(1, "read", "Read y", parent = "0")))
+        assertEquals(listOf(0), byIndex.map { it.step.i })
+        assertEquals(listOf(1), byIndex[0].children.map { it.i })
+        // A parent this phone can't place: the step stays in the list instead of vanishing under an invented parent.
+        val loose = Processes.tree(listOf(s(0, "task", "Agent: x", call = "toolu_1"), s(1, "read", "Read y", parent = "toolu_9")))
+        assertEquals(listOf(0, 1), loose.map { it.step.i })
+        assertTrue(loose.all { it.children.isEmpty() })
+        // No parents at all is today's flat list.
+        assertEquals(listOf(0, 1), Processes.tree(listOf(s(0, "read", "a"), s(1, "read", "b"))).map { it.step.i })
+        // Past the cap the rest are counted, not drawn.
+        val many = listOf(s(0, "task", "Agent: x", call = "t")) + (1..70).map { s(it, "read", "Read $it", parent = "t") }
+        val capped = Processes.tree(many)
+        assertEquals(60, capped[0].children.size)
+        assertEquals(10, capped[0].more)
+        val tight = Processes.tree(many, maxChildren = 2)[0]
+        assertEquals(2, tight.children.size)
+        assertEquals(68, tight.more)
+    }
+
+    @Test
+    fun parsesParentsAndTodos() {
+        val child = ProcessParse.step(JSONObject("""{"i":7,"kind":"read","title":"Read Auth.java","p":"toolu_1"}"""))
+        assertEquals("toolu_1", child.parent)
+        assertNull(child.call)
+        assertNull(ProcessParse.step(JSONObject("""{"i":7,"kind":"read","title":"Read Auth.java"}""")).parent)
+        assertEquals("toolu_1", ProcessParse.step(JSONObject("""{"i":6,"kind":"task","title":"Agent","c":"toolu_1"}""")).call)
+        assertEquals(12, ProcessParse.step(JSONObject("""{"i":8,"kind":"question","title":"Which should I do?","ask":12}""")).ask)
+        // The plan step: one step for the whole list, replaced in place as items are ticked off.
+        val todos = Processes.todos("- [x] Read the mixin\n- [>] Fix the refmap\n- [ ] Run the tests\nnot a todo")
+        assertEquals(listOf("done", "doing", "todo"), todos.map { it.state })
+        assertEquals("Fix the refmap", todos[1].text)
+        assertEquals("1 of 3 done", Processes.todoLabel(todos))
+        assertTrue(Processes.todos(null).isEmpty())
+        assertTrue(Processes.todos("nothing here").isEmpty())
+    }
+
     @Test
     fun mergesStepsByIndex() {
         fun s(i: Int, title: String, output: String? = null) = ProcessStep(i, "command", 0, title, null, null, output, null, false)

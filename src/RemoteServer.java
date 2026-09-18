@@ -50,6 +50,12 @@ final class RemoteServer {
     }
 
     /** A command Pointbridge refuses (answered 200 with ok:false). */
+    /**
+     * What this desktop understands beyond 0.9.9, for phones that talk to both. Only what is actually implemented belongs
+     * here: a phone gates its new screens on these.
+     */
+    static final List<String> CAPS = List.of("stopModes", "limits", "questions");
+
     private static final class Refused extends RuntimeException {
         Refused(String message) { super(message); }
     }
@@ -1240,6 +1246,7 @@ final class RemoteServer {
                 RunnerHost.Ask ask = app.askEnded.get(i);
                 broadcast("ask", new JsonOut().begin().key("id").value(ask.id()).key("state").value(ask.state()).key("from").value(ask.from())
                         .key("fromBubble").value(ask.fromBubble()).key("to").value(ask.to()).key("toBubble").value(ask.toBubble()).key("by").value(ask.by())
+                        .key("kind").value(ask.kind()).key("answer").value(ask.answer() == null ? null : CliAgent.clip(ask.answer(), 300))
                         .key("endedAt").value(ask.endedAt()).end().toString());
             }
         }
@@ -1513,7 +1520,8 @@ final class RemoteServer {
         out.endArray().end();
         out.key("settings").begin().key("theme").value(Palette.current().id()).key("backdrop").value(backdropName(app.backdrop))
                 .key("sounds").value(soundsName(app.sounds)).key("reducedMotion").value(app.reducedMotion)
-                .key("isolateRuns").value(app.isolateRuns).key("discussionRounds").value(app.discussionRounds)
+                .key("isolateRuns").value(app.isolateRuns).key("discussionRounds").value(app.discussionRounds).key("budget").value(app.budgetMode)
+                .key("effortFromDifficulty").value(app.effortFromDifficulty)
                 .key("processView").value(GpuWorkspace.processViewName(app.processView)).end();
 
         // Agent turns running now (their steps come from /v1/chat/process and process events).
@@ -1530,8 +1538,28 @@ final class RemoteServer {
         for (RunnerHost.Ask ask : app.asks.values()) {
             out.begin().key("id").value(ask.id()).key("from").value(ask.from()).key("fromBubble").value(ask.fromBubble()).key("to").value(ask.to())
                     .key("toBubble").value(ask.toBubble()).key("by").value(ask.by()).key("question").value(CliAgent.clip(ask.question(), 300))
-                    .key("state").value(ask.state()).key("startedAt").value(ask.startedAt()).key("process").value(ask.process()).end();
+                    .key("state").value(ask.state()).key("startedAt").value(ask.startedAt()).key("process").value(ask.process())
+                    .key("kind").value(ask.kind()).key("header").value(ask.header()).key("multi").value(ask.multi())
+                    .key("detail").value(ask.detail()).key("deadlineAt").value(ask.deadlineAt())
+                    .key("answer").value(ask.answer() == null ? null : CliAgent.clip(ask.answer(), 300)).key("options").beginArray();
+            for (RunnerHost.Ask.Option option : ask.options())
+                out.begin().key("label").value(option.label()).key("description").value(option.description()).end();
+            out.endArray().end();
         }
+        out.endArray();
+
+        // How much of the plan's windows is used, when a CLI has said (REMOTE.md, Limits). Left out until one has, and a
+        // window the CLI didn't report is left out of the object too: "0% used" is the most reassuring possible wrong answer.
+        if (app.limitFivePct >= 0 || app.limitSevenPct >= 0) {
+            out.key("limits").begin();
+            if (app.limitFivePct >= 0) out.key("fiveHourPct").value(app.limitFivePct);
+            if (app.limitSevenPct >= 0) out.key("sevenDayPct").value(app.limitSevenPct);
+            out.key("resetsAt").value(app.limitResetsAt).end();
+        }
+
+        // What this desktop can do that an older one couldn't, so a phone can tell the versions apart (REMOTE.md, Capabilities).
+        out.key("caps").beginArray();
+        for (String cap : CAPS) out.value(cap);
         out.endArray();
 
         out.key("providers").raw(providers());
@@ -2414,29 +2442,8 @@ final class RemoteServer {
             }, () -> new JsonOut().begin().key("queued").value(queued[0]).key("delivered").value(delivered[0]).end().toString());
         }
         if (path.equals("/v1/capture") || path.equals("/v1/capture/screen")) return capture(path, body);
+        if (path.equals("/v1/run/stop")) return stop(body);
         Action action = switch (path) {
-            case "/v1/run/stop" -> {
-                // Everything, or just one job, one agent's running turn, or what works in one chat. A job, agent or chat is
-                // interrupted by default (the agents keep their conversations); mode "kill" ends it outright, as everything is.
-                String job = optionalText(body, "job", 40), agent = optionalText(body, "agent", 200), key = optionalText(body, "key", 200);
-                String mode = optionalText(body, "mode", 20);
-                if (mode != null && !mode.equals("interrupt") && !mode.equals("kill")) throw new HttpError(400, "mode is interrupt or kill");
-                boolean kill = job == null && agent == null && key == null ? !"interrupt".equals(mode) : "kill".equals(mode);
-                yield () -> {
-                    if (app.execution == null) return null;
-                    if (job != null) {
-                        if (!(kill ? app.execution.stopJob(job) : app.execution.interruptJob(job))) throw new Refused("That job isn't running.");
-                    } else if (agent != null) {
-                        agentOrRefuse(agent);
-                        if (kill) app.execution.stopAgent(agent); else app.execution.interruptAgent(agent);
-                    } else if (key != null) {
-                        if (kill) app.execution.stopChat(key); else app.execution.interruptChat(key);
-                    } else if (app.execution.busy()) {
-                        if (kill) app.execution.stop(); else for (Execution.JobInfo j : app.execution.jobs()) app.execution.interruptJob(j.id());
-                    }
-                    return null;
-                };
-            }
             case "/v1/team/save" -> () -> { app.save(); return null; };
             case "/v1/agent/add" -> {
                 String bubble = optionalText(body, "bubble", 200), name = text(body, "name", 80), provider = provider(body);
@@ -2556,6 +2563,21 @@ final class RemoteServer {
                     return null;
                 };
             }
+            case "/v1/ask/answer" -> {
+                if (!(body.get("id") instanceof Number number)) throw new HttpError(400, "id is a question number");
+                int question = number.intValue();
+                List<String> chosen = new ArrayList<>();
+                if (body.get("option") instanceof String one) chosen.add(one);
+                if (body.get("options") instanceof List<?> many) for (Object o : many) if (o instanceof String s) chosen.add(s);
+                String free = optionalText(body, "text", HelpDesk.ANSWER_MAX);
+                if (chosen.isEmpty() && (free == null || free.isBlank())) throw new HttpError(400, "option, options or text is required");
+                yield () -> {
+                    String refused = app.execution == null ? "There's no open question #" + question + "." : app.execution.answerQuestion(question, chosen, free);
+                    if (refused != null) throw new Refused(refused);
+                    if (app.overlays != null) app.overlays.toast("Answered #" + question + ".", Overlays.OK);
+                    return null;
+                };
+            }
             case "/v1/ask/stop" -> {
                 if (!(body.get("id") instanceof Number number)) throw new HttpError(400, "id is a question number");
                 int question = number.intValue();
@@ -2620,6 +2642,66 @@ final class RemoteServer {
      * data; when null, an id the action returns becomes {"id"}.
      */
     private String act(Action action, String data) { return actThen(action, () -> data); }
+
+    /**
+     * {@code /v1/run/stop}: Stop, everywhere, means the turns end and the conversations are kept — for one job, one agent's
+     * turn, what works in one chat, or everything. Only {@code mode:"kill"} ends the CLIs outright, whatever the shape: an
+     * empty body used to force stop every job, which is exactly the surprise this removes. Answers with what it did.
+     */
+    private String stop(Map<String, Object> body) {
+        String job = optionalText(body, "job", 40), agent = optionalText(body, "agent", 200), key = optionalText(body, "key", 200);
+        String mode = optionalText(body, "mode", 20);
+        if (mode != null && !mode.equals("interrupt") && !mode.equals("kill")) throw new HttpError(400, "mode is interrupt or kill");
+        boolean kill = "kill".equals(mode);
+        return onUi(() -> {
+            int acted = 0;
+            String message;
+            try {
+                if (app.execution == null) {
+                    message = "Nothing is running.";
+                } else if (job != null) {
+                    if (!(kill ? app.execution.stopJob(job) : app.execution.interruptJob(job))) throw new Refused("That job isn't running.");
+                    acted = 1;
+                    message = kill ? "Force stopped the job." : "Interrupted the job — send a message to continue.";
+                } else if (agent != null) {
+                    Team.Agent a = agentOrRefuse(agent);
+                    if (!app.execution.agentTurnRunning(agent)) throw new Refused(a.name() + " isn't running a turn.");
+                    if (kill) app.execution.stopAgent(agent); else app.execution.interruptAgent(agent);
+                    acted = 1;
+                    message = (kill ? "Force stopped " : "Interrupted ") + a.name() + "'s turn.";
+                } else if (key != null) {
+                    String solo = app.execution.agentRunningIn(key);
+                    if (solo != null) {
+                        if (kill) app.execution.stopAgent(solo); else app.execution.interruptAgent(solo);
+                        acted = 1;
+                        Team.Agent a = app.agent(solo);
+                        message = (kill ? "Force stopped " : "Interrupted ") + (a == null ? "the" : a.name() + "'s") + " turn.";
+                    } else if (app.execution.chatBusy(key)) {
+                        if (kill) app.execution.stopChat(key); else app.execution.interruptChat(key);
+                        acted = 1;
+                        message = kill ? "Force stopped the job." : "Interrupted the job — send a message to continue.";
+                    } else {
+                        message = "Nothing is running here.";
+                    }
+                } else {
+                    acted = app.execution.jobs().size();
+                    if (acted == 0) {
+                        message = "Nothing is running.";
+                    } else if (kill) {
+                        app.execution.stop();
+                        message = "Force stopped everything.";
+                    } else {
+                        for (Execution.JobInfo j : app.execution.jobs()) app.execution.interruptJob(j.id());
+                        message = acted == 1 ? "Interrupted the job — send a message to continue."
+                                : "Interrupted " + acted + " jobs — send a message to continue.";
+                    }
+                }
+            } catch (Refused r) {
+                return new JsonOut().begin().key("ok").value(false).key("error").value(r.getMessage()).end().toString();
+            }
+            return new JsonOut().begin().key("ok").value(true).key("message").value(message).key("acted").value(acted).end().toString();
+        });
+    }
 
     /** Like {@link #act(Action, String)}, with the data read on the UI thread after the action ran. */
     private String actThen(Action action, java.util.function.Supplier<String> after) {
@@ -2912,6 +2994,14 @@ final class RemoteServer {
                     int value = v instanceof String name ? GpuWorkspace.processViewValue(name) : -1;
                     if (value < 0) throw new HttpError(400, "processView is collapsed, expanded or hidden");
                     changes.add(() -> app.setProcessView(value));
+                }
+                case "budget" -> {
+                    if (!(v instanceof Boolean b)) throw new HttpError(400, "budget is true or false");
+                    changes.add(() -> app.setBudget(b));
+                }
+                case "effortFromDifficulty" -> {
+                    if (!(v instanceof Boolean b)) throw new HttpError(400, "effortFromDifficulty is true or false");
+                    changes.add(() -> app.setEffortFromDifficulty(b));
                 }
                 case "isolateRuns" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "isolateRuns is true or false");

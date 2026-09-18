@@ -1,3 +1,4 @@
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -272,6 +273,29 @@ final class ChatDemo {
                 app.chat.openProcess(CONSULT, true);
                 return "process-consult";
             }
+            // An agent asking the user, with answers to pick from; then one that wants it in the user's own words.
+            case 16 -> {
+                app.chat.openProcess(CONSULT, false);
+                app.chat.open("agent:ui-dev");
+                app.chat.openProcess(ASKING, true);
+                app.askChanged(userAsk(21, "The old icons folder still has the 2× PNGs. Keep both sets, or replace them with the new SVGs?",
+                        "Overwrite?", List.of("Keep both", "Replace the old ones", "Ask me later")));
+                return "question";
+            }
+            case 17 -> {
+                app.askChanged(answered(userAsk(21, "The old icons folder still has the 2× PNGs. Keep both sets, or replace them with the new SVGs?",
+                        "Overwrite?", List.of("Keep both", "Replace the old ones", "Ask me later")), "Keep both"));
+                app.askChanged(userAsk(22, "What should the settings row height be now that the labels wrap?", null, List.of()));
+                return "question-text";
+            }
+            // Stop: the turn ended, the conversation is kept, and the next message continues it.
+            case 18 -> {
+                app.askChanged(answered(userAsk(22, "What should the settings row height be now that the labels wrap?", null, List.of()), "48 units"));
+                app.chat.openProcess(ASKING, false);
+                app.chat.open("agent:ui");
+                c.post(Conversations.agentKey("ui"), "system", "Interrupted by you. Send a message to continue.", Conversations.Kind.SYSTEM, 0);
+                return "interrupted";
+            }
             default -> {
                 Palette.apply(Palette.THEMES.getFirst());
                 app.chat.openProcess(WORKFLOW, false);
@@ -290,6 +314,20 @@ final class ChatDemo {
                 return null;
             }
         }
+    }
+
+    /** A question an agent is putting to the user, as HelpDesk reports it. */
+    private static RunnerHost.Ask userAsk(int id, String question, String header, List<String> options) {
+        List<RunnerHost.Ask.Option> offered = new ArrayList<>();
+        for (String label : options) offered.add(new RunnerHost.Ask.Option(label, null));
+        long now = System.currentTimeMillis();
+        return new RunnerHost.Ask(id, "ui-dev", "b2", "you", null, null, question, "waiting", now, 0, null,
+                "question", header, offered, false, null, now + 18 * 60_000, null);
+    }
+
+    private static RunnerHost.Ask answered(RunnerHost.Ask ask, String answer) {
+        return new RunnerHost.Ask(ask.id(), ask.from(), ask.fromBubble(), ask.to(), ask.toBubble(), ask.by(), ask.question(), "answered",
+                ask.startedAt(), System.currentTimeMillis(), null, ask.kind(), ask.header(), ask.options(), ask.multi(), ask.detail(), ask.deadlineAt(), answer);
     }
 
     private static void point(GpuWorkspace app, String hitId) {

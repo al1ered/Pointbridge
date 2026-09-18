@@ -13,9 +13,14 @@ data class Agent(
     val routes: Boolean = false,
     /** A sentence the agent editor shows under Effort (such as ultracode with Workflow denied), or null. */
     val warning: String? = null,
+    /** The slash commands this agent's CLI offers, when the PC knows them (Claude Code's initialize handshake). */
+    val commands: List<SlashCommand> = emptyList(),
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking" || status == "Discussing"
 }
+
+/** A slash command an agent's CLI offers (REMOTE.md, /v1/state `team.agents[].commands`). */
+data class SlashCommand(val name: String, val description: String? = null, val argumentHint: String? = null)
 
 /**
  * A team. [parents] are the bubbles that can hand it jobs, primary first; a shared team has several. [talk] lists the
@@ -185,17 +190,41 @@ private fun Bubble.unlinked(other: String): Bubble {
     return copy(parent = ps.firstOrNull() ?: "", parents = ps, talk = talk.filter { it != other })
 }
 
+/** One answer an agent offers the user; [description] is the longer line under the label, usually null. */
+data class AskOption(val label: String, val description: String? = null)
+
 /**
- * An open question between agents (REMOTE.md, Asking for help): [from] asked [to]; [by] answers (another member of
- * [to]'s bubble after a usage-limit hand-off). [state] is `waiting` or `answering`; [process] is the consult turn's id.
+ * An open question (REMOTE.md, Asking for help): [from] asked [to]; [by] answers (another member of [to]'s bubble
+ * after a usage-limit hand-off). [state] is `waiting` or `answering`; [process] is the consult turn's id.
+ *
+ * [kind] is `agent` for a question between agents. Anything else is a question for the user ([to] is `you`): a plain
+ * `question`, a `permission` the CLI wants, or a `plan` to approve. Those carry a short [header], the [options] offered
+ * (none for free text), whether several can be picked ([multi]), the longer [detail] behind “Why?”, [deadlineAt] when
+ * the agent gives up waiting, and [answer] once it has one. Older desktops send none of them, so they read as `agent`.
  */
 data class Ask(
     val id: Int, val from: String, val fromBubble: String, val to: String, val toBubble: String, val by: String,
     val question: String, val state: String, val startedAt: Long, val process: String?,
-)
+    val kind: String = "agent", val header: String? = null, val options: List<AskOption> = emptyList(),
+    val multi: Boolean = false, val detail: String? = null, val deadlineAt: Long = 0, val answer: String? = null,
+) {
+    /** A question one agent asked another: it rides a connection on the canvas and the user never answers it. */
+    val agentAsk: Boolean get() = kind == "agent"
+
+    /** A question for the user that nothing has answered yet. */
+    val open: Boolean get() = !agentAsk && answer == null && (state == "waiting" || state == "answering")
+
+    /** The short line to put in a banner or a notification. */
+    val headline: String get() = header?.takeIf { it.isNotBlank() } ?: question
+}
 
 /** The `ask` event: a question ended as `answered`, `failed` or `stopped`. */
-data class AskEnded(val id: Int, val state: String, val from: String, val fromBubble: String, val to: String, val toBubble: String, val by: String, val endedAt: Long)
+data class AskEnded(
+    val id: Int, val state: String, val from: String, val fromBubble: String, val to: String, val toBubble: String,
+    val by: String, val endedAt: Long, val kind: String = "agent", val answer: String? = null,
+) {
+    val agentAsk: Boolean get() = kind == "agent"
+}
 
 data class Message(
     val seq: Long, val author: String, val authorName: String, val kind: String, val at: Long, val text: String,
@@ -239,6 +268,8 @@ data class Settings(
     val isolateRuns: Boolean, val discussionRounds: Int,
     /** How turns show under messages: collapsed, expanded or hidden. Null from desktops without it. */
     val processView: String? = null,
+    /** Budget mode: every Claude turn runs as sonnet, thinking at most at xhigh. The lever for a tight window. */
+    val budget: Boolean = false,
 )
 
 data class ChangeFile(val code: String, val badge: String, val path: String, val from: String?, val adds: Int, val dels: Int, val binary: Boolean)
@@ -263,9 +294,19 @@ data class Snapshot(
     val terminals: TerminalsState? = null,
     /** Agent turns running now, as running summaries (REMOTE.md, Agent process). */
     val processes: List<ProcessSummary> = emptyList(),
-    /** Open questions between agents, oldest first. Empty from desktops without asking. */
+    /** Open questions between agents and for the user, oldest first. Empty from desktops without asking. */
     val asks: List<Ask> = emptyList(),
+    /** What this PC can do beyond 0.9.9: `stopModes`, `questions`, `steps2`, `limits`. Empty from older desktops. */
+    val caps: Set<String> = emptySet(),
+    /** How much of Claude's usage windows is spent, when the PC reports it. */
+    val limits: Limits? = null,
 )
+
+/** Claude's usage windows as the PC last saw them (REMOTE.md, /v1/state `limits`). */
+data class Limits(val fiveHourPct: Int?, val sevenDayPct: Int?, val resetsAt: Long) {
+    /** What the meter draws: the five-hour window, which is the one that runs out mid-prompt; null when unreported. */
+    val pct: Int? get() = fiveHourPct?.coerceIn(0, 100)
+}
 
 /** Watching and driving the PC's screen (REMOTE.md, Screen). Null from desktops without it. */
 data class ScreenState(
@@ -385,7 +426,7 @@ object Parse {
             settings = Settings(
                 settings.s("theme", "pointbridge-dark"), settings.s("backdrop", "gravity"), settings.s("sounds", "normal"),
                 settings.optBoolean("reducedMotion"), settings.optBoolean("isolateRuns", true), settings.optInt("discussionRounds", 1),
-                settings.str("processView"),
+                settings.str("processView"), settings.optBoolean("budget"),
             ),
             team = Team(
                 team.s("rootId"), team.optBoolean("unsaved"),
@@ -408,6 +449,15 @@ object Parse {
             terminals = o.optJSONObject("terminals")?.let(TermParse::terminals),
             processes = ProcessParse.running(o.optJSONArray("processes")),
             asks = o.optJSONArray("asks").objects(::ask),
+            caps = o.optJSONArray("caps")?.let { a -> (0 until a.length()).mapNotNullTo(LinkedHashSet()) { a.optString(it).takeIf { c -> c.isNotBlank() } } }.orEmpty(),
+            // Either percentage may be absent on its own: the PC leaves out a window no CLI has reported.
+            limits = o.optJSONObject("limits")?.let {
+                Limits(
+                    if (it.has("fiveHourPct")) it.optInt("fiveHourPct") else null,
+                    if (it.has("sevenDayPct")) it.optInt("sevenDayPct") else null,
+                    it.optLong("resetsAt"),
+                )
+            },
         )
     }
 
@@ -429,10 +479,27 @@ object Parse {
     fun ask(o: JSONObject) = Ask(
         o.optInt("id"), o.s("from"), o.s("fromBubble"), o.s("to"), o.s("toBubble"), o.s("by", o.s("to")),
         o.s("question"), o.s("state", "waiting"), o.optLong("startedAt"), o.str("process"),
+        o.s("kind", "agent").ifBlank { "agent" }, o.str("header")?.takeIf { it.isNotBlank() }, askOptions(o.optJSONArray("options")),
+        o.optBoolean("multi"), o.str("detail")?.takeIf { it.isNotBlank() }, o.optLong("deadlineAt"),
+        o.str("answer")?.takeIf { it.isNotBlank() },
     )
+
+    /** `options`: objects with a label and an optional description; a desktop that sends bare strings also reads. */
+    fun askOptions(a: JSONArray?): List<AskOption> {
+        if (a == null) return emptyList()
+        val out = ArrayList<AskOption>(a.length())
+        for (i in 0 until a.length()) {
+            val o = a.optJSONObject(i)
+            val label = (if (o != null) o.s("label") else a.optString(i)).trim()
+            if (label.isEmpty()) continue
+            out += AskOption(label, o?.str("description")?.takeIf { it.isNotBlank() })
+        }
+        return out
+    }
 
     fun askEnded(o: JSONObject) = AskEnded(
         o.optInt("id"), o.s("state"), o.s("from"), o.s("fromBubble"), o.s("to"), o.s("toBubble"), o.s("by", o.s("to")), o.optLong("endedAt"),
+        o.s("kind", "agent").ifBlank { "agent" }, o.str("answer")?.takeIf { it.isNotBlank() },
     )
 
     fun build(o: JSONObject) = BuildState(
@@ -455,6 +522,8 @@ object Parse {
         o.s("id"), o.s("name"), o.s("provider"), o.s("model"), o.s("role"), o.s("parent"), o.s("icon", o.s("provider")),
         o.f("x"), o.f("y"), o.str("status"), o.str("doing"), o.s("effort"), o.s("args"), o.optBoolean("routes"),
         o.str("warning")?.takeIf { it.isNotBlank() },
+        o.optJSONArray("commands").objects { SlashCommand(it.s("name"), it.str("description")?.takeIf { d -> d.isNotBlank() }, it.str("argumentHint")?.takeIf { h -> h.isNotBlank() }) }
+            .filter { it.name.isNotBlank() },
     )
 
     fun bubble(o: JSONObject): Bubble {

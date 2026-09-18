@@ -21,9 +21,25 @@ import java.util.function.IntConsumer;
  * Unix sockets), needs no MCP, and never touches Pointbridge's data folder or API.
  */
 final class HelpDesk {
-    static int PER_TURN = 6, OPEN_PER_TURN = 2, PER_JOB = 20, MAX_CONSULTS = 3;
+    static int PER_TURN = 6, OPEN_PER_TURN = 2, PER_JOB = 20, MAX_CONSULTS = 2;
+    /**
+     * Questions a turn may put to the user, counted apart from the ones it puts to teammates. One: a person answers one
+     * question at a time, and a single open question per chat is what both the desktop card and the composer can show
+     * without ambiguity about which one an answer belongs to.
+     */
+    static int USER_PER_TURN = 1;
     static long pendingMillis = 85_000, consultMillis = 10 * 60_000;
+    /** How long a question waits for the user. Long: they may be away from the PC, and the phone is the point. */
+    static long userAskMillis = 30 * 60_000;
     static final int QUESTION_MAX = 4000, ANSWER_MAX = 4000;
+    /** The reserved target that means the person at the keyboard (or on the phone), not a teammate. */
+    static final String USER = "you";
+    /** Bounds on what an agent may offer: enough to choose from, few enough to read on a phone. */
+    static final int OPTIONS_MIN = 2, OPTIONS_MAX = 6, OPTION_MAX = 60, HEADER_MAX = 24;
+    /** What an unanswered question tells the agent. Built from {@link #userAskMillis}, so it can't drift from the deadline. */
+    static String noAnswer() {
+        return "No answer from the user in " + Math.max(1, userAskMillis / 60_000) + " minutes — use your best judgement and say what you assumed.";
+    }
 
     private static final SecureRandom RANDOM = new SecureRandom();
     /** The channel folder for this launch (tests may point it elsewhere before anything runs). */
@@ -44,7 +60,12 @@ final class HelpDesk {
     record Reply(int code, String text) {}
 
     /** What the script asked: op is ask, list or wait; {@code pid} is the script's process (0 when unknown). */
-    record Request(String op, String to, String question, Integer number, long pid) {}
+    record Request(String op, String to, String question, Integer number, long pid, String options, String header) {
+        Request(String op, String to, String question, Integer number, long pid) { this(op, to, question, number, pid, null, null); }
+
+        /** The question is for the user, not for a teammate. */
+        boolean forUser() { return to != null && to.strip().equalsIgnoreCase(USER); }
+    }
 
     /** A shell step recognised as the ask tool, for the process view. */
     record Label(String title, String doing) {}
@@ -56,7 +77,7 @@ final class HelpDesk {
         final String process, threadKey;
         final TeamRunner.Gate.Lease lease;
         final AgentBackend.Cancel cancel;
-        int asked;
+        int asked, askedUser;
         final List<Question> questions = new ArrayList<>();
         volatile boolean closed;
 
@@ -87,6 +108,15 @@ final class HelpDesk {
         volatile String answer, why, process;
         volatile boolean byUser, handedOff, inLane;
         volatile long answeringSince, endedAt;
+        /** "agent" (a teammate answers) or "question" (the user does); the rest are only set for the user's. */
+        volatile String kind = "agent", header;
+        volatile List<String> options = List.of();
+        volatile boolean multi;
+        volatile long deadlineAt;
+        /** How many asks are parked on this question right now: an answer that arrives with none is announced instead. */
+        final java.util.concurrent.atomic.AtomicInteger waiting = new java.util.concurrent.atomic.AtomicInteger();
+
+        boolean forUser() { return !"agent".equals(kind); }
 
         Question(int number, Askable asker, Team.Agent to, RunnerHost.Bubble fromBubble, RunnerHost.Bubble toBubble, String text) {
             this.number = number;
@@ -195,32 +225,47 @@ final class HelpDesk {
                 #!/bin/sh
                 # Pointbridge: ask a teammate in a connected bubble for help. Written for NAME; Pointbridge rewrites it.
                 CH=CHANNEL
-                usage() { echo "usage: $0 <teammate> \\"<question>\\"   |   $0 <teammate> - <<'EOF' … EOF   |   $0 --list   |   $0 --wait <number>" >&2; exit 64; }
+                usage() { echo "usage: $0 <teammate|you> \\"<question>\\" [--options \\"A|B|C\\"] [--header \\"short label\\"]   |   $0 <teammate|you> - <<'EOF' … EOF   |   $0 --list   |   $0 --wait <number>" >&2; exit 64; }
                 [ -d "$CH" ] || { echo "pointbridge-ask: Pointbridge isn't running (no channel $CH)." >&2; exit 69; }
                 id="$(date +%s)-$$-$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')"
+                # A teammate answers in a minute or two; the person may be away from the PC, so their questions wait longer.
+                # Both numbers come from Pointbridge, so the script never gives up while the desk is still waiting.
+                wait_max=TEAMWAIT
                 tmp="$CH/req.$id.tmp"
                 case "$1" in ""|-h|--help) usage ;; esac
                 mkdir "$tmp" 2>/dev/null || { echo "pointbridge-ask: can't write to $CH (a read-only sandbox?)" >&2; exit 73; }
                 printf %s "$$" > "$tmp/pid"
                 case "$1" in
                   --list) printf list > "$tmp/op" ;;
-                  --wait) [ -n "$2" ] || { rm -rf "$tmp"; usage; }; printf wait > "$tmp/op"; printf %s "$2" > "$tmp/number" ;;
+                  --wait) [ -n "$2" ] || { rm -rf "$tmp"; usage; }; printf wait > "$tmp/op"; printf %s "$2" > "$tmp/number"; wait_max=USERWAIT ;;
                   -*) rm -rf "$tmp"; usage ;;
                   *) printf ask > "$tmp/op"; printf %s "$1" > "$tmp/to"
-                     if [ "$2" = "-" ]; then cat > "$tmp/question"
-                     elif [ $# -ge 2 ]; then shift; printf %s "$*" > "$tmp/question"
+                     case "$1" in [yY][oO][uU]) wait_max=USERWAIT ;; esac
+                     shift; q=""; from_stdin=0
+                     while [ $# -gt 0 ]; do
+                       case "$1" in
+                         --options) [ $# -ge 2 ] || { rm -rf "$tmp"; usage; }; printf %s "$2" > "$tmp/options"; shift 2 ;;
+                         --header) [ $# -ge 2 ] || { rm -rf "$tmp"; usage; }; printf %s "$2" > "$tmp/header"; shift 2 ;;
+                         -) from_stdin=1; shift ;;
+                         *) q="${q:+$q }$1"; shift ;;
+                       esac
+                     done
+                     if [ $from_stdin -eq 1 ]; then cat > "$tmp/question"
+                     elif [ -n "$q" ]; then printf %s "$q" > "$tmp/question"
                      else rm -rf "$tmp"; usage; fi ;;
                 esac
                 mv "$tmp" "$CH/req.$id" || exit 73
                 i=0
-                while [ $i -lt 200 ]; do
+                while [ $i -lt "$wait_max" ]; do
                   if [ -f "$CH/ans.$id" ]; then code=$(head -n 1 "$CH/ans.$id"); tail -n +2 "$CH/ans.$id"; rm -f "$CH/ans.$id"; exit "${code:-0}"; fi
                   sleep 0.5; i=$((i+1))
                 done
                 n=$(cat "$CH/ack.$id" 2>/dev/null)
-                echo "No reply from Pointbridge yet${n:+ for #$n}. ${n:+Run: $0 --wait $n to keep waiting, or }carry on without it."
+                echo "Nobody answered${n:+ #$n} yet. ${n:+Run: $0 --wait $n to keep waiting, or }carry on and say what you assumed."
                 exit 75
-                """.replace("NAME", name.replaceAll("[\\r\\n]", " ")).replace("CHANNEL", quote(channel.toString()));
+                """.replace("NAME", name.replaceAll("[\\r\\n]", " ")).replace("CHANNEL", quote(channel.toString()))
+                .replace("TEAMWAIT", String.valueOf(Math.max(4, pendingMillis / 500 + 30)))
+                .replace("USERWAIT", String.valueOf(Math.max(4, userAskMillis / 500 + 30)));
     }
 
     /** The permission rule pre-approving an agent's ask script for CLIs with an allow list (Claude Code, Qwen Code); null otherwise. */
@@ -299,7 +344,7 @@ final class HelpDesk {
 
     /** Whether an agent is answering a question (or has one waiting for it): it counts as busy. */
     boolean answering(String agentId) {
-        for (Question q : questions.values()) if (!q.ended() && q.by.id().equals(agentId)) return true;
+        for (Question q : questions.values()) if (!q.ended() && q.by != null && q.by.id().equals(agentId)) return true;
         return false;
     }
 
@@ -325,12 +370,14 @@ final class HelpDesk {
         if (q.ended()) return;
         q.why = why;
         q.byUser = byUser;
+        // Nobody is running a turn for a user's question: stopping it means "nobody answered", delivered now.
+        if (q.forUser()) { noAnswer(q); return; }
         q.cancel.cancel();
     }
 
     /** Stops the consults an agent is answering (its turn was stopped or interrupted: consults are throwaway). */
     void stopConsults(String helperId) {
-        for (Question q : List.copyOf(questions.values())) if (!q.ended() && q.by.id().equals(helperId)) stop(q, null, true);
+        for (Question q : List.copyOf(questions.values())) if (!q.ended() && q.by != null && q.by.id().equals(helperId)) stop(q, null, true);
     }
 
     /** Stops the questions a job's turns asked (the job was stopped or interrupted). */
@@ -432,6 +479,8 @@ final class HelpDesk {
         String text = r.question() == null ? "" : r.question().strip();
         if (text.isEmpty()) return new Reply(2, "The question is empty.");
         if (text.length() > QUESTION_MAX) return new Reply(2, "The question is too long (" + text.length() + " characters, max " + QUESTION_MAX + "). Shorten it or name the files to read.");
+        // A question for the person, not a teammate: no connection to check and no bubble to be in.
+        if (r.forUser()) return askUser(a, r, text, ack);
         RunnerHost.Snapshot live = live(a);
         List<Team.Agent> partners = partners(live, agentId);
         List<Team.Agent> matches = resolve(live, r.to());
@@ -483,7 +532,110 @@ final class HelpDesk {
         host.activity(agentId, "ask", "Asked " + helper.name() + ": " + RunnerPrompts.headline(text, 120), null);
         Question started = q;
         Thread.ofVirtual().name("pointbridge-consult-" + q.number).start(() -> consult(started, live));
-        return await(q, r.pid());
+        return await(q, r.pid(), pendingMillis);
+    }
+
+    /**
+     * A question put to the person: it needs no connection and no teammate, it waits far longer than a consult, and when
+     * nobody answers it the turn is told to carry on rather than failed — a sleeping user must never cost a job.
+     */
+    private Reply askUser(Askable a, Request r, String text, IntConsumer ack) {
+        List<String> options = new ArrayList<>();
+        String raw = r.options() == null ? "" : r.options().strip();
+        if (!raw.isEmpty()) {
+            for (String part : raw.split("\\|")) {
+                String label = part.strip();
+                if (label.isEmpty()) continue;
+                if (label.length() > OPTION_MAX) return new Reply(2, "An option is too long (max " + OPTION_MAX + " characters): " + RunnerPrompts.oneLine(label, 80));
+                if (!options.contains(label)) options.add(label);
+            }
+            if (options.size() < OPTIONS_MIN || options.size() > OPTIONS_MAX)
+                return new Reply(2, "Offer between " + OPTIONS_MIN + " and " + OPTIONS_MAX + " different options separated by |, or leave --options out for a free-text answer.");
+        }
+        String header = r.header() == null ? null : RunnerPrompts.oneLine(r.header().strip(), HEADER_MAX);
+        if (header != null && header.isBlank()) header = null;
+        Question q;
+        synchronized (this) {
+            if (a.askedUser >= USER_PER_TURN) return new Reply(2, USER_PER_TURN == 1
+                    ? "You've already asked the user a question in this turn, which is the limit. Decide the rest yourself and say what you assumed."
+                    : "You've asked the user " + USER_PER_TURN + " questions in this turn, the limit. Decide the rest yourself and say what you assumed.");
+            a.askedUser++;
+            q = new Question(NUMBERS.incrementAndGet(), a, null, live(a).groupOf(a.agent.id()), null, text);
+            q.kind = "question";
+            q.header = header;
+            q.options = List.copyOf(options);
+            q.deadlineAt = System.currentTimeMillis() + userAskMillis;
+            a.questions.add(q);
+            questions.put(q.number, q);
+        }
+        if (ack != null) ack.accept(q.number);
+        changed(q);
+        host.activity(a.agent.id(), "ask", "Asked you: " + RunnerPrompts.headline(text, 120), null);
+        Question asked = q;
+        Thread.ofVirtual().name("pointbridge-ask-user-" + q.number).start(() -> {
+            try {
+                Thread.sleep(Math.max(100, userAskMillis));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            noAnswer(asked);
+        });
+        // A little longer than the deadline, so the script hears "carry on" rather than "still waiting".
+        return await(q, r.pid(), userAskMillis + 1_500);
+    }
+
+    /** Nobody answered in time (or the question was stopped): the turn carries on, told so plainly. */
+    private void noAnswer(Question q) {
+        synchronized (this) {
+            if (q.ended() || !q.forUser()) return;
+            q.answer = noAnswer();
+            q.endedAt = System.currentTimeMillis();
+            q.state = State.ANSWERED;
+            questions.remove(q.number, q);
+        }
+        q.done.countDown();
+        changed(q);
+    }
+
+    /**
+     * The user's answer to an open question: the chosen labels, or free text when none were offered. Returns null when it
+     * was taken, else why it wasn't.
+     */
+    synchronized String answer(int number, List<String> labels, String free) {
+        Question q = questions.get(number);
+        if (q == null || q.ended() || !q.forUser()) return "There's no open question #" + number + ".";
+        String answer;
+        if (!q.options.isEmpty()) {
+            List<String> chosen = new ArrayList<>();
+            for (String label : labels == null ? List.<String>of() : labels) {
+                String match = q.options.stream().filter(o -> o.equalsIgnoreCase(label.strip())).findFirst().orElse(null);
+                if (match == null) return "“" + RunnerPrompts.oneLine(label, 60) + "” isn't one of the options: " + String.join(", ", q.options) + ".";
+                if (!chosen.contains(match)) chosen.add(match);
+            }
+            if (chosen.isEmpty()) return "Choose one of: " + String.join(", ", q.options) + ".";
+            if (chosen.size() > 1 && !q.multi) return "That question takes one answer.";
+            answer = String.join(", ", chosen);
+        } else {
+            answer = free == null ? "" : free.strip();
+            if (answer.isEmpty()) return "The answer is empty.";
+            if (answer.length() > ANSWER_MAX) answer = answer.substring(0, ANSWER_MAX);
+        }
+        boolean late = q.waiting.get() == 0;
+        q.answer = answer;
+        q.byUser = true;
+        q.endedAt = System.currentTimeMillis();
+        q.state = State.ANSWERED;
+        q.done.countDown();
+        questions.remove(q.number, q);
+        changed(q);
+        host.activity(q.asker.agent.id(), "ask", "You answered #" + q.number + ": " + RunnerPrompts.headline(answer, 100), null);
+        // Nothing was parked on the question any more — its turn had already moved on — so the answer would otherwise
+        // vanish while the desktop said it landed. Say plainly where it went.
+        if (late) host.message(q.asker.threadKey, "system", "You answered #" + q.number + " after "
+                + q.asker.agent.name() + " had moved on, so it didn't hear it: " + RunnerPrompts.oneLine(answer, 300),
+                Conversations.Kind.SYSTEM);
+        return null;
     }
 
     private Reply waitFor(String agentId, Request r, IntConsumer ack) {
@@ -494,19 +646,20 @@ final class HelpDesk {
         if (q == null) return new Reply(2, "There's no question #" + (r.number() == null ? "?" : r.number()) + " waiting for you.");
         if (ack != null) ack.accept(q.number);
         if (q.ended()) return reply(q);
-        return await(q, r.pid());
+        return await(q, r.pid(), q.forUser() ? userAskMillis : pendingMillis);
     }
 
     /** Waits for a question with the asker's process slots lent; see the class comment. */
-    private Reply await(Question q, long pid) {
+    private Reply await(Question q, long pid, long waitMillis) {
         Askable a = q.asker;
         // The script's pid, when it really is the script: in a sandbox with its own pid namespace (Codex) the number it
         // wrote names some other host process, which started long before the request.
         ProcessHandle script = pid <= 0 ? null : ProcessHandle.of(pid)
                 .filter(h -> h.info().startInstant().map(t -> t.isAfter(java.time.Instant.now().minusSeconds(120))).orElse(false)).orElse(null);
         boolean gone = false;
+        q.waiting.incrementAndGet();
         a.lease.lend();
-        long until = System.currentTimeMillis() + pendingMillis;
+        long until = System.currentTimeMillis() + waitMillis;
         try {
             while (!q.done.await(100, TimeUnit.MILLISECONDS)) {
                 if (System.currentTimeMillis() > until || a.closed) break;
@@ -514,6 +667,8 @@ final class HelpDesk {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            q.waiting.decrementAndGet();
         }
         try {
             a.lease.reclaim(a.cancel);
@@ -526,6 +681,10 @@ final class HelpDesk {
     }
 
     private Reply reply(Question q) {
+        // A question put to the user never fails a turn: whatever happened to it, the agent is told to carry on.
+        if (q.forUser() && q.state != State.WAITING) return new Reply(0, q.answer == null ? noAnswer() : userAnswer(q));
+        if (q.forUser()) return new Reply(3, "#" + q.number + " is still with you. Run: " + scriptPath(q.asker.agent.id()) + " --wait " + q.number
+                + " to keep waiting, or carry on and say what you assumed.");
         return switch (q.state) {
             case ANSWERED -> answered(q);
             case FAILED -> new Reply(2, q.by.name() + " couldn't answer #" + q.number + ": " + q.why);
@@ -537,6 +696,11 @@ final class HelpDesk {
                         + " to keep waiting, or carry on and check later.");
             }
         };
+    }
+
+    private String userAnswer(Question q) {
+        if (q.answer != null && q.answer.startsWith("No answer from the user in ")) return q.answer;
+        return "The user answered #" + q.number + ", after " + AgentProcess.duration(Math.max(0, (q.endedAt - q.startedAt) / 1000)) + ":\n" + q.answer;
     }
 
     private Reply answered(Question q) {
@@ -552,7 +716,13 @@ final class HelpDesk {
 
     private RunnerHost.Ask ask(Question q) {
         String state = q.state.name().toLowerCase(Locale.ROOT);
-        return new RunnerHost.Ask(q.number, q.asker.agent.id(), q.fromBubble == null ? "" : q.fromBubble.id(), q.to.id(), q.toBubble == null ? "" : q.toBubble.id(),
+        List<RunnerHost.Ask.Option> options = new ArrayList<>();
+        for (String label : q.options) options.add(new RunnerHost.Ask.Option(label, null));
+        String from = q.asker.agent.id(), fromBubble = q.fromBubble == null ? "" : q.fromBubble.id();
+        if (q.forUser())
+            return new RunnerHost.Ask(q.number, from, fromBubble, USER, null, null, q.text, state, q.startedAt, q.endedAt, null,
+                    q.kind, q.header, options, q.multi, null, q.deadlineAt, q.answer);
+        return new RunnerHost.Ask(q.number, from, fromBubble, q.to.id(), q.toBubble == null ? "" : q.toBubble.id(),
                 q.by.id(), q.text, state, q.startedAt, q.endedAt, q.state == State.ANSWERING ? q.process : null);
     }
 
@@ -599,7 +769,8 @@ final class HelpDesk {
                     Path dir = a.job.dir == null ? a.job.team.project() : a.job.dir;
                     RunnerPrompts.Context context = new RunnerPrompts.Context(live, dir, a.job.isolated, a.job.request);
                     String prompt = RunnerPrompts.consult(context, live, by, a.agent, a.job.request, lastReply.apply(by.id()), q.text);
-                    turn = new AgentBackend.Turn(by, AgentBackend.Purpose.CONSULT, RunnerPrompts.system(by), prompt, dir, false, TeamRunner.readDir(a.job), List.of(), null);
+                    turn = TeamRunner.budgeted(new AgentBackend.Turn(by, AgentBackend.Purpose.CONSULT, RunnerPrompts.system(by), prompt, dir, false,
+                            TeamRunner.readDir(a.job), List.of(), null), host.budget());
                     String reply = backend.run(turn, listener(by, process), q.cancel);
                     if (reply == null || reply.isBlank()) { why = "returned an empty reply"; state = State.FAILED; }
                     else { answer = reply.strip(); state = State.ANSWERED; }
@@ -764,11 +935,12 @@ final class HelpDesk {
 
     private static Request read(Path req) {
         String op = text(req.resolve("op"), 16), to = text(req.resolve("to"), 400), question = text(req.resolve("question"), 100_000), number = text(req.resolve("number"), 20), pid = text(req.resolve("pid"), 20);
+        String options = text(req.resolve("options"), 500), header = text(req.resolve("header"), 100);
         Integer n = null;
         long p = 0;
         try { if (number != null) n = Integer.parseInt(number.strip().replaceFirst("^#", "")); } catch (NumberFormatException ignored) { n = -1; }
         try { if (pid != null) p = Long.parseLong(pid.strip()); } catch (NumberFormatException ignored) { }
-        return new Request(op == null ? "" : op.strip(), to, question, n, p);
+        return new Request(op == null ? "" : op.strip(), to, question, n, p, options, header);
     }
 
     private static String text(Path file, int max) {

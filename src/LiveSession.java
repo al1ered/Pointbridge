@@ -80,7 +80,7 @@ abstract class LiveSession {
             volatile String turnId;
             String lastMessage, status;
             final StringBuilder errors = new StringBuilder();
-            boolean finished, interrupting;
+            boolean finished, interrupting, sessionReported;
             long interruptAt;
 
             Current(java.nio.file.Path dir, AgentBackend.Listener listener) {
@@ -361,6 +361,8 @@ abstract class LiveSession {
                     if (threadId == null) throw new IOException("Codex's app server opened no thread");
                     sessionId = threadId;
                 }
+                // Reported now, not at the end: a force stop or a crash then still leaves the chat on this conversation.
+                if (!c.sessionReported) { c.sessionReported = true; listener.session(threadId); }
                 List<Object> items = new ArrayList<>();
                 Map<String, Object> text = new LinkedHashMap<>();
                 text.put("type", "text");
@@ -406,7 +408,7 @@ abstract class LiveSession {
                 throw new IOException("Timed out after " + CliAgent.TIMEOUT_SECONDS / 60 + " minutes.");
             }
             if (cancel.cancelled()) throw new AgentBackend.Stopped();
-            if (threadId != null) listener.session(threadId);
+            if (threadId != null && !c.sessionReported) listener.session(threadId);
             if (c.interrupting || "interrupted".equals(c.status)) throw new AgentBackend.Interrupted();
             if ("completed".equals(c.status) && c.lastMessage != null && !c.lastMessage.isBlank()) return c.lastMessage.strip();
             String detail = String.join("\n", c.errors.toString(), stderr.text()).strip();
@@ -499,8 +501,12 @@ abstract class LiveSession {
     static final class Claude extends LiveSession {
         /** How long a turn that ended with a message still unread waits for the turn Claude starts for it. */
         static long lateMessageMillis = 5_000;
-        /** How long an interrupt may take before the process is killed (the session stays resumable). */
+        /** How long an interrupt may take before the process is stopped (the session stays resumable). */
         static long interruptMillis = 6_000;
+        /** The same, for a turn with a workflow running: it has more to wind down. */
+        static long interruptWorkflowMillis = 12_000;
+        /** How long after an interrupt a quiet model ends the turn, even when the task list is stale. */
+        static long interruptSettleMillis = 2_500;
         /** How long a turn waits for the turn Claude Code starts by itself after a workflow completed or failed. */
         static long noticeMillis = 10_000;
         /** The runaway guard for one turn's output (tests lower it); workflow progress lines don't count. */
@@ -510,6 +516,8 @@ abstract class LiveSession {
         private final Writer stdin;
         private final CliAgent.Tail stderr = new CliAgent.Tail(CliAgent.STDERR_TAIL);
         private final Object lock = new Object();
+        /** Guards a whole line on stdin; separate from {@link #lock} so the reader thread never waits on a turn. */
+        private final Object writeLock = new Object();
         private final AtomicInteger requests = new AtomicInteger();
         /** The turn in progress, or null. Guarded by {@link #lock}. */
         private Current current;
@@ -600,8 +608,14 @@ abstract class LiveSession {
             }
             Current c;
             synchronized (lock) { c = current; }
+            // Claude Code asking us something (a permission, a question). Unanswered, the CLI waits for ever and the turn hangs,
+            // so every request gets an answer here even when nothing is listening; see answerControl.
+            if ("control_request".equals(type)) { answerControl(event, c); return; }
             // Between turns nobody listens: a turn stays open while its workflows run, so nothing arrives then.
             if (c == null) return;
+            // The session is reported the moment Claude Code says it, by the stream below (CliAgent.Stream.session): whatever
+            // ends the turn after that — an interrupt, a force stop, the output cap, a crash — the chat is left pointing at the
+            // conversation that actually ran.
             // A workflow's progress repeats its whole state several times a second: it counts toward neither the cap nor the
             // raw output, which gets a short line about it now and then instead.
             boolean progress = "task_progress".equals(subtype);
@@ -718,11 +732,19 @@ abstract class LiveSession {
             }
         }
 
+        /**
+         * One JSON line, written whole. BufferedWriter synchronises each call but not the sequence, and answerControl writes
+         * from the reader thread while turn/deliver/interrupt write under {@code lock} — interleaved halves would be
+         * unparseable and end the session. A monitor of its own, so answering a control request never waits on a turn.
+         */
         private boolean write(Map<String, Object> message) {
             try {
-                stdin.write(Json.write(message));
-                stdin.write('\n');
-                stdin.flush();
+                String line = Json.write(message);
+                synchronized (writeLock) {
+                    stdin.write(line);
+                    stdin.write('\n');
+                    stdin.flush();
+                }
                 return true;
             } catch (IOException e) {
                 return false;
@@ -772,7 +794,11 @@ abstract class LiveSession {
                                 && c.tasks.isEmpty() && !c.pendingNotice && !c.justEmptied && c.settledAt == 0) c.finished = true;
                         // A workflow's follow-up turn that never comes ends the turn with what it has.
                         if (c.settledAt > 0 && now - c.settledAt > noticeMillis) c.finished = true;
-                        if (c.interruptAt > 0 && now - c.interruptAt > interruptMillis) { c.interruptAt = 0; CliAgent.terminate(process); }
+                        // The model has gone quiet after an interrupt: the turn is over, whatever the task list still says.
+                        // The process is closed cleanly afterwards (owes), not killed, so the session stays resumable.
+                        if (c.interrupting && !c.modelBusy && c.interruptAt > 0 && now - c.interruptAt > interruptSettleMillis) c.finished = true;
+                        long fuse = c.tasks.isEmpty() ? interruptMillis : interruptWorkflowMillis;
+                        if (c.interruptAt > 0 && now - c.interruptAt > fuse) { c.interruptAt = 0; CliAgent.stopGently(process, 2_000); }
                     }
                     // Anything still running (or a follow-up turn still to come) would answer into the next turn: say so, so
                     // this process is closed rather than reused, which also stops an abandoned workflow burning tokens.
@@ -791,7 +817,8 @@ abstract class LiveSession {
                 throw new IOException("Timed out after " + CliAgent.TIMEOUT_SECONDS / 60 + " minutes.");
             }
             if (cancel.cancelled()) throw new AgentBackend.Stopped();
-            if (sessionId != null) listener.session(sessionId);
+            // Only for a turn that never saw an init of its own: the stream has reported anything it did see.
+            if (sessionId != null && !c.stream.reported) listener.session(sessionId);
             if (c.interrupting) throw new AgentBackend.Interrupted();
             if (c.overflow) throw new IOException("Output exceeded " + outputCap / 1_000_000 + " MB; the turn was stopped.");
             // The answers given once nothing ran any more; a turn that never settled keeps its last answer.
@@ -809,6 +836,47 @@ abstract class LiveSession {
                 return c.stream.finish(process.isAlive() ? 0 : process.exitValue(), stderr.text(), null);
             }
             return c.stream.finish(0, stderr.text(), null);
+        }
+
+        /**
+         * Answers a control request from Claude Code. Unanswered, the CLI waits for ever and the turn hangs, so every request
+         * is answered — but only with something true. {@code can_use_tool} is denied with a reason the model can act on
+         * (Pointbridge has no way to put the question to the user from here yet, and a visible "no" beats a hang);
+         * {@code elicitation} is cancelled, which is that protocol's own "we can't show this"; anything else gets the
+         * protocol's error response rather than a success with an empty body, which would claim a request was honoured when
+         * nothing happened. Unknown requests also show up as a step, so a new one from a future CLI is visible, not swallowed.
+         */
+        private void answerControl(Map<String, Object> event, Current c) {
+            String id = Json.str(event, "request_id");
+            if (id == null) return;
+            String subtype = Json.strOr(event, "", "request", "subtype");
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("request_id", id);
+            if ("can_use_tool".equals(subtype)) {
+                String tool = Json.strOr(event, "a tool", "request", "tool_name");
+                Map<String, Object> answer = new LinkedHashMap<>();
+                answer.put("behavior", "deny");
+                answer.put("message", "Pointbridge can't ask the user from here; assume no and carry on.");
+                answer.put("interrupt", false);
+                response.put("subtype", "success");
+                response.put("response", answer);
+                if (c != null) c.listener.step("error", "Denied: " + tool + " (Pointbridge can't ask you from here)", null, null, null);
+            } else if ("elicitation".equals(subtype)) {
+                Map<String, Object> answer = new LinkedHashMap<>();
+                answer.put("action", "cancel");
+                response.put("subtype", "success");
+                response.put("response", answer);
+                if (c != null) c.listener.step("warn", "Claude Code asked for input Pointbridge can't show; cancelled", null, null, null);
+            } else {
+                String what = subtype.isEmpty() ? "that request" : subtype;
+                response.put("subtype", "error");
+                response.put("error", "Pointbridge can't handle control request " + what + ".");
+                if (c != null) c.listener.step("warn", "Claude Code asked for " + what + "; Pointbridge can't answer it", null, null, null);
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("type", "control_response");
+            out.put("response", response);
+            write(out);
         }
 
         @Override
@@ -832,6 +900,18 @@ abstract class LiveSession {
                 if (c.interrupting) return true;
                 c.interrupting = true;
                 c.interruptAt = System.currentTimeMillis();
+                // Best effort, never waited on: a workflow that takes it winds down instead of being killed with the process.
+                // Correctness doesn't depend on it — the settle below and the fuse still end the turn.
+                for (String task : c.tasks.keySet()) {
+                    Map<String, Object> stop = new LinkedHashMap<>();
+                    stop.put("subtype", "stop_task");
+                    stop.put("task_id", task);
+                    Map<String, Object> ask = new LinkedHashMap<>();
+                    ask.put("type", "control_request");
+                    ask.put("request_id", "pointbridge-" + requests.incrementAndGet());
+                    ask.put("request", stop);
+                    write(ask);
+                }
                 Map<String, Object> request = new LinkedHashMap<>();
                 request.put("subtype", "interrupt");
                 Map<String, Object> control = new LinkedHashMap<>();

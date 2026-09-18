@@ -24,6 +24,14 @@ final class CliAgent implements AgentBackend {
      */
     static final long OUTPUT_CAP = 256_000_000;
     static final int STDERR_TAIL = 4096;
+    /** How long a CLI that can't be interrupted in place has to wind down before it is killed (tests lower it). */
+    static long interruptGraceMillis = 2_500;
+    /** Turns that started fresh because their session couldn't be continued (tests). */
+    static final java.util.concurrent.atomic.AtomicInteger resumeRetries = new java.util.concurrent.atomic.AtomicInteger();
+    /** What a CLI says when the session it was told to continue is gone. */
+    static final Pattern LOST_SESSION = Pattern.compile(
+            "no conversation found|session not found|unknown session|could not resume|no such session",
+            Pattern.CASE_INSENSITIVE);
 
     private static final Pattern LIMIT = Pattern.compile(
             "usage limit|rate[ _-]?limit|quota|\\b429\\b|session limit|try again later|too many requests|limit reached|hit your limit|reached your limit|out of credits|credit balance is too low|resets? at",
@@ -91,7 +99,11 @@ final class CliAgent implements AgentBackend {
 
     // ── Command lines ─────────────────────────────────────────────────────
 
-    private static String model(Turn turn) { return turn.agent().model() == null ? "" : turn.agent().model().strip(); }
+    /** The model the turn runs as: an override (Budget mode) wins over the agent's own. */
+    private static String model(Turn turn) {
+        if (turn.modelOverride() != null && !turn.modelOverride().isBlank()) return turn.modelOverride().strip();
+        return turn.agent().model() == null ? "" : turn.agent().model().strip();
+    }
 
     /** Effort levels from least to most, as the CLIs name them. */
     static final List<String> LEVELS = List.of("low", "medium", "high", "xhigh", "max", "ultracode");
@@ -100,7 +112,7 @@ final class CliAgent implements AgentBackend {
     static final String COORDINATION_EFFORT = "medium";
 
     /** The most a consult (answering another agent's question) thinks: a short read-only answer never needs ultracode. */
-    static final String CONSULT_EFFORT = "high";
+    static final String CONSULT_EFFORT = "medium";
 
     /**
      * The effort a turn runs at: the agent's when its CLI offers it (a value from another provider is ignored). Coordination
@@ -110,14 +122,15 @@ final class CliAgent implements AgentBackend {
      * Consults run at most at {@link #CONSULT_EFFORT}; with no effort set they keep the CLI's default.
      */
     static String effort(Turn turn) {
-        String effort = turn.agent().effort().strip();
+        String effort = (turn.effortOverride() != null ? turn.effortOverride() : turn.agent().effort()).strip();
         Providers.Provider provider = Providers.byId(turn.agent().provider());
         if (provider == null) return "";
         String own = !effort.isEmpty() && provider.hasEffort(effort) ? effort : "";
         String cap = turn.purpose().coordination() ? COORDINATION_EFFORT : turn.purpose() == Purpose.CONSULT ? CONSULT_EFFORT : null;
         if (cap == null || provider.efforts().stream().noneMatch(c -> c.value().equals(cap))) return own;
         if (own.isEmpty()) {
-            if (cap.equals(CONSULT_EFFORT)) return "";
+            // A consult with no effort set keeps the CLI's default (the cap value may equal the coordination one).
+            if (turn.purpose() == Purpose.CONSULT) return "";
             boolean everyModel = "codex".equals(provider.id()) || ("claude".equals(provider.id()) && !model(turn).toLowerCase(Locale.ROOT).contains("haiku"));
             return everyModel ? COORDINATION_EFFORT : "";
         }
@@ -160,7 +173,8 @@ final class CliAgent implements AgentBackend {
         if (skills) extra = takeAllowedTools(extra, allowed);
         cmd.addAll(extra);
         // Variadic flags go last so nothing after them is swallowed; the prompt arrives on stdin.
-        if (turn.canEdit()) Collections.addAll(cmd, "--permission-mode", "acceptEdits");
+        if (turn.permissionMode() != null && !turn.permissionMode().isBlank()) Collections.addAll(cmd, "--permission-mode", turn.permissionMode().strip());
+        else if (turn.canEdit()) Collections.addAll(cmd, "--permission-mode", "acceptEdits");
         else if (turn.purpose() == Purpose.CONSULT) Collections.addAll(cmd, "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Workflow");
         else Collections.addAll(cmd, "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash");
         if (skills) {
@@ -403,9 +417,9 @@ final class CliAgent implements AgentBackend {
         if (session != null && session.running() && session.interrupt()) return true;
         Once running = once.get(agentId); // the agent's own turn; a consult it answers meanwhile is stopped through its Cancel
         if (running == null) return false;
-        // A CLI that can't be interrupted in place: end its process; its session (when it has one) continues next turn.
+        // A CLI that can't be interrupted in place: ask its process to stop; its session (when it has one) continues next turn.
         running.interrupted().set(true);
-        terminate(running.process());
+        stopGently(running.process());
         return true;
     }
 
@@ -427,7 +441,13 @@ final class CliAgent implements AgentBackend {
             String why = e.getMessage() == null ? "" : e.getMessage();
             if (turn.resume() == null || cancel.cancelled() || why.startsWith("Timed out") || why.startsWith("Output exceeded")) throw e;
             listener.output("(couldn't continue the earlier session: " + clip(why, 160) + "; starting a fresh one)\n");
-            return runWithThinking(turn.fresh(), listener, cancel);
+            // The session is gone, not just a turn that went wrong: the agent is told it lost the thread and the chat says so,
+            // because a fresh answer that pretends to remember is worse than one that says it doesn't.
+            if (!LOST_SESSION.matcher(why).find()) return runWithThinking(turn.fresh(), listener, cancel);
+            resumeRetries.incrementAndGet();
+            listener.step("warn", "Couldn't continue the earlier session; starting a fresh one", null, why, null);
+            listener.note(turn.agent().name() + "'s earlier session couldn't be continued; it started a fresh one.");
+            return runWithThinking(turn.fresh(RunnerPrompts.LOST_SESSION), listener, cancel);
         }
     }
 
@@ -561,13 +581,13 @@ final class CliAgent implements AgentBackend {
                 }
                 if (cancel.cancelled()) throw new Stopped();
                 if (running.interrupted().get()) {
-                    if (stream.sessionId != null && resumable(provider)) listener.session(stream.sessionId);
+                    if (stream.sessionId != null && !stream.reported && resumable(provider)) listener.session(stream.sessionId);
                     throw new Interrupted();
                 }
                 if (expired.get()) throw new IOException("Timed out after " + TIMEOUT_SECONDS / 60 + " minutes.");
                 if (overflow) throw new IOException("Output exceeded " + OUTPUT_CAP / 1_000_000 + " MB; the turn was stopped.");
                 String reply = stream.finish(code, stderr.text(), lastMessage);
-                if (stream.sessionId != null && resumable(provider)) listener.session(stream.sessionId);
+                if (stream.sessionId != null && !stream.reported && resumable(provider)) listener.session(stream.sessionId);
                 return reply;
             } finally {
                 once.remove(onceKey, running);
@@ -681,6 +701,32 @@ final class CliAgent implements AgentBackend {
     }
 
     /** Destroys a process and its descendants, escalating to a forced kill after 1.5 s. */
+    static void stopGently(Process p) { stopGently(p, interruptGraceMillis); }
+
+    /**
+     * Asks a CLI to stop and lets it wind down: its input ends, then SIGTERM, then SIGKILL once the grace is up. A CLI that
+     * writes its session out or flushes a log on the way down gets the chance to; {@link #terminate} is the hard kill the
+     * timeout watchdog and the output cap still want. Never blocks the caller.
+     */
+    static void stopGently(Process p, long graceMillis) {
+        if (p == null) return;
+        List<ProcessHandle> children = p.descendants().toList();
+        Thread.ofPlatform().name("pointbridge-stop").start(() -> {
+            try { p.getOutputStream().close(); } catch (IOException ignored) { /* already closed */ }
+            children.forEach(ProcessHandle::destroy);
+            p.destroy();
+            try {
+                if (!p.waitFor(graceMillis, TimeUnit.MILLISECONDS)) {
+                    children.stream().filter(ProcessHandle::isAlive).forEach(ProcessHandle::destroyForcibly);
+                    p.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                p.destroyForcibly();
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
     static void terminate(Process p) {
         if (p == null) return;
         List<ProcessHandle> children = p.descendants().toList();
@@ -769,6 +815,24 @@ final class CliAgent implements AgentBackend {
 
         Stream(Path dir) { this.dir = dir; }
 
+        /** Whether a later turn can continue this CLI's session; only then is the id worth reporting. */
+        boolean resumableSession() { return false; }
+
+        /** The session has been given to this turn's listener: the end-of-turn report would only repeat it. */
+        boolean reported;
+
+        /**
+         * The session id, the moment the CLI says it — not at the end of the turn. Whatever ends the turn (an interrupt, a
+         * force stop, the timeout, the output cap, a crash) then still leaves the chat pointing at the conversation that ran.
+         */
+        void session(String id, Listener l) {
+            if (id == null || sessionId != null) return;
+            sessionId = id;
+            if (!resumableSession()) return;
+            reported = true;
+            l.session(id);
+        }
+
         abstract void line(String raw, Listener listener);
 
         abstract String finish(int exitCode, String stderr, Path lastMessage) throws LimitReached, IOException;
@@ -784,6 +848,10 @@ final class CliAgent implements AgentBackend {
 
     static class ClaudeStream extends Stream {
         String model, resultText, subtype, lastText, limitMessage;
+        /** What the turn ran as when it wasn't what was asked for, the models the result reports, and why it ended. */
+        String fellBackTo, ranAs, stopReason;
+        long subagents, apiRetries;
+        @Override boolean resumableSession() { return true; }
         Boolean isError;
         boolean rateLimited;
         Double cost;
@@ -793,6 +861,82 @@ final class CliAgent implements AgentBackend {
 
         String product() { return "Claude Code"; }
 
+        /**
+         * The plan's windows from a {@code rate_limit_event}: how much of the five-hour and seven-day allowance is used, and
+         * when the short window resets. Claude Code sends {@code rate_limit_info.unifiedWindows} as an <em>object</em> keyed
+         * by window name ({@code five_hour}, {@code seven_day}), each {@code {utilization, resetsAt}}, where utilization is a
+         * fraction and may legitimately pass 1 once a window is over its cap. A plain {@code rate_limit_info.utilization}
+         * with a {@code rateLimitType} is read as the fallback, and a list shape is still accepted in case it comes back.
+         */
+        void windows(Map<String, Object> event, Listener l) {
+            Map<String, Object> info = Json.map(event, "rate_limit_info");
+            Map<String, Object> named = Json.map(event, "rate_limit_info", "unifiedWindows");
+            if (named == null) named = Json.map(event, "unifiedWindows");
+            int five = -1, seven = -1;
+            long resets = 0;
+            if (named != null && !named.isEmpty()) {
+                for (Map.Entry<String, Object> e : named.entrySet()) {
+                    int pct = usedPct(e.getValue());
+                    if (pct < 0) continue;
+                    if (shortWindow(e.getKey())) {
+                        five = pct;
+                        long at = resetsAt(e.getValue());
+                        if (at > 0) resets = at;
+                    } else if (longWindow(e.getKey())) {
+                        seven = Math.max(seven, pct);
+                    }
+                }
+            } else {
+                for (Object w : Json.list(event, "rate_limit_info", "unifiedWindows")) {
+                    int pct = usedPct(w);
+                    if (pct < 0) continue;
+                    String kind = (Json.strOr(w, "", "windowType") + " " + Json.strOr(w, "", "window") + " " + Json.strOr(w, "", "type"));
+                    if (shortWindow(kind)) {
+                        five = pct;
+                        long at = resetsAt(w);
+                        if (at > 0) resets = at;
+                    } else if (longWindow(kind)) {
+                        seven = Math.max(seven, pct);
+                    }
+                }
+            }
+            if (five < 0 && seven < 0 && info != null) {
+                // One window at a time, named by rateLimitType.
+                int pct = usedPct(info);
+                String kind = Json.strOr(info, "", "rateLimitType");
+                if (pct >= 0 && shortWindow(kind)) { five = pct; resets = resetsAt(info); }
+                else if (pct >= 0 && longWindow(kind)) { seven = pct; }
+            }
+            if (five >= 0 || seven >= 0) l.limits(five, seven, resets);
+        }
+
+        /** A window's utilization as a whole percent, clamped to 100 (the CLI reports over-cap windows above 1); -1: absent. */
+        private static int usedPct(Object window) {
+            Double used = Json.num(window, "utilization");
+            if (used == null) used = Json.num(window, "utilizationPercent");
+            if (used == null) used = Json.num(window, "percentUsed");
+            if (used == null) return -1;
+            return Math.max(0, Math.min(100, (int) Math.round(used * 100)));
+        }
+
+        /** A window's reset time in epoch millis (the CLI sends epoch seconds); 0: absent. */
+        private static long resetsAt(Object window) {
+            Double at = Json.num(window, "resetsAt");
+            if (at == null) at = Json.num(window, "resets_at");
+            if (at == null) return 0;
+            return at > 4_000_000_000L ? at.longValue() : at.longValue() * 1000;
+        }
+
+        private static boolean shortWindow(String name) {
+            String k = name.toLowerCase(Locale.ROOT);
+            return k.contains("five") || k.contains("5h") || k.contains("hour");
+        }
+
+        private static boolean longWindow(String name) {
+            String k = name.toLowerCase(Locale.ROOT);
+            return k.contains("seven") || k.contains("7d") || k.contains("week") || k.contains("day");
+        }
+
         @Override
         void line(String raw, Listener l) {
             Map<String, Object> event = Json.object(raw);
@@ -801,7 +945,7 @@ final class CliAgent implements AgentBackend {
                 case "system" -> {
                     switch (Json.strOr(event, "", "subtype")) {
                         case "init" -> {
-                            sessionId = Json.str(event, "session_id");
+                            session(Json.str(event, "session_id"), l);
                             model = Json.str(event, "model");
                             l.doing("Starting" + (model == null ? "" : " " + model));
                         }
@@ -813,6 +957,33 @@ final class CliAgent implements AgentBackend {
                             if (wf != null && status != null) wf.status = status;
                         }
                         case "task_notification" -> taskNotification(event, l);
+                        // The model was not the one that was asked for. On a plan paid for Opus this matters enough to say.
+                        case "model_fallback", "model_refusal_fallback", "model_consent_fallback" -> {
+                            String to = Json.str(event, "fallback_model");
+                            if (to == null) to = Json.str(event, "model");
+                            String from = Json.str(event, "original_model");
+                            if (from == null) from = Json.str(event, "original_model_name");
+                            // model_refusal_fallback carries no model, only what it did about the refusal.
+                            String why = Json.strOr(event, "", "trigger");
+                            if (why.isBlank()) why = Json.strOr(event, "", "direction");
+                            if (to != null) model = to;
+                            fellBackTo = to;
+                            String title = to == null ? "Running another model" : "Running " + to;
+                            if (from != null && !from.equals(to)) title += " instead of " + from;
+                            if (!why.isBlank()) title += " — " + oneLine(why, 60);
+                            l.step("warn", title, null, Json.str(event, "content"), null);
+                        }
+                        case "compact_boundary" -> l.step("warn", "Context compacted", null, null, null);
+                        case "api_error", "api_retry" -> {
+                            apiRetries++;
+                            l.step("warn", "API error, retrying (" + apiRetries + ")", null, Json.str(event, "error"), null);
+                        }
+                        case "permission_denied" -> {
+                            String why = Json.str(event, "message");
+                            if (why == null) why = Json.str(event, "decision_reason");
+                            l.step("error", "Denied: " + Json.strOr(event, "a tool", "tool_name"), null, why, null);
+                        }
+                        case "turn_duration", "post_turn_summary" -> { /* folded into the turn's summary */ }
                         default -> { }
                     }
                 }
@@ -824,6 +995,7 @@ final class CliAgent implements AgentBackend {
                         String type = Json.str(event, "rate_limit_info", "rateLimitType");
                         limitMessage = "Claude " + (type == null ? "usage" : type.replace('_', '-')) + " limit reached";
                     }
+                    windows(event, l);
                 }
                 case "assistant" -> {
                     for (Object block : Json.list(event, "message", "content")) assistantBlock(block, l);
@@ -846,7 +1018,33 @@ final class CliAgent implements AgentBackend {
                     cost = Json.num(event, "total_cost_usd");
                     Double status = Json.num(event, "api_error_status");
                     apiStatus = status == null ? null : status.longValue();
-                    if (sessionId == null) sessionId = Json.str(event, "session_id");
+                    // Tools the CLI refused: the agent may have worked around them silently, so each one is shown.
+                    for (Object denial : Json.list(event, "permission_denials")) {
+                        String tool = Json.strOr(denial, "a tool", "tool_name");
+                        // What was refused lives in tool_input: for Bash that is the command itself, which is the whole point.
+                        Map<String, Object> input = Json.map(denial, "tool_input");
+                        String what = Json.str(denial, "tool_input", "command");
+                        if (what == null) what = Json.str(denial, "tool_input", "file_path");
+                        if (what == null && input != null && !input.isEmpty()) what = Json.write(input);
+                        l.step("error", "Denied: " + tool + (what == null ? "" : " " + oneLine(what, 120)), null,
+                                input == null ? null : Json.write(input), null);
+                    }
+                    // The model that actually ran and what the subagents cost, for the turn's summary.
+                    Map<String, Object> usage = Json.map(event, "modelUsage");
+                    if (usage != null && !usage.isEmpty()) ranAs = String.join(", ", usage.keySet());
+                    Double agents = Json.num(event, "subagent_stats", "spawned");
+                    if (agents != null) subagents = agents.longValue();
+                    stopReason = Json.str(event, "stop_reason");
+                    if (stopReason == null) stopReason = Json.str(event, "terminal_reason");
+                    // What the turn actually was, when that isn't what was asked for: the model that ran (a plan paid for
+                    // Opus can quietly serve Sonnet), how many subagents it spent, and an ending that wasn't a finished turn.
+                    List<String> notes = new ArrayList<>();
+                    if (ranAs != null && !ranAs.isBlank() && (model == null || !ranAs.contains(model))) notes.add("ran as " + oneLine(ranAs, 80));
+                    if (fellBackTo != null && (ranAs == null || !ranAs.contains(fellBackTo))) notes.add("fell back to " + fellBackTo);
+                    if (subagents > 0) notes.add(subagents + (subagents == 1 ? " subagent" : " subagents"));
+                    if (stopReason != null && !stopReason.isBlank() && !"end_turn".equals(stopReason)) notes.add("ended: " + oneLine(stopReason, 60));
+                    if (!notes.isEmpty()) l.step("warn", String.join(" · ", notes), null, null, null);
+                    session(Json.str(event, "session_id"), l);
                     // The model has answered, but a workflow it started still runs: the turn waits for it.
                     for (Workflow wf : workflows.values()) {
                         if (!wf.running()) continue;
@@ -1213,6 +1411,9 @@ final class CliAgent implements AgentBackend {
     static final class QwenStream extends ClaudeStream {
         QwenStream(Path dir) { super(dir); }
 
+        // Qwen Code has no --resume: its session id is never worth reporting.
+        @Override boolean resumableSession() { return false; }
+
         @Override String product() { return "Qwen Code"; }
 
         @Override
@@ -1281,6 +1482,8 @@ final class CliAgent implements AgentBackend {
      * parts (reported once, when the tool has finished) and error. The reply is the text of the last step that wrote any.
      */
     static final class OpencodeStream extends Stream {
+        @Override boolean resumableSession() { return true; }
+
         final StringBuilder errors = new StringBuilder();
         String replyMessage, finishReason;
         final StringBuilder reply = new StringBuilder();
@@ -1291,7 +1494,7 @@ final class CliAgent implements AgentBackend {
         void line(String raw, Listener l) {
             Map<String, Object> event = Json.object(raw);
             if (event == null) { stray(raw); return; }
-            if (sessionId == null) sessionId = Json.str(event, "sessionID");
+            session(Json.str(event, "sessionID"), l);
             Map<String, Object> part = Json.map(event, "part");
             switch (Json.strOr(event, "", "type")) {
                 case "step_start" -> l.doing("Thinking");
@@ -1404,7 +1607,7 @@ final class CliAgent implements AgentBackend {
             Map<String, Object> event = Json.object(raw);
             if (event == null) { stray(raw); return; }
             switch (Json.strOr(event, "", "type")) {
-                case "thread.started" -> sessionId = Json.str(event, "thread_id");
+                case "thread.started" -> session(Json.str(event, "thread_id"), l); // codex exec has no resume: not reported
                 case "turn.started" -> l.doing("Thinking");
                 case "turn.completed" -> completed = true;
                 case "turn.failed" -> { failed = true; error(Json.str(event, "error", "message"), l); }

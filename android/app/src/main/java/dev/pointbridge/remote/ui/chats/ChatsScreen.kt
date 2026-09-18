@@ -141,6 +141,9 @@ private fun ChatList(nav: Nav) {
     val snapshot by nav.remote.snapshot.collectAsState()
     val marks by nav.app.prefs.readMarks.collectAsState()
     val snap = snapshot ?: return
+    val running by nav.remote.running.collectAsState()
+    // Chats where an agent is waiting on an answer get a dot, whether or not they have unread messages.
+    val asking = remember(snap.asks, running) { dev.pointbridge.remote.net.Asks.chats(snap.asks, running) }
     LaunchedEffect(snap.chats) { snap.chats.forEach { nav.app.prefs.seen(it.markKey, it.lastSeq) } }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -154,7 +157,7 @@ private fun ChatList(nav: Nav) {
         LazyColumn(Modifier.fillMaxSize()) {
             itemsIndexed(snap.chats, key = { _, c -> c.key }) { i, chat ->
                 if (i > 0 && chat.group) Hairline(Modifier.padding(start = 16.dp + 52.dp + 14.dp, end = 16.dp), pal.separator)
-                ChatRow(nav, chat, snap.team, marks[chat.markKey])
+                ChatRow(nav, chat, snap.team, marks[chat.markKey], chat.key in asking)
             }
             item { Spacer(Modifier.height(12.dp)) }
         }
@@ -162,7 +165,7 @@ private fun ChatList(nav: Nav) {
 }
 
 @Composable
-private fun ChatRow(nav: Nav, chat: ChatSummary, team: Team, mark: Long?) {
+private fun ChatRow(nav: Nav, chat: ChatSummary, team: Team, mark: Long?, asking: Boolean = false) {
     val p = pal
     val agent = team.agent(chat.agent)
     Row(
@@ -206,6 +209,10 @@ private fun ChatRow(nav: Nav, chat: ChatSummary, team: Team, mark: Long?) {
                         else -> Txt(agent?.role?.takeIf { it.isNotBlank() }?.let(::oneLine) ?: providerLabel(agent?.provider ?: ""), Size.secondary, p.text3)
                     }
                 }
+                if (asking) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(Modifier.size(9.dp).clip(CircleShape).background(p.amber))
+                }
                 val unread = mark?.let { (chat.lastSeq - it).coerceAtLeast(0) } ?: 0
                 if (unread > 0) {
                     Spacer(Modifier.width(8.dp))
@@ -227,6 +234,8 @@ private sealed interface Item {
     data class Bubble(val message: Message, val out: Boolean, val first: Boolean, val last: Boolean, val header: String?, override val key: String) : Item
     /** An agent turn still running for this chat, under the newest message. */
     data class Live(val run: dev.pointbridge.remote.net.ProcessSummary, override val key: String) : Item
+    /** A question an agent is waiting on the user for, under everything else (REMOTE.md, asks). */
+    data class Question(val ask: dev.pointbridge.remote.net.Ask, override val key: String) : Item
 }
 
 private fun joins(a: Message?, b: Message?): Boolean =
@@ -301,8 +310,12 @@ private fun Conversation(nav: Nav, key: String) {
     val open = remember(key) { ProcessOpen(mutableStateMapOf()) { expandedView } }
     val held = remember(history.messages) { history.messages.flatMapTo(HashSet()) { m -> m.processes.map { it.id } } }
     val live = if (showProcesses && history.loaded) dev.pointbridge.remote.net.Processes.live(running.values, key, held) else emptyList()
+    // Questions this chat's agents are waiting on the user for; the newest sits closest to the composer.
+    val questions = remember(snap.asks, running, key) { dev.pointbridge.remote.net.Asks.inChat(snap.asks, running, key) }
     val messageItems = remember(history.messages, group) { items(history.messages, group, if (group) null else id).asReversed() }
-    val list = remember(messageItems, live) { live.asReversed().map { Item.Live(it, "live:" + it.id) } + messageItems }
+    val list = remember(messageItems, live, questions) {
+        questions.asReversed().map { Item.Question(it, "ask:" + it.id) } + live.asReversed().map { Item.Live(it, "live:" + it.id) } + messageItems
+    }
     val state = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val expanded = remember(key) { mutableStateMapOf<Long, Boolean>() }
@@ -362,6 +375,9 @@ private fun Conversation(nav: Nav, key: String) {
                                     expanded[item.message.seq] = expanded[item.message.seq] != true
                                 }
                                 is Item.Live -> LiveTurn(nav, key, item.run, group, team, inMax, open)
+                                is Item.Question -> Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                                    QuestionCard(nav, item.ask, team.agent(item.ask.from)?.name ?: "An agent", snap.caps)
+                                }
                             }
                         }
                     }
@@ -370,7 +386,31 @@ private fun Conversation(nav: Nav, key: String) {
             val away by remember { derivedStateOf { state.firstVisibleItemIndex > 2 } }
             JumpToLatest(away, Modifier.align(Alignment.BottomEnd).padding(12.dp)) { scope.launch { state.animateScrollToItem(0) } }
         }
-        Composer(nav, key, group, snap.team.root?.id == id, summary?.title ?: "", chatBusy, snap.run.concurrent, history.messages.lastOrNull()?.seq ?: -1)
+        // Scrolled up and away from the card: a row over the composer says a question is waiting.
+        val awayFromLatest by remember { derivedStateOf { state.firstVisibleItemIndex > 0 } }
+        if (questions.isNotEmpty() && awayFromLatest) {
+            QuestionBanner(nav, questions, { who -> team.agent(who)?.name ?: "An agent" }) { scope.launch { state.animateScrollToItem(0) } }
+            Spacer(Modifier.height(8.dp))
+        }
+        // Stop acts on what this chat is: the jobs working here, or — in an agent's own chat — that agent's turn alone.
+        val solo = if (!group && !chatBusy && "stopModes" in snap.caps) running.values.any { it.running && it.agent == id } else false
+        val stop = when {
+            // A PC too old to report `jobs` never understood a per-chat stop: it only ever took the untargeted one.
+            chatBusy && snap.run.concurrent -> dev.pointbridge.remote.net.StopTarget.Chat(key)
+            chatBusy -> dev.pointbridge.remote.net.StopTarget.Everything
+            solo -> dev.pointbridge.remote.net.StopTarget.Agent(id)
+            else -> null
+        }
+        // "plan", not "questions": /v1/chat/send only honours {"plan":true} on a PC that says so, and none does yet.
+        val canPlan = !group && team.agent(id)?.provider == "claude" && "plan" in snap.caps
+        // The agent's real slash commands, when the PC read them from its CLI.
+        val commands = if (group) emptyList() else team.agent(id)?.commands.orEmpty()
+        // Answers given here are remembered only while their question is still open on the PC.
+        LaunchedEffect(snap.asks) {
+            if (nav.answeredAsks.isNotEmpty()) nav.answeredAsks.keys.retainAll(snap.asks.mapTo(HashSet()) { it.id })
+        }
+        Composer(nav, key, group, snap.team.root?.id == id, summary?.title ?: "", chatBusy, snap.run.concurrent,
+            history.messages.lastOrNull()?.seq ?: -1, stop, snap.caps, canPlan, commands)
     }
 }
 
@@ -590,15 +630,38 @@ private fun MessageBlocks(blocks: List<Block>, timeSuffix: String?) {
 
 // ── Composer ──────────────────────────────────────────────────────────────
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Composer(nav: Nav, key: String, group: Boolean, root: Boolean, title: String, busy: Boolean, concurrent: Boolean, newest: Long) {
+private fun Composer(
+    nav: Nav, key: String, group: Boolean, root: Boolean, title: String, busy: Boolean, concurrent: Boolean, newest: Long,
+    stop: dev.pointbridge.remote.net.StopTarget?, caps: Set<String>, canPlan: Boolean,
+    commands: List<dev.pointbridge.remote.net.SlashCommand> = emptyList(),
+) {
     val p = pal
     val drafts = nav.drafts
     val draft = drafts[key].orEmpty()
     val source = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(14.dp)
     val pending = nav.pending[key]
+    // A slash at the start offers what this agent's CLI actually has.
+    val typed = draft.takeIf { it.startsWith("/") && ' ' !in it && '\n' !in it }?.drop(1)?.lowercase()
+    val matches = if (typed == null) emptyList() else commands.filter { it.name.lowercase().startsWith(typed) }.take(6)
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp).clip(shape).background(p.composer)) {
+        if (matches.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 6.dp)) {
+                for (command in matches) {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).rowPress { drafts[key] = "/" + command.name + " " }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Txt("/" + command.name, Size.secondary, p.text, FontWeight.Medium, family = Mono)
+                        command.argumentHint?.let { Spacer(Modifier.width(6.dp)); Txt(it, Size.small, p.text4, family = Mono) }
+                        command.description?.let { Spacer(Modifier.width(10.dp)); Txt(it, Size.small, p.text3, modifier = Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
         PendingStrip(nav, key)
         BasicTextField(
             value = draft, onValueChange = { drafts[key] = it }, interactionSource = source,
@@ -612,16 +675,36 @@ private fun Composer(nav: Nav, key: String, group: Boolean, root: Boolean, title
             },
         )
         Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Plan first: the next message runs in plan mode and comes back as a plan to approve.
+            if (canPlan) {
+                val planning = nav.planFirst[key] == true
+                Row(
+                    Modifier.padding(start = 4.dp).height(30.dp).clip(RoundedCornerShape(9.dp))
+                        .background(if (planning) p.c(0xff2e2e2e) else p.c(0xff1c1c1c))
+                        .pressable(pressedScale = .95f) { nav.planFirst[key] = !planning }.padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(R.drawable.ic_list_tree, if (planning) p.text else p.text3, 14.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Txt("Plan first", Size.small, if (planning) p.text else p.text3, FontWeight.Medium)
+                }
+                Spacer(Modifier.width(2.dp))
+            }
             IconButton(R.drawable.ic_paperclip, tint = p.text3, size = 38.dp, iconSize = 19.dp) { nav.dialog = Dialog.Attach(key) }
             Spacer(Modifier.weight(1f))
             val size = 36.dp
-            // Stop sits beside Send while something works in this chat; sending stays possible (follow-ups wait their turn).
-            AnimatedVisibility(busy, enter = fadeIn(tween(160)) + scaleIn(initialScale = .85f), exit = fadeOut(tween(140)) + scaleOut(targetScale = .85f)) {
+            // Stop sits beside Send while something works here; sending stays possible (follow-ups wait their turn).
+            // A tap interrupts — the agents keep their sessions — and a long press force stops after a confirm.
+            AnimatedVisibility(stop != null, enter = fadeIn(tween(160)) + scaleIn(initialScale = .85f), exit = fadeOut(tween(140)) + scaleOut(targetScale = .85f)) {
                 Row {
-                    Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(p.c(0xff2e2e2e))
-                        .pressable(pressedScale = .92f) {
-                            nav.run("/v1/run/stop", if (concurrent) JSONObject().put("key", key) else JSONObject(), quiet = true)
-                        }, contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(p.c(0xff2e2e2e)).combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() }, indication = null,
+                            onLongClick = { stop?.let(nav::forceStop) },
+                            onClick = { stop?.let { nav.stop(it, caps) } },
+                        ),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Box(Modifier.size(11.dp).clip(RoundedCornerShape(2.5.dp)).background(p.text))
                     }
                     Spacer(Modifier.width(8.dp))
@@ -639,7 +722,10 @@ private fun Composer(nav: Nav, key: String, group: Boolean, root: Boolean, title
                 pending?.clear()
                 val body = JSONObject().put("key", key).put("text", text)
                 if (ready.isNotEmpty()) body.put("attachments", org.json.JSONArray(ready.map { it.id }))
+                val planning = nav.planFirst[key] == true
+                if (planning) body.put("plan", true)
                 nav.run("/v1/chat/send", body, quiet = true) { result ->
+                    if (result.ok && planning) nav.planFirst[key] = false
                     if (!result.ok) {
                         if (drafts[key].isNullOrEmpty()) drafts[key] = text
                         nav.pendingFor(key).addAll(0, sent.filter { it.attachment != null })
