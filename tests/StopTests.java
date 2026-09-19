@@ -205,7 +205,8 @@ public class StopTests {
             // A plain turn first, to learn what the session id is.
             Heard first = new Heard();
             String reply = agent.run(chat(ui, dir, "Hello", null), first, new AgentBackend.Cancel());
-            check(reply.equals("Handled Hello"), "first turn: " + reply);
+            // The role leads a session's first message now, so the fake echoes it back before the message itself.
+            check(reply.startsWith("Handled ") && reply.endsWith("Hello"), "first turn: " + reply);
             String sid = first.only("a finished turn");
             check(sid.startsWith("sess-"), "a session id: " + sid);
 

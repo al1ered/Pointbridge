@@ -64,16 +64,19 @@ public class NativeModeTests {
 
         // Work is native too: a job is a message to that session.
         List<String> work = CliAgent.claudeCommand(new AgentBackend.Turn(agent, AgentBackend.Purpose.WORK, null, "do it", dir, true));
-        check(!work.contains("--append-system-prompt") && !work.contains("--permission-mode"), "a work turn is native as well: " + work);
+        check(!work.contains("--permission-mode"), "a work turn is native as well: " + work);
+        check(CliAgent.input(new AgentBackend.Turn(agent, AgentBackend.Purpose.WORK, null, "do it", dir, true)).equals("do it"), "a native job arrives as written");
 
         // Coordination still speaks Pointbridge's protocol, so it keeps the wrapper.
-        List<String> plan = CliAgent.claudeCommand(new AgentBackend.Turn(agent, AgentBackend.Purpose.DECIDE, "SYS", "plan it", dir, false));
-        check(plan.contains("--append-system-prompt") && plan.contains("--disallowedTools"), "planning keeps Pointbridge's prompt: " + plan);
+        AgentBackend.Turn planTurn = new AgentBackend.Turn(agent, AgentBackend.Purpose.DECIDE, "SYS", "plan it", dir, false);
+        check(CliAgent.claudeCommand(planTurn).contains("--disallowedTools") && CliAgent.input(planTurn).matches("(?s)SYS.*plan it"),
+                "planning keeps Pointbridge's prompt, in the message: " + CliAgent.input(planTurn));
 
         // An agent that isn't native is untouched.
         Team.Agent wrapped = new Team.Agent("w", "Wrapped", "claude", "", "R", "", "", "", false, false);
-        List<String> normal = CliAgent.claudeCommand(new AgentBackend.Turn(wrapped, AgentBackend.Purpose.CHAT, "SYS", "hi", dir, true));
-        check(normal.contains("--append-system-prompt") && normal.contains("--permission-mode"), "wrapped chats are unchanged: " + normal);
+        AgentBackend.Turn wrappedChat = new AgentBackend.Turn(wrapped, AgentBackend.Purpose.CHAT, "SYS", "hi", dir, true);
+        check(CliAgent.claudeCommand(wrappedChat).contains("--permission-mode") && CliAgent.input(wrappedChat).matches("(?s)SYS.*hi"),
+                "a wrapped chat still gets the role and the edit permission: " + CliAgent.input(wrappedChat));
 
         // Native mode only means anything for Claude Code.
         Team.Agent codex = new Team.Agent("c", "Codex", "codex", "", "R", "", "", "", false, true);

@@ -57,6 +57,11 @@ final class CliAgent implements AgentBackend {
     /** Live CLIs by agent id. */
     private final Map<String, LiveSession> live = new ConcurrentHashMap<>();
     /**
+     * The role and rules each CLI session was told, by session id. A turn that continues a session leaves them out (they
+     * are already in its first message); when the agent's role changed meanwhile, the turn says so and sends the new one.
+     */
+    private final Map<String, String> sessionSystem = new ConcurrentHashMap<>();
+    /**
      * One-shot turns running now, by {@link #onceKey}, so an interrupt can end them as an interruption. An agent's consult
      * (answering another agent's question) runs next to its own turn under a key of its own.
      */
@@ -163,10 +168,12 @@ final class CliAgent implements AgentBackend {
         if (claudeThinkingDisplay && !mentions(turn.agent().args(), "--thinking-display")) Collections.addAll(cmd, "--thinking-display", "summarized");
         if (!model(turn).isEmpty()) Collections.addAll(cmd, "--model", model(turn));
         if (!effort(turn).isEmpty()) Collections.addAll(cmd, "--effort", effort(turn));
-        if (hasSystem(turn)) Collections.addAll(cmd, "--append-system-prompt", turn.system());
+        // The role and rules lead the prompt instead of being appended to the CLI's system prompt: an appended prompt
+        // changes the prefix every cached entry is keyed on, so a new session writes a bigger cache entry and reads less
+        // of Claude Code's own (measured cold, three turns: $0.0322 against $0.0235). See input(Turn, String).
         // Attached files live outside an isolated worktree; Claude reads them (images included) with its Read tool.
         if (turn.readDir() != null) Collections.addAll(cmd, "--add-dir", turn.readDir().toString());
-        List<String> extra = splitArgs(turn.agent().args()), allowed = new ArrayList<>();
+        List<String> extra = wrappedArgs(splitArgs(turn.agent().args())), allowed = new ArrayList<>();
         List<String> rules = new ArrayList<>(skillRules);
         // Ultracode starts workflows; in acceptEdits mode the Workflow tool would ask for approval nobody can give headless.
         if (turn.canEdit() && "ultracode".equals(effort(turn)) && !bypassesPermissions(turn.agent().args())) rules.add("Workflow");
@@ -476,12 +483,37 @@ final class CliAgent implements AgentBackend {
         return turn.system().strip() + "\n\n---\n\n" + turn.prompt();
     }
 
-    /** What goes to the CLI on stdin: Claude Code and Qwen Code take the role as a system prompt, the others lead with it. */
-    static String input(Turn turn) {
-        return switch (turn.agent().provider()) {
-            case "claude", "qwen" -> turn.prompt();
-            default -> codexPrompt(turn);
-        };
+    /**
+     * An agent's extra arguments as a wrapped turn runs them: {@code --strict-mcp-config} without an {@code --mcp-config}
+     * of its own can only hide the MCP servers the user configured, so it goes and the agent gets its tools. Everything
+     * else the agent sets is passed through untouched.
+     */
+    static List<String> wrappedArgs(List<String> args) {
+        if (!args.contains("--strict-mcp-config")) return args;
+        for (String a : args) if (a.equals("--mcp-config") || a.startsWith("--mcp-config=")) return args;
+        List<String> out = new ArrayList<>(args);
+        out.removeIf("--strict-mcp-config"::equals);
+        return out;
+    }
+
+    /** Told to a session whose agent's role or tools changed since it was started, before the current version. */
+    static final String ROLE_CHANGED = "Your role or the tools available to you changed. This replaces what you were told at the start of this session:";
+
+    static String input(Turn turn) { return input(turn, null); }
+
+    /**
+     * What goes to the CLI on stdin. Claude Code and the rest take the role and rules at the top of the prompt, not as a
+     * system prompt: that keeps the CLI's own system prompt (and its cache) exactly as a plain session has it. A turn that
+     * continues a session leaves the role out, because the session's first message already carries it; {@code toldSystem}
+     * is what that session was told, so a role edited meanwhile is sent again. Qwen Code keeps the appended system prompt.
+     */
+    static String input(Turn turn, String toldSystem) {
+        if ("qwen".equals(turn.agent().provider())) return turn.prompt();
+        if (!hasSystem(turn)) return turn.prompt();
+        String system = turn.system().strip();
+        if (turn.resume() == null) return system + "\n\n---\n\n" + turn.prompt();
+        if (toldSystem != null && !toldSystem.equals(system)) return ROLE_CHANGED + "\n\n" + system + "\n\n---\n\n" + turn.prompt();
+        return turn.prompt();
     }
 
     /**
@@ -576,22 +608,51 @@ final class CliAgent implements AgentBackend {
     static long[] busyBackoffMillis = {3_000, 8_000, 20_000};
     static final java.util.concurrent.atomic.AtomicInteger busyRetries = new java.util.concurrent.atomic.AtomicInteger();
 
+    /**
+     * The listener with the session ids it reports remembered against the role this turn sent, so the next turn in that
+     * session knows whether it still holds the current one. Bounded: forgetting one only means a role is sent again.
+     */
+    private Listener remembering(Turn turn, Listener listener) {
+        String system = hasSystem(turn) ? turn.system().strip() : "";
+        if (system.isEmpty()) return listener;
+        return new Listener() {
+            @Override public void activity(String kind, String detail, String path) { listener.activity(kind, detail, path); }
+            @Override public void step(String kind, String detail, String path, String text, String call) { listener.step(kind, detail, path, text, call); }
+            @Override public void result(String call, String output, Integer exit, boolean failed) { listener.result(call, output, exit, failed); }
+            @Override public void doing(String text) { listener.doing(text); }
+            @Override public void output(String chunk) { listener.output(chunk); }
+            @Override public void note(String text) { listener.note(text); }
+            @Override public void limits(int fiveHourPct, int sevenDayPct, long resetsAt) { listener.limits(fiveHourPct, sevenDayPct, resetsAt); }
+            @Override public void interim(String text) { listener.interim(text); }
+            @Override public void harness(Harness harness) { listener.harness(harness); }
+            @Override public boolean permission(Permission permission, Decision decide) { return listener.permission(permission, decide); }
+            @Override public void session(String id) {
+                if (id != null) {
+                    if (sessionSystem.size() > 1000) sessionSystem.clear();
+                    sessionSystem.put(id, system);
+                }
+                listener.session(id);
+            }
+        };
+    }
+
     @Override
     public String run(Turn turn, Listener listener, Cancel cancel) throws Exception {
+        Listener told = remembering(turn, listener);
         try {
-            return runBusyTolerant(turn, listener, cancel);
+            return runBusyTolerant(turn, told, cancel);
         } catch (IOException e) {
             // A session that can't be continued (gone, or refused) must not cost the turn: start a fresh one.
             String why = e.getMessage() == null ? "" : e.getMessage();
             if (turn.resume() == null || cancel.cancelled() || why.startsWith("Timed out") || why.startsWith("Output exceeded")) throw e;
-            listener.output("(couldn't continue the earlier session: " + clip(why, 160) + "; starting a fresh one)\n");
+            told.output("(couldn't continue the earlier session: " + clip(why, 160) + "; starting a fresh one)\n");
             // The session is gone, not just a turn that went wrong: the agent is told it lost the thread and the chat says so,
             // because a fresh answer that pretends to remember is worse than one that says it doesn't.
-            if (!LOST_SESSION.matcher(why).find()) return runWithThinking(turn.fresh(), listener, cancel);
+            if (!LOST_SESSION.matcher(why).find()) return runWithThinking(turn.fresh(), told, cancel);
             resumeRetries.incrementAndGet();
-            listener.step("warn", "Couldn't continue the earlier session; starting a fresh one", null, why, null);
-            listener.note(turn.agent().name() + "'s earlier session couldn't be continued; it started a fresh one.");
-            return runBusyTolerant(turn.fresh(RunnerPrompts.LOST_SESSION), listener, cancel);
+            told.step("warn", "Couldn't continue the earlier session; starting a fresh one", null, why, null);
+            told.note(turn.agent().name() + "'s earlier session couldn't be continued; it started a fresh one.");
+            return runBusyTolerant(turn.fresh(RunnerPrompts.LOST_SESSION), told, cancel);
         }
     }
 
@@ -655,7 +716,7 @@ final class CliAgent implements AgentBackend {
                 case "qwen" -> qwenCommand(turn, executables.isEmpty() ? allowRules("qwen", turn) : List.of());
                 default -> claudeCommand(turn, executables.isEmpty() ? allowRules("claude", turn) : List.of());
             };
-            String input = input(turn);
+            String input = input(turn, turn.resume() == null ? null : sessionSystem.get(turn.resume()));
             if (liveSessions && useLive && turn.conversational() && "claude".equals(provider)) {
                 List<String> started = new ArrayList<>(command);
                 // After "claude -p": messages arrive on stdin, and each is echoed when the model takes it.

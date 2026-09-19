@@ -114,6 +114,26 @@ Each agent runs one CLI, which must be installed and signed in: Claude Code (`cl
 
 Effort, extra arguments and routing save with the team in `team.properties`; older team files load with them blank or off.
 
+**How a wrapped turn is built.** The role, rules, bubble and job lead the prompt as the first thing the CLI reads — they
+are not an appended system prompt. Claude Code caches on its own system prompt, so appending to it changes the prefix
+every cached entry is keyed on: a new session then writes its own big cache entry and reads little of the shared one.
+Measured with haiku on three turns in a throwaway project, both arms cold (a role nobody had cached), from the CLI's own
+`usage`: the appended prompt wrote 8,659 cache tokens on the first turn against 5,328 with the role in the message, and
+the three turns cost **$0.0322 against $0.0235 (27% less)**; a second pair with the arms reversed read more on both sides
+and came out 6% apart, and an earlier pair where the wrapped arm could read nothing of the shared prefix was 44% apart.
+The direction is always the same — a new session writes less and reads more — but how much it saves depends on what the
+shared prefix cache already holds. Follow-up turns inside a warm session are unchanged ($0.003). A turn that continues a
+session leaves the role out entirely (it is already in that session's first message); when the agent's role or its tools
+changed meanwhile, the next turn says so and sends the new one, so an edited role still reaches a running chat.
+
+**What a wrapped agent may use.** Everything its CLI loads: `CLAUDE.md` and auto-memory, the user's settings, hooks,
+plugins, skills (Pointbridge's `pointbridge-*` and the user's own) and MCP servers — a wrapped Claude work turn loads
+22 skills, 5 subagents and 57 slash commands on this machine. `--strict-mcp-config` in an agent's extra arguments is
+dropped when the agent gives no `--mcp-config` of its own, because it could then only hide the MCP servers the user
+configured; with its own config it is kept. Work and chat turns get an edit permission mode and no tool list, so nothing
+is blocked; coordination turns (meetings, plans, reports, routing) and consults stay read-only, and native agents are
+covered in *Native Claude Code* below.
+
 - **Message a bubble:** the lead assigns jobs to members and to the bubbles under it. Those bubbles repeat the process; workers implement; reports flow back up into each group chat. Members only meet first when the request asks for it or the lead does (see below).
 - **Message an agent directly:** it works in the project folder with your message and the recent chat as context.
 - **Where team runs work:** Settings → *Team runs work in* → *Isolated worktree* (default: a new git worktree under the workspace's `runs/` on branch `pointbridge/<run>`, reviewed and applied from Live → Changes) or *Project folder*. A repository with no commits cannot create worktrees, so runs fall back to the project folder and say so — commit once to enable isolation.
@@ -129,16 +149,15 @@ Effort, extra arguments and routing save with the team in `team.properties`; old
 
 ### Native Claude Code
 
-Pointbridge wraps every turn: an appended system prompt with the agent's role and rules, the bubble and the job around
-the message, a permission mode, a tool list. That wrapper is what makes a team work, and it is also what makes an agent
-feel like it has never met the project — it never reads the user's `CLAUDE.md`, and it costs more than the same
-conversation in a terminal. **Native Claude Code** (a switch in the agent editor, for Claude agents; Settings →
+Pointbridge wraps every turn: the agent's role and rules, the bubble and the job around the message, a permission mode,
+a tool list. That wrapper is what makes a team work, and it is also what keeps an agent speaking Pointbridge's protocol
+rather than answering the way a terminal session would. **Native Claude Code** (a switch in the agent editor, for Claude agents; Settings →
 *New agents are native Claude Code* for new ones) turns it off for that agent: its chat is the session `claude` would
 give in the project folder, and the message you send is the message it gets.
 
 What changes, for chat and work turns (the flag is saved with the team as an agent's tenth field; other CLIs ignore it):
 
-- **Nothing of ours is prepended.** No `--append-system-prompt`, no role, no rules, no ask block, no per-turn framing —
+- **Nothing of ours is prepended.** No role, no rules, no ask block, no per-turn framing —
   so the CLI's own prompt applies, with `CLAUDE.md` and auto-memory, skills, plugins, MCP servers, hooks, output style,
   subagents and every `/` command. Model, effort and the working folder still come from the agent editor.
 - **Its own arguments, not ours.** `--strict-mcp-config` and Pointbridge's `--settings` keys (`advisorModel`,
@@ -162,12 +181,12 @@ What changes, for chat and work turns (the flag is saved with the team as an age
   of a briefing. It takes no coordination turns (plans, meetings, reports, routing, consults still speak Pointbridge's
   TASK/report protocol and keep the wrapper), so a native agent is happiest alone in its bubble.
 
-**What it costs.** Measured with haiku on three trivial follow-ups in a throwaway project, from the CLI's own `usage`:
-the wrapped turns wrote a 23,290-token prompt cache entry and read none of it, because `--append-system-prompt` changes
-the prefix everything else shares; the native session read 14,090 cached tokens and wrote 9,883. First turn $0.048
-wrapped against $0.022 native; follow-ups inside a warm session cost the same either way ($0.0027). Three turns:
-**$0.053 against $0.028**. The whole difference is the first turn of each session — which is exactly the turn the old
-per-turn sessions paid over and over.
+**What it costs.** Measured with haiku on three trivial follow-ups in a throwaway project, from the CLI's own `usage`,
+against the wrapper as it was when it appended a system prompt: that wrote a 23,290-token cache entry and read none of
+it, while the native session read 14,090 cached tokens and wrote 9,883 — $0.053 against $0.028 over three turns, all of
+it in the first turn of each session. Wrapped turns now put the role in the message instead (see *Agent execution*),
+which closes most of that gap; what remains between native and wrapped is the framing itself: the role, the bubble, the
+rules and the job are tokens a terminal session never sends.
 
 ### Jobs and routing
 

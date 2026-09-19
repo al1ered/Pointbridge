@@ -274,7 +274,17 @@ public class RunnerTests {
         Path dir = Path.of("/tmp/work");
         List<String> read = CliAgent.claudeCommand(new AgentBackend.Turn(claude, AgentBackend.Purpose.DISCUSS, "SYS", "P", dir, false));
         check(read.subList(0, 5).equals(List.of("claude", "-p", "--output-format", "stream-json", "--verbose")), "claude base: " + read);
-        check(read.containsAll(List.of("--model", "haiku", "--append-system-prompt", "SYS")), "claude model/system: " + read);
+        check(read.containsAll(List.of("--model", "haiku")) && !read.contains("--append-system-prompt"), "claude model, and no appended system prompt: " + read);
+        // The role leads the prompt: an appended system prompt changes the prefix Claude Code's cache is keyed on.
+        check(CliAgent.input(new AgentBackend.Turn(claude, AgentBackend.Purpose.DISCUSS, "SYS", "P", dir, false)).matches("(?s)SYS.*P"), "claude gets the role in the prompt");
+        var resumingClaude = new AgentBackend.Turn(claude, AgentBackend.Purpose.CHAT, "SYS", "P", dir, true, null, List.of(), "sess-1");
+        check(CliAgent.input(resumingClaude, "SYS").equals("P"), "a continuing session isn't told its role again: " + CliAgent.input(resumingClaude, "SYS"));
+        check(CliAgent.input(resumingClaude, "OLD ROLE").matches("(?s)" + CliAgent.ROLE_CHANGED + ".*SYS.*P"), "a role edited meanwhile is sent again: " + CliAgent.input(resumingClaude, "OLD ROLE"));
+        check(CliAgent.input(resumingClaude, null).equals("P"), "a session we have no record of is left alone");
+        check(CliAgent.wrappedArgs(List.of("--strict-mcp-config", "--settings", "{}")).equals(List.of("--settings", "{}")), "a lone --strict-mcp-config only hides the user's MCP servers");
+        check(CliAgent.wrappedArgs(List.of("--strict-mcp-config", "--mcp-config", "/tmp/m.json")).equals(List.of("--strict-mcp-config", "--mcp-config", "/tmp/m.json")), "an agent with its own MCP config keeps it");
+        check(!CliAgent.claudeCommand(new AgentBackend.Turn(new Team.Agent("s", "S", "claude", "", "R", "", "", "--strict-mcp-config"), AgentBackend.Purpose.WORK, "SYS", "P", dir, true)).contains("--strict-mcp-config"),
+                "a wrapped work turn reaches the user's MCP servers");
         check(read.subList(read.size() - 6, read.size()).equals(List.of("--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")), "read-only tools last: " + read);
         check(!read.contains("acceptEdits"), "read-only turn has no edit permission");
         List<String> edit = CliAgent.claudeCommand(new AgentBackend.Turn(new Team.Agent("a", "A", "claude", "", "R", ""), AgentBackend.Purpose.WORK, "SYS", "P", dir, true));
@@ -1805,11 +1815,11 @@ public class RunnerTests {
         };
         var claudeTurn = new AgentBackend.Turn(new Team.Agent("a", "A", "claude", "", "R", ""), AgentBackend.Purpose.WORK, "SYS", "the prompt", dir, true);
         check("DONE".equals(agent.run(claudeTurn, listener, new AgentBackend.Cancel())), "fake claude run returns the result");
-        check(Files.readString(dir.resolve("stdin.txt")).equals("the prompt"), "prompt delivered on stdin");
+        check(Files.readString(dir.resolve("stdin.txt")).matches("(?s)SYS.*the prompt"), "role then prompt delivered on stdin: " + Files.readString(dir.resolve("stdin.txt")));
         check(Files.readString(dir.resolve("env.txt")).isBlank(), "CLAUDECODE / CLAUDE_CODE_ENTRYPOINT are removed for the child: " + Files.readString(dir.resolve("env.txt")));
         if (System.getenv("CLAUDECODE") == null) System.out.println("(note: CLAUDECODE is not set in this environment, so the env check is vacuous here)");
         check(raw.toString().lines().count() == 13 && r.count("edit") == 1, "raw lines forwarded and parsed, after the command line: " + raw.toString().lines().count());
-        check(raw.toString().startsWith("$ claude -p --output-format stream-json --verbose --thinking-display summarized --append-system-prompt '…' --permission-mode acceptEdits\n"), "the command goes to the output first: " + raw.toString().lines().findFirst().orElse(""));
+        check(raw.toString().startsWith("$ claude -p --output-format stream-json --verbose --thinking-display summarized --permission-mode acceptEdits\n"), "the command goes to the output first: " + raw.toString().lines().findFirst().orElse(""));
 
         // A long turn repeats every file it reads in stream-json: several megabytes is normal work, not a runaway.
         Path bulk = dir.resolve("bulk.jsonl");

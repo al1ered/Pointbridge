@@ -238,7 +238,8 @@ public class SessionTests {
 
             // A turn, then one delivered while it works.
             String first = agent.run(chat(ui, dir, "Hello STEPS=2", null), listener, new AgentBackend.Cancel());
-            check(first.equals("Handled Hello STEPS=2"), "first turn: " + first);
+            // The first message of a session carries the role (it is no longer an appended system prompt); later ones don't.
+            check(first.startsWith("Handled SYS") && first.endsWith("Hello STEPS=2"), "first turn: " + first);
             check(starts(log) == 1 && Files.readString(log).contains("input=True replay=True bg=1"), "started with stream-json input, replays and background tasks off: " + Files.readString(log));
             String sid = session.get();
             check(sid != null && sid.startsWith("sess-"), "session reported: " + sid);
@@ -248,7 +249,7 @@ public class SessionTests {
             Thread.sleep(250);
             check(agent.deliver("ui", "also the footer"), "delivered mid-turn");
             String combined = working.get(10, TimeUnit.SECONDS);
-            check(combined.startsWith("Handled Refactor STEPS=6 + also the footer") && combined.contains("knows Hello STEPS=2"), "one turn took both, in the same process and session: " + combined);
+            check(combined.startsWith("Handled Refactor STEPS=6 + also the footer") && combined.contains("Hello STEPS=2"), "one turn took both, in the same process and session: " + combined);
             check(starts(log) == 1, "the same process was reused: " + Files.readString(log));
             check(!agent.deliver("ui", "nobody is working"), "nothing to deliver to between turns");
 
