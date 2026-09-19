@@ -1,6 +1,9 @@
 package dev.pointbridge.remote.ui.chats
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +32,7 @@ import dev.pointbridge.remote.R
 import dev.pointbridge.remote.net.Ask
 import dev.pointbridge.remote.net.AskOption
 import dev.pointbridge.remote.net.Asks
+import dev.pointbridge.remote.net.Native
 import dev.pointbridge.remote.ui.Nav
 import dev.pointbridge.remote.ui.common.Button
 import dev.pointbridge.remote.ui.common.ButtonKind
@@ -37,6 +41,8 @@ import dev.pointbridge.remote.ui.common.Icon
 import dev.pointbridge.remote.ui.common.Txt
 import dev.pointbridge.remote.ui.common.pressable
 import dev.pointbridge.remote.ui.common.rowPress
+import dev.pointbridge.remote.ui.theme.Inter
+import dev.pointbridge.remote.ui.theme.Mono
 import dev.pointbridge.remote.ui.theme.Size
 import dev.pointbridge.remote.ui.theme.pal
 import kotlinx.coroutines.delay
@@ -72,21 +78,49 @@ fun QuestionCard(nav: Nav, ask: Ask, who: String, caps: Set<String>, modifier: M
     var detail by remember(ask.id) { mutableStateOf(false) }
     var picked by remember(ask.id) { mutableStateOf(emptySet<String>()) }
     var text by remember(ask.id) { mutableStateOf("") }
-    val accent = when (ask.kind) {
-        "permission" -> p.amber
-        "plan" -> p.blue
+    // Permission and plan cards come through as ordinary questions; what they offer is what tells them apart.
+    val plan = Native.plan(ask)
+    val permission = Native.permission(ask)
+    val accent = when {
+        permission -> p.amber
+        plan -> p.blue
+        ask.kind == "permission" -> p.amber
+        ask.kind == "plan" -> p.blue
         else -> p.text2
     }
+    val icon = when {
+        permission -> R.drawable.ic_lock
+        plan -> R.drawable.ic_list_tree
+        else -> R.drawable.ic_messages_square
+    }
+    // A permission's command or file, or the plan itself, sits under the first line.
+    val body = if (permission || plan) Native.body(ask) else ""
+    val headline = if (permission || plan) Native.headline(ask) else ask.question
     Column(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.pill).padding(horizontal = 12.dp, vertical = 11.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(R.drawable.ic_messages_square, accent, 14.dp)
+            Icon(icon, accent, 14.dp)
             Spacer(Modifier.width(7.dp))
-            Txt(ask.header?.take(24) ?: "$who is asking you", Size.small, accent, FontWeight.Medium, Modifier.weight(1f, fill = false))
+            Txt(
+                when {
+                    // The chat already says which agent this is, so the title stays short enough to read whole.
+                    permission -> "Wants to use " + (ask.header?.take(24) ?: "a tool")
+                    plan -> ask.header?.take(24) ?: Native.PLAN_HEADER
+                    else -> ask.header?.take(24) ?: "$who is asking you"
+                },
+                Size.small, accent, FontWeight.Medium, Modifier.weight(1f, fill = false),
+            )
             Spacer(Modifier.weight(1f))
             if (left != null && answered == null) Txt(left, Size.tiny, p.text3)
         }
         Spacer(Modifier.height(6.dp))
-        Txt(ask.question, Size.body, p.text, maxLines = Int.MAX_VALUE, lineHeight = 20.sp)
+        Txt(headline, Size.body, p.text, maxLines = Int.MAX_VALUE, lineHeight = 20.sp)
+        if (body.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            // The command or file in mono, a plan as it was written; both scroll on their own so the card stays a card.
+            Box(Modifier.fillMaxWidth().heightIn(max = if (plan) 260.dp else 150.dp).clip(RoundedCornerShape(9.dp)).background(p.c(0xff141414)).verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Txt(body, Size.small, p.text2, maxLines = Int.MAX_VALUE, lineHeight = 17.sp, family = if (plan) Inter else Mono)
+            }
+        }
         if (!ask.detail.isNullOrBlank()) {
             Txt(if (detail) "Hide why" else "Why?", Size.small, p.text2, FontWeight.Medium, Modifier.padding(top = 4.dp).pressable(pressedScale = .97f) { detail = !detail }.padding(vertical = 2.dp))
             if (detail) Txt(ask.detail, Size.small, p.text3, maxLines = Int.MAX_VALUE, lineHeight = 17.sp, modifier = Modifier.padding(top = 2.dp))

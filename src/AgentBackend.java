@@ -15,6 +15,9 @@ interface AgentBackend {
 
         /** Turns that coordinate rather than change code: meetings, plans, reports and routing. */
         boolean coordination() { return this == DISCUSS || this == DECIDE || this == REPORT || this == ROUTE; }
+
+        /** Turns the user talks into: a direct chat, or the work a job asked for. */
+        boolean conversational() { return this == CHAT || this == WORK; }
     }
 
     /**
@@ -66,6 +69,33 @@ interface AgentBackend {
         boolean conversational() { return purpose == Purpose.CHAT || purpose == Purpose.WORK; }
     }
 
+    /** One of the CLI's own slash commands, as it reports them (description and hint are blank when it says nothing). */
+    record Command(String name, String description, String hint) {}
+
+    /**
+     * What a native Claude Code session brought with it, as the CLI reports at the start of a turn: the model it resolved,
+     * the permission mode, where its own memory lives, and the commands, skills, MCP servers, plugins and subagents it
+     * loaded. Shown in the chat so the user can see the session is the one their terminal would give them.
+     */
+    record Harness(String sessionId, String model, String permissionMode, String outputStyle, String memoryDir,
+                   List<Command> commands, List<String> skills, List<String> mcpServers, List<String> plugins, List<String> agents) {
+        public Harness {
+            commands = commands == null ? List.of() : List.copyOf(commands);
+            skills = skills == null ? List.of() : List.copyOf(skills);
+            mcpServers = mcpServers == null ? List.of() : List.copyOf(mcpServers);
+            plugins = plugins == null ? List.of() : List.copyOf(plugins);
+            agents = agents == null ? List.of() : List.copyOf(agents);
+        }
+    }
+
+    /** A tool call the CLI wants approved: what it is, one line for the card, and the detail (a command, a path, a plan). */
+    record Permission(String tool, String summary, String detail) {}
+
+    /** How an asked-for permission was decided: allowed (perhaps for the rest of the chat), or refused with a reason. */
+    interface Decision {
+        void made(boolean allow, boolean always, String reason);
+    }
+
     /** Receives what the agent does while it works. Called on the backend's worker thread. */
     interface Listener {
         /** kind ∈ message, think, read, search, edit, command, task, workflow, ask, report, handoff, error. */
@@ -104,6 +134,15 @@ interface AgentBackend {
          * message delivered meanwhile). The turn's final reply comes from {@link AgentBackend#run} as usual.
          */
         default void interim(String text) { }
+
+        /** What the CLI loaded for this turn (native Claude mode): its commands, skills, memory and the rest. */
+        default void harness(Harness harness) { }
+
+        /**
+         * The CLI asks whether the agent may make this tool call, as it would in a terminal. The answer comes back through
+         * {@code decide} from any thread, so nothing blocks the stream. False when nobody can be asked: the caller refuses.
+         */
+        default boolean permission(Permission permission, Decision decide) { return false; }
     }
 
     /** Returns the agent's final reply. Throws {@link Interrupted} when {@link #interrupt} cut the turn short. */

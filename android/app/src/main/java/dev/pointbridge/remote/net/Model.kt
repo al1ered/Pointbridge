@@ -15,9 +15,25 @@ data class Agent(
     val warning: String? = null,
     /** The slash commands this agent's CLI offers, when the PC knows them (Claude Code's initialize handshake). */
     val commands: List<SlashCommand> = emptyList(),
+    /** Native Claude mode: this agent's chat is a Claude Code session of its own, unwrapped (REMOTE.md, Native Claude mode). */
+    val native: Boolean = false,
+    /** What that session loaded, once it has run a turn: null for a wrapped agent, or one that hasn't run yet. */
+    val session: AgentSession? = null,
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking" || status == "Discussing"
+
+    /** The commands to offer in this chat: a native session's own, else whatever the PC reported for the agent. */
+    val slashCommands: List<SlashCommand> get() = session?.commands?.takeIf { it.isNotEmpty() } ?: commands
 }
+
+/**
+ * A native agent's live Claude Code session (REMOTE.md, Native Claude mode): the model it resolved to, how it asks
+ * before acting, whether it loaded the project's memory, and the commands, skills and MCP servers it has.
+ */
+data class AgentSession(
+    val id: String, val model: String, val permissionMode: String, val outputStyle: String, val memory: Boolean,
+    val commands: List<SlashCommand> = emptyList(), val skills: List<String> = emptyList(), val mcp: List<String> = emptyList(),
+)
 
 /** A slash command an agent's CLI offers (REMOTE.md, /v1/state `team.agents[].commands`). */
 data class SlashCommand(val name: String, val description: String? = null, val argumentHint: String? = null)
@@ -270,6 +286,8 @@ data class Settings(
     val processView: String? = null,
     /** Budget mode: every Claude turn runs as sonnet, thinking at most at xhigh. The lever for a tight window. */
     val budget: Boolean = false,
+    /** Whether new Claude agents start in native mode. Null from desktops without native mode at all. */
+    val nativeDefault: Boolean? = null,
 )
 
 data class ChangeFile(val code: String, val badge: String, val path: String, val from: String?, val adds: Int, val dels: Int, val binary: Boolean)
@@ -427,6 +445,7 @@ object Parse {
                 settings.s("theme", "pointbridge-dark"), settings.s("backdrop", "gravity"), settings.s("sounds", "normal"),
                 settings.optBoolean("reducedMotion"), settings.optBoolean("isolateRuns", true), settings.optInt("discussionRounds", 1),
                 settings.str("processView"), settings.optBoolean("budget"),
+                if (settings.has("nativeDefault")) settings.optBoolean("nativeDefault") else null,
             ),
             team = Team(
                 team.s("rootId"), team.optBoolean("unsaved"),
@@ -522,9 +541,20 @@ object Parse {
         o.s("id"), o.s("name"), o.s("provider"), o.s("model"), o.s("role"), o.s("parent"), o.s("icon", o.s("provider")),
         o.f("x"), o.f("y"), o.str("status"), o.str("doing"), o.s("effort"), o.s("args"), o.optBoolean("routes"),
         o.str("warning")?.takeIf { it.isNotBlank() },
-        o.optJSONArray("commands").objects { SlashCommand(it.s("name"), it.str("description")?.takeIf { d -> d.isNotBlank() }, it.str("argumentHint")?.takeIf { h -> h.isNotBlank() }) }
-            .filter { it.name.isNotBlank() },
+        commands(o.optJSONArray("commands")),
+        o.optBoolean("native"),
+        o.optJSONObject("session")?.let { h ->
+            AgentSession(h.s("id"), h.s("model"), h.s("permissionMode"), h.s("outputStyle"), h.optBoolean("memory"),
+                commands(h.optJSONArray("commands")), h.optJSONArray("skills").strings().filter { it.isNotBlank() },
+                h.optJSONArray("mcp").strings().filter { it.isNotBlank() })
+        },
     )
+
+    private fun commands(a: org.json.JSONArray?) = a.objects {
+        // The PC calls the argument hint `hint` under a session and `argumentHint` on the agent; take either.
+        SlashCommand(it.s("name"), it.str("description")?.takeIf { d -> d.isNotBlank() },
+            (it.str("hint") ?: it.str("argumentHint"))?.takeIf { h -> h.isNotBlank() })
+    }.filter { it.name.isNotBlank() }
 
     fun bubble(o: JSONObject): Bubble {
         val parent = o.s("parent")

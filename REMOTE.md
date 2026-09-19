@@ -60,7 +60,7 @@ The snapshot, the same object the `state` event carries:
   "team": {
     "rootId": "b1", "unsaved": false,
     "agents": [{"id": "lead", "name": "Project lead", "provider": "claude", "model": "", "role": "…",
-                "parent": "", "effort": "high", "args": "--add-dir ../shared", "routes": false, "warning": null, "icon": "claude",
+                "parent": "", "effort": "high", "args": "--add-dir ../shared", "routes": false, "native": false, "warning": null, "icon": "claude",
                 "x": -14.0, "y": 0.0, "status": "Working", "doing": "Editing Foo.java"}],
     "bubbles": [{"id": "b1", "name": "Management", "parent": "", "parents": [], "talk": [], "lead": "lead", "members": ["lead", "planner"],
                  "x": 0.0, "y": 0.0},
@@ -239,8 +239,8 @@ and reloads `/v1/state` on reconnect.
 | `/v1/capture/screen` | `{}` | screenshots the PC's screen (`grim` on Wayland) into a new attachment. Answers `data:` the attachment |
 | `/v1/run/stop` | `{"job"?,"agent"?,"key"?,"mode"?}` | **Stop, in every shape, means interrupt**: the turns end now, every agent keeps its session, and the job starts nothing further (see [Jobs](#jobs)). `job`: that job (`ok:false` `That job isn't running.` otherwise). `agent`: that agent's turn only — its job carries on, and turns waiting for it go ahead (`ok:false` when it isn't running a turn). `key`: what works in that chat; when no job works there but the chat's own agent is running a turn for a team job, that turn alone. With none of the three: every job. Only `mode: "kill"` force stops (the CLIs are ended outright; the sessions are still kept). Any other `mode` is `400`. Answers `{"ok":true,"acted":<how many>,"message":"…"}` — `Interrupted the job — send a message to continue.`, `Interrupted 2 jobs — send a message to continue.`, `Interrupted <Agent>'s turn.`, `Force stopped the job.`, `Force stopped everything.`, `Force stopped <Agent>'s turn.`, or `Nothing is running.` / `Nothing is running here.` with `acted: 0`. **An empty body no longer kills**: 0.9.9 and older treat `{}` as force-stop-everything, so send `{"mode":"interrupt"}` explicitly unless `caps` contains `stopModes` |
 | `/v1/team/save` | `{}` | saves the team and bubbles |
-| `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?, "routes"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
-| `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?,"routes"?}` | like the agent editor's Save. Leaving out `effort`, `args` or `routes` keeps the agent's current value; an effort the new provider doesn't offer is then cleared. Refused while the agent is working or has work waiting |
+| `/v1/agent/add` | `{"bubble"?, "name", "provider", "model"?, "role"?, "effort"?, "args"?, "routes"?, "native"?}` | adds an agent: into `bubble`, or into a new bubble under the main one when absent. Placed beside the bubble. Answers `data: {"id"}` |
+| `/v1/agent/update` | `{"id","name","provider","model"?,"role"?,"effort"?,"args"?,"routes"?,"native"?}` | like the agent editor's Save. Leaving out `effort`, `args`, `routes` or `native` keeps the agent's current value; an effort the new provider doesn't offer is then cleared. Refused while the agent is working or has work waiting |
 | `/v1/agent/remove` | `{"id"}` | like *Remove agent* |
 | `/v1/agent/lead` | `{"id","lead"?:true\|false}` | the *Team lead* switch: `true` (the default) makes the agent its team's lead; `false` hands the lead to the next member. No change (and no `message`) when it already is or isn't the lead; refused for an agent alone in its team |
 | `/v1/agent/drop` | `{"ids":[…], "bubble"?:"…", "x", "y"}` | a canvas drop, mirroring `CanvasView.releaseAgents`: into `bubble` when given, else a new bubble at `x,y` (a bubble's whole membership just moves) |
@@ -870,3 +870,56 @@ without a new APK. Progress is kept in the data folder (`learn/progress.json`, g
   `{"draft":{"exercise","files"}}` (saves unfinished code), `{"placement":{"answers":{"questionId":optionIndex}}}`,
   `{"hints":{"exercise","shown"?:n,"ai"?:["…"]}}` (`shown` is clamped to the written hints and never goes down; `ai`
   replaces the list only when it isn't shorter), `{"reset":true}`. Answers the updated progress.
+
+## Native Claude mode
+
+An agent with `native: true` (Claude Code only) is not wrapped: its chat is a Claude Code session of its own, the one a
+terminal in the project folder would give. Pointbridge sends no system prompt, role, rules or ask block, and adds no
+permission mode or tool lists, so the CLI applies the user's `CLAUDE.md` and memory, skills, plugins, MCP servers, hooks,
+output style and slash commands. `--strict-mcp-config` and Pointbridge's own `--settings` keys (`advisorModel`,
+`workflowKeywordTriggerEnabled`, `workflowSizeGuideline` and a `Workflow` deny) are dropped from the agent's extra
+arguments; everything else the user wrote, `--dangerously-skip-permissions` included, still applies. The one flag
+Pointbridge adds is `--permission-prompt-tool stdio` on the live session, which is what lets the CLI put a permission
+question to the user at all (without it anything that would ask is refused on the spot).
+
+`native` is read and written by `/v1/agent/add` and `/v1/agent/update` like any other agent field, and it only means
+anything when `provider` is `claude`.
+
+- **Sessions.** One session per chat, continued across restarts (`chats/sessions.properties`), so the CLI's prompt cache
+  carries the conversation instead of it being rebuilt. Measured on three trivial follow-ups: one native session cost
+  $0.028 in total, three wrapped one-shot turns $0.053.
+- **Turns.** A native agent takes chat and work turns only. A job a lead assigns arrives in its chat as the task text with
+  one line saying who asked. Planning, meetings, reports, routing and consults still use Pointbridge's prompts, since those
+  speak its TASK and report protocol; put a native agent alone in its bubble to keep it out of them.
+- **Settings.** `settings.nativeDefault` (in `/v1/settings`) makes new Claude agents native.
+
+### Snapshot
+An agent that has run a native turn gains `session` in the state snapshot (it changes with the state like any other
+field, so a client that diffs state sees a new session without a separate event):
+
+```json
+{"session": {"id": "9f3…", "model": "claude-opus-5", "permissionMode": "default", "outputStyle": "default",
+             "memory": true,
+             "commands": [{"name": "context", "description": "Show context usage", "hint": ""}],
+             "skills": ["pointbridge-screenshot"], "mcp": []}}
+```
+
+`commands` is what that session reports (the CLI answers Pointbridge's `initialize` request, which costs no tokens): show
+them as a `/` menu in the composer of that agent's chat. A typed `/command` is sent through as written — the CLI runs it
+and answers in the chat; local ones like `/context` or `/usage` use no tokens. The card the desktop posts once per session
+("… is a Claude Code session of its own: …") arrives as an ordinary system message.
+
+### Permissions and plans
+In native mode the CLI asks before it acts, as a terminal does. Each request arrives as the question card that already
+exists (`asks` in the snapshot, the `ask` event, answered with `/v1/ask/answer`), with:
+
+- `header` the tool's name (`Bash`, `Write`, …) and the text "Run …?" plus the command or the file;
+- options **Allow**, **Always in this chat**, **Deny**. "Always in this chat" allows that tool for the rest of the chat
+  without asking again.
+- A plan (`ExitPlanMode`) comes with header **Plan ready**, the plan as the text, and options **Start building** and
+  **Keep planning**.
+- Nobody answering within the usual question deadline refuses the call, and the agent is told so and carries on.
+
+An agent with `--dangerously-skip-permissions` in its extra arguments never asks, exactly as in a terminal — which is
+what a native agent working unattended on team jobs wants, since an unanswered card refuses the tool and the job comes
+back with nothing done.

@@ -539,6 +539,64 @@ final class HelpDesk {
      * A question put to the person: it needs no connection and no teammate, it waits far longer than a consult, and when
      * nobody answers it the turn is told to carry on rather than failed — a sleeping user must never cost a job.
      */
+    /** What a permission card offers. "Always" holds for the rest of the chat, and is remembered by the runner. */
+    static final String ALLOW = "Allow", ALWAYS = "Always in this chat", DENY = "Deny";
+    static final String PLAN_GO = "Start building", PLAN_MORE = "Keep planning";
+    /** The header a plan's card carries, which is also how the chat knows to show the whole plan rather than four lines. */
+    static final String PLAN_HEADER = "Plan ready";
+
+    /**
+     * Puts a tool the CLI wants to run (native Claude mode) to the user as a question card, and answers {@code decide} when
+     * they choose, or refuses after {@link #userAskMillis} with nobody answering. Nothing blocks: the CLI's reader thread
+     * writes the control response from the waiter. False when the agent has no turn that can ask, so the caller refuses.
+     */
+    boolean permission(String agentId, AgentBackend.Permission p, AgentBackend.Decision decide) {
+        Askable a = askables.get(agentId);
+        if (a == null || a.closed) return false;
+        boolean plan = "ExitPlanMode".equals(p.tool());
+        List<String> options = plan ? List.of(PLAN_GO, PLAN_MORE) : List.of(ALLOW, ALWAYS, DENY);
+        String detail = p.detail() == null || p.detail().isBlank() ? "" : "\n\n" + RunnerPrompts.clip(p.detail(), plan ? 4000 : 1200);
+        String text = (plan ? "The plan is ready." : p.summary() + "?") + detail;
+        Question q;
+        synchronized (this) {
+            q = new Question(NUMBERS.incrementAndGet(), a, null, live(a).groupOf(agentId), null, text);
+            q.kind = "question";
+            q.header = plan ? PLAN_HEADER : RunnerPrompts.oneLine(p.tool(), HEADER_MAX);
+            q.options = options;
+            q.deadlineAt = System.currentTimeMillis() + userAskMillis;
+            a.questions.add(q);
+            questions.put(q.number, q);
+        }
+        changed(q);
+        host.activity(agentId, "ask", (plan ? "Asked you about its plan" : "Asked you to allow " + p.tool()), null);
+        Question asked = q;
+        Thread.ofVirtual().name("pointbridge-permission-" + q.number).start(() -> {
+            try {
+                if (!asked.done.await(Math.max(1_000, userAskMillis + 1_500), TimeUnit.MILLISECONDS)) noAnswer(asked);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            String answer = asked.answer == null ? "" : asked.answer.strip();
+            boolean allow = answer.equals(ALLOW) || answer.equals(ALWAYS) || answer.equals(PLAN_GO);
+            boolean always = answer.equals(ALWAYS);
+            String reason = allow ? null : answer.equals(PLAN_MORE)
+                    ? "The user wants you to keep planning: stay in plan mode and refine it."
+                    : answer.isBlank() || answer.equals(noAnswer()) ? "Nobody answered, so this wasn't allowed; carry on without it and say what you skipped."
+                    : "The user said no: " + RunnerPrompts.oneLine(answer, 200);
+            decide.made(allow, always, reason);
+        });
+        Thread.ofVirtual().name("pointbridge-permission-timeout-" + q.number).start(() -> {
+            try {
+                Thread.sleep(Math.max(100, userAskMillis));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            noAnswer(asked);
+        });
+        return true;
+    }
+
     private Reply askUser(Askable a, Request r, String text, IntConsumer ack) {
         List<String> options = new ArrayList<>();
         String raw = r.options() == null ? "" : r.options().strip();

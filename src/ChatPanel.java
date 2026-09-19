@@ -447,12 +447,13 @@ final class ChatPanel {
         float composerH = composerHeight(thread, w - 24);
         float composerY = y + h - 12 - composerH;
         RunnerHost.Ask question = openQuestion(key);
-        float askH = question == null ? 0 : questionHeight(question, w - 24);
+        int askMax = question == null ? 0 : askLines(question, h);
+        float askH = question == null ? 0 : questionHeight(question, w - 24, askMax);
         float askY = composerY - askH - 8;
         float top = y + HEADER + 1;
         drawMessages(key, thread, x, top, w, (askH > 0 ? askY : composerY) - 8 - top);
         drawHeader(key, thread, x, y, w);
-        if (question != null) drawQuestion(question, x + 12, askY, w - 24, askH);
+        if (question != null) drawQuestion(question, x + 12, askY, w - 24, askH, askMax);
         drawComposer(key, thread, x + 12, composerY, w - 24, composerH);
     }
 
@@ -1663,9 +1664,18 @@ final class ChatPanel {
 
     private static final float ASK_PAD = 12, ASK_OPTION = 28;
 
-    private float questionHeight(RunnerHost.Ask ask, float w) {
+    /**
+     * How many lines of the question the card shows. A plan (native Claude mode's ExitPlanMode) is there to be read before
+     * it is approved, so it gets as many as fit in the top half of the chat rather than the four a short question needs.
+     */
+    private int askLines(RunnerHost.Ask ask, float h) {
+        if (!HelpDesk.PLAN_HEADER.equals(ask.header())) return 4;
+        return Math.max(4, Math.min(16, (int) ((h * .5f - 120) / 18)));
+    }
+
+    private float questionHeight(RunnerHost.Ask ask, float w, int max) {
         int lines = app.ui.layout(ask.question(), w - 2 * ASK_PAD, 12.5f).size();
-        float text = Math.min(4, Math.max(1, lines)) * 18;
+        float text = Math.min(max, Math.max(1, lines)) * 18;
         float options = ask.options().isEmpty() ? 20 : optionRows(ask, w) * (ASK_OPTION + 6);
         return ASK_PAD + 16 + text + 6 + options + ASK_PAD;
     }
@@ -1686,7 +1696,7 @@ final class ChatPanel {
     }
 
     /** The card: who is asking, what they asked, and the answers they offered (keys 1-6 pick one). */
-    private void drawQuestion(RunnerHost.Ask ask, float x, float y, float w, float h) {
+    private void drawQuestion(RunnerHost.Ask ask, float x, float y, float w, float h, int max) {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         Render2D.fillRound(gpu, x, y, w, h, 12, 0xff1b1a16);
@@ -1721,13 +1731,13 @@ final class ChatPanel {
         }
         float qy = ty + 18;
         List<int[]> lines = ui.layout(ask.question(), w - 2 * ASK_PAD, 12.5f);
-        for (int i = 0; i < Math.min(4, lines.size()); i++) {
+        for (int i = 0; i < Math.min(max, lines.size()); i++) {
             int[] span = lines.get(i);
             String line = ask.question().substring(span[0], span[1]);
-            if (i == 3 && lines.size() > 4) line = gpu.ellipsize(line + " …", w - 2 * ASK_PAD, 12.5f, GpuContext.REGULAR);
+            if (i == max - 1 && lines.size() > max) line = gpu.ellipsize(line + " …", w - 2 * ASK_PAD, 12.5f, GpuContext.REGULAR);
             gpu.textMid(line, x + ASK_PAD, qy + i * 18, 12.5f, Ui.TEXT, GpuContext.REGULAR);
         }
-        float oy = qy + Math.min(4, Math.max(1, lines.size())) * 18 + 6;
+        float oy = qy + Math.min(max, Math.max(1, lines.size())) * 18 + 6;
         if (ask.options().isEmpty()) {
             gpu.textMid("Your next message here answers #" + ask.id() + ".", x + ASK_PAD, oy + 8, 11.5f, Ui.TEXT_3, GpuContext.REGULAR);
             return;
@@ -1774,6 +1784,51 @@ final class ChatPanel {
         return pendingHeight(thread, w) + field + 36;
     }
 
+    /** How many slash commands the menu shows at once; the rest need more typing. */
+    private static final int SLASH_ROWS = 7;
+
+    /**
+     * The CLI's own slash commands, over the composer, while a native agent's chat is being typed a command into: the same
+     * list a terminal offers, from what that session reported. Clicking one writes it into the message; Pointbridge sends
+     * it through untouched, and the CLI runs it (many, like /context, cost no tokens at all).
+     */
+    private void drawSlashMenu(String key, Conversations.Thread thread, float x, float y, float w) {
+        if (Conversations.isBubble(key) || app.execution == null) return;
+        String draft = thread.draft.value();
+        if (!draft.startsWith("/") || draft.contains("\n") || draft.contains(" ")) return;
+        Team.Agent agent = app.agent(Conversations.targetId(key));
+        if (agent == null || !agent.nativeClaude()) return;
+        AgentBackend.Harness harness = app.execution.harness(agent.id());
+        if (harness == null || harness.commands().isEmpty()) return;
+        String typed = draft.substring(1).toLowerCase(java.util.Locale.ROOT);
+        List<AgentBackend.Command> matches = new ArrayList<>();
+        for (AgentBackend.Command c : harness.commands()) if (c.name().toLowerCase(java.util.Locale.ROOT).startsWith(typed)) matches.add(c);
+        if (matches.isEmpty()) return;
+        int shown = Math.min(SLASH_ROWS, matches.size());
+        float row = 26, pad = 6, height = shown * row + pad * 2 + (matches.size() > shown ? 16 : 0);
+        float top = y - height - 8;
+        GpuContext gpu = app.gpu;
+        Render2D.fillRound(gpu, x, top, w, height, 12, 0xff1b1b1b);
+        for (int i = 0; i < shown; i++) {
+            AgentBackend.Command c = matches.get(i);
+            float ry = top + pad + i * row;
+            String id = "chat.slash." + c.name();
+            app.ui.region(id, x + 4, ry, w - 8, row, Ui.CURSOR_HAND, () -> {
+                thread.draft.set("/" + c.name() + " ");
+                focusComposer();
+            });
+            float hoverT = app.ui.ease("hover." + id, app.ui.hover(id));
+            if (hoverT > .01f) Render2D.fillRound(gpu, x + 4, ry, w - 8, row, 8, Ui.mix(0xff1b1b1b, 0xff262626, hoverT));
+            gpu.textMid("/" + c.name(), x + 12, ry + row / 2, 12f, Ui.TEXT, GpuContext.REGULAR);
+            float nameWidth = gpu.textWidth("/" + c.name(), 12f, GpuContext.REGULAR);
+            String detail = c.hint() != null && !c.hint().isBlank() ? c.hint() : c.description();
+            if (detail != null && !detail.isBlank())
+                gpu.textMid(gpu.ellipsize(detail, w - nameWidth - 34, 11f, GpuContext.REGULAR), x + 20 + nameWidth, ry + row / 2, 11f, Ui.TEXT_3, GpuContext.REGULAR);
+        }
+        if (matches.size() > shown)
+            gpu.textMid((matches.size() - shown) + " more — keep typing", x + 12, top + height - pad - 8, 11f, Ui.TEXT_4, GpuContext.REGULAR);
+    }
+
     /** The composer box: the message field on top, a send (or stop) button in its bottom corner. */
     private void drawComposer(String key, Conversations.Thread thread, float x, float y, float w, float h) {
         Ui ui = app.ui;
@@ -1787,6 +1842,7 @@ final class ChatPanel {
 
         float chips = pendingHeight(thread, w);
         if (chips > 0) drawPending(thread, x, y, w);
+        drawSlashMenu(key, thread, x, y, w);
         var root = app.layout.root();
         String placeholder = group && root != null && root.id.equals(id) ? "Do something (hopefully)..." : "Message " + title(key) + "…";
         ui.textField("composer", thread.draft, x, y + chips, w, h - 32 - chips, placeholder, SIZE, 13, 12, false);

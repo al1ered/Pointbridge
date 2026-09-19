@@ -296,7 +296,46 @@ final class ChatDemo {
                 c.post(Conversations.agentKey("ui"), "system", "Interrupted by you. Send a message to continue.", Conversations.Kind.SYSTEM, 0);
                 return "interrupted";
             }
+            // Native Claude mode: the agent's own session, its / commands, and the CLI asking before it acts.
+            case 19 -> {
+                app.chat.open("agent:core-dev");
+                app.updateAgent("core-dev", app.agent("core-dev").name(), "claude", "opus", app.agent("core-dev").role(),
+                        app.agent("core-dev").effort(), app.agent("core-dev").args(), null, true);
+                app.execution = new Native(busy(app.execution, false));
+                c.post(Conversations.agentKey("core-dev"), "system", app.agent("core-dev").name()
+                        + " is a Claude Code session of its own: claude-opus-5 · 4 skills · 8 commands · MCP: gmail (connected) · memory on.",
+                        Conversations.Kind.SYSTEM, 0);
+                c.post(Conversations.agentKey("core-dev"), "user", "/context", Conversations.Kind.TEXT, 0);
+                c.post(Conversations.agentKey("core-dev"), "core-dev",
+                        "Context: 38,412 / 200,000 tokens (19%)\n  System prompt  2.1k\n  CLAUDE.md      4.8k\n  Tools         11.3k\n  Messages      20.2k",
+                        Conversations.Kind.TEXT, 0);
+                return "native-session";
+            }
+            case 20 -> {
+                c.thread(Conversations.agentKey("core-dev")).draft.set("/c");
+                app.ui.focus("composer");
+                return "native-slash";
+            }
+            case 21 -> {
+                c.thread(Conversations.agentKey("core-dev")).draft.set("");
+                app.ui.focus(null);
+                app.askChanged(permissionAsk(23, "Bash", "Run ./gradlew test?\n\n./gradlew test --tests \"*RunnerTests\"",
+                        List.of(HelpDesk.ALLOW, HelpDesk.ALWAYS, HelpDesk.DENY)));
+                return "native-permission";
+            }
+            case 22 -> {
+                app.askChanged(answered(permissionAsk(23, "Bash", "Run ./gradlew test?", List.of(HelpDesk.ALLOW, HelpDesk.ALWAYS, HelpDesk.DENY)), HelpDesk.ALLOW));
+                app.askChanged(permissionAsk(24, HelpDesk.PLAN_HEADER, "The plan is ready.\n\n1. Move the icon set to assets/icons/svg and keep the 2\u00d7 PNGs as a fallback.\n"
+                        + "2. Teach Icons.load to prefer the SVG and fall back by name.\n3. Update the three call sites in Overlays and ChatPanel.\n"
+                        + "4. Run the UI tests and the GPU smoke, and check the editor screenshots.",
+                        List.of(HelpDesk.PLAN_GO, HelpDesk.PLAN_MORE)));
+                return "native-plan";
+            }
             default -> {
+                app.askChanged(answered(permissionAsk(24, HelpDesk.PLAN_HEADER, "The plan is ready.", List.of(HelpDesk.PLAN_GO, HelpDesk.PLAN_MORE)), HelpDesk.PLAN_GO));
+                app.updateAgent("core-dev", app.agent("core-dev").name(), app.agent("core-dev").provider(), app.agent("core-dev").model(),
+                        app.agent("core-dev").role(), app.agent("core-dev").effort(), app.agent("core-dev").args(), null, false);
+                if (app.execution instanceof Native nativeExec) app.execution = nativeExec.real;
                 Palette.apply(Palette.THEMES.getFirst());
                 app.chat.openProcess(WORKFLOW, false);
                 app.chat.openProcess(ASKING, false);
@@ -323,6 +362,37 @@ final class ChatDemo {
         long now = System.currentTimeMillis();
         return new RunnerHost.Ask(id, "ui-dev", "b2", "you", null, null, question, "waiting", now, 0, null,
                 "question", header, offered, false, null, now + 18 * 60_000, null);
+    }
+
+    /** A tool the CLI wants to run in native Claude mode, as HelpDesk puts it to the user. */
+    private static RunnerHost.Ask permissionAsk(int id, String header, String question, List<String> options) {
+        List<RunnerHost.Ask.Option> offered = new ArrayList<>();
+        for (String label : options) offered.add(new RunnerHost.Ask.Option(label, null));
+        long now = System.currentTimeMillis();
+        return new RunnerHost.Ask(id, "core-dev", "b3", "you", null, null, question, "waiting", now, 0, null,
+                "question", header, offered, false, null, now + 27 * 60_000, null);
+    }
+
+    /** What a native session reports it loaded, so the chat's / menu and its card have something to show. */
+    private record Native(Execution real) implements Execution {
+        public boolean busy() { return real.busy(); }
+        public void sendToBubble(String bubbleId, String text) { }
+        public void sendToAgent(String agentId, String text) { }
+        public void stop() { }
+        public AgentBackend.Harness harness(String agentId) {
+            if (!"core-dev".equals(agentId)) return real.harness(agentId);
+            return new AgentBackend.Harness("9f3c81d2", "claude-opus-5", "default", "default", "~/.claude/projects/pointbridge/memory/",
+                    List.of(new AgentBackend.Command("compact", "Clear the conversation history but keep a summary", ""),
+                            new AgentBackend.Command("config", "Open config panel", ""),
+                            new AgentBackend.Command("context", "Visualize current context usage as a colored grid", ""),
+                            new AgentBackend.Command("cost", "Show the total cost and duration of the current session", ""),
+                            new AgentBackend.Command("clear", "Clear conversation history and free up context", ""),
+                            new AgentBackend.Command("agents", "Manage agent configurations", ""),
+                            new AgentBackend.Command("memory", "Edit Claude memory files", ""),
+                            new AgentBackend.Command("usage", "Show plan usage limits", "")),
+                    List.of("pointbridge-screenshot", "pointbridge-screen-record", "pointbridge-web-check", "pointbridge-share"),
+                    List.of("gmail (connected)"), List.of(), List.of("Explore", "Plan"));
+        }
     }
 
     private static RunnerHost.Ask answered(RunnerHost.Ask ask, String answer) {

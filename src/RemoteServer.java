@@ -1521,6 +1521,7 @@ final class RemoteServer {
         out.key("settings").begin().key("theme").value(Palette.current().id()).key("backdrop").value(backdropName(app.backdrop))
                 .key("sounds").value(soundsName(app.sounds)).key("reducedMotion").value(app.reducedMotion)
                 .key("isolateRuns").value(app.isolateRuns).key("discussionRounds").value(app.discussionRounds).key("budget").value(app.budgetMode)
+                .key("nativeDefault").value(app.nativeDefault)
                 .key("effortFromDifficulty").value(app.effortFromDifficulty)
                 .key("processView").value(GpuWorkspace.processViewName(app.processView)).end();
 
@@ -1574,10 +1575,28 @@ final class RemoteServer {
             String icon = Icons.provider(a.provider(), a.model());
             out.begin().key("id").value(a.id()).key("name").value(a.name()).key("provider").value(a.provider()).key("model").value(a.model())
                     .key("role").value(a.role()).key("parent").value(a.parent()).key("effort").value(a.effort()).key("args").value(a.args()).key("routes").value(a.routes())
+                    .key("native").value(a.nativeMode())
                     .key("warning").value(Providers.effortWarning(a.provider(), a.model(), a.effort(), a.args()))
                     .key("icon").value(icon.substring(icon.indexOf('/') + 1))
                     .key("status").value(app.statuses.get(a.id())).key("doing").value(app.doing.get(a.id()));
             if (positions) out.key("x").value(p == null ? Float.NaN : half(p.x)).key("y").value(p == null ? Float.NaN : half(p.y));
+            // What a native session loaded, once it has run a turn: its commands feed the phone's / menu.
+            AgentBackend.Harness h = a.nativeClaude() ? app.execution.harness(a.id()) : null;
+            if (h != null) {
+                out.key("session").begin().key("id").value(h.sessionId()).key("model").value(h.model())
+                        .key("permissionMode").value(h.permissionMode()).key("outputStyle").value(h.outputStyle())
+                        .key("memory").value(h.memoryDir() != null && !h.memoryDir().isBlank());
+                out.key("commands").beginArray();
+                for (AgentBackend.Command c : h.commands()) out.begin().key("name").value(c.name()).key("description").value(c.description()).key("hint").value(c.hint()).end();
+                out.endArray();
+                out.key("skills").beginArray();
+                for (String skill : h.skills()) out.value(skill);
+                out.endArray();
+                out.key("mcp").beginArray();
+                for (String server : h.mcpServers()) out.value(server);
+                out.endArray();
+                out.end();
+            }
             out.end();
         }
         out.endArray().key("bubbles").beginArray();
@@ -2450,21 +2469,27 @@ final class RemoteServer {
                 String model = blank(optionalText(body, "model", 120)), role = blank(optionalText(body, "role", 4000));
                 String effort = effort(body, provider, ""), args = args(body, "");
                 boolean routes = flag(body, "routes", false);
+                Boolean nativeMode = body.containsKey("native") ? flag(body, "native", false) : null;
                 if (name.isBlank()) throw new HttpError(400, "name is empty");
-                yield () -> app.addAgent(bubble, name.strip(), provider, model, role, effort, args, routes);
+                yield () -> {
+                    String id = app.addAgent(bubble, name.strip(), provider, model, role, effort, args, routes);
+                    if (id != null && nativeMode != null) app.updateAgent(id, name.strip(), provider, model, role, effort, args, routes, nativeMode);
+                    return id;
+                };
             }
             case "/v1/agent/update" -> {
                 String id = text(body, "id", 200), name = text(body, "name", 80), provider = provider(body);
                 String model = blank(optionalText(body, "model", 120)), role = blank(optionalText(body, "role", 4000));
                 String effort = effort(body, provider, null), args = args(body, null);
                 Boolean routes = body.containsKey("routes") ? flag(body, "routes", false) : null;
+                Boolean nativeMode = body.containsKey("native") ? flag(body, "native", false) : null;
                 if (name.isBlank()) throw new HttpError(400, "name is empty");
                 yield () -> {
                     Team.Agent old = agentOrRefuse(id);
                     if (!app.editable(List.of(id))) return null;
                     // Effort, args and routes left out keep their values (older phones don't send them); an effort the new provider lacks is cleared.
                     String keptEffort = effort != null ? effort : Providers.byId(provider).hasEffort(old.effort()) ? old.effort() : "";
-                    app.updateAgent(id, name.strip(), provider, model, role, keptEffort, args != null ? args : old.args(), routes);
+                    app.updateAgent(id, name.strip(), provider, model, role, keptEffort, args != null ? args : old.args(), routes, nativeMode);
                     app.overlays.toast("Saved " + name.strip(), Overlays.OK);
                     return null;
                 };
@@ -2998,6 +3023,10 @@ final class RemoteServer {
                 case "budget" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "budget is true or false");
                     changes.add(() -> app.setBudget(b));
+                }
+                case "nativeDefault" -> {
+                    if (!(v instanceof Boolean b)) throw new HttpError(400, "nativeDefault is true or false");
+                    changes.add(() -> app.setNativeDefault(b));
                 }
                 case "effortFromDifficulty" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "effortFromDifficulty is true or false");

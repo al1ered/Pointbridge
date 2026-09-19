@@ -410,6 +410,15 @@ final class RunnerPrompts {
     }
 
     /** Several messages that waited for one turn, as one block (a single message stays as it is). */
+    /**
+     * A job for a native Claude agent: the task as written, with one line saying who asked, and nothing else. No role, no
+     * rules and no report format — the session answers as it would to a person typing in a terminal.
+     */
+    static String handedOver(String task, String assignedBy) {
+        String who = assignedBy == null || assignedBy.isBlank() ? null : assignedBy.strip();
+        return (who == null ? "" : "From " + who + ":\n\n") + task.strip();
+    }
+
     static String messages(List<String> texts) {
         if (texts.size() == 1) return texts.getFirst();
         StringBuilder b = new StringBuilder(MESSAGES);

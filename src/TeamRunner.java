@@ -52,6 +52,12 @@ final class TeamRunner implements Execution {
     private final Set<String> interruptedChats = ConcurrentHashMap.newKeySet();
     /** The workspace whose sessions are loaded, so a project switch reads that project's file instead of reusing this one's. */
     private Path sessionsFor;
+    /** "chat|tool" pairs the user allowed for the rest of the chat (native Claude mode). */
+    private final Set<String> allowedAlways = ConcurrentHashMap.newKeySet();
+    /** What each native agent's CLI last reported it loaded, for the snapshot and the chat's session card. */
+    private final Map<String, AgentBackend.Harness> harnesses = new ConcurrentHashMap<>();
+    /** Session ids whose card was already posted, so a chat says it once per conversation. */
+    private final Set<String> harnessShown = ConcurrentHashMap.newKeySet();
     /** How the last message to each chat went ({@link #lastDelivery}). */
     private final Map<String, String> deliveries = new ConcurrentHashMap<>();
     /** Each agent's latest work, chat or report reply (clipped), which its consults get as context. */
@@ -934,10 +940,14 @@ final class TeamRunner implements Execution {
                 List<Conversations.Message> recent = host.recent(key, RunnerPrompts.TRANSCRIPT + taken.size());
                 List<RunnerPrompts.Line> history = lines(job, withoutLastUser(recent, taken.size()));
                 RunnerHost.Snapshot live = live(job);
+                // Native Claude mode: the CLI gets what the user typed and nothing else. Its own session holds the
+                // conversation, its CLAUDE.md and memory hold the project, and a slash command must arrive as written.
+                if (a.nativeClaude()) return RunnerPrompts.messages(said);
                 told[0] = askBlock(live, a);
                 told[1] = HelpDesk.fingerprint(live, a);
                 return RunnerPrompts.chat(job.context(), a, history, RunnerPrompts.messages(said), afterInterrupt, told[0]);
             }, a -> {
+                if (a.nativeClaude()) return RunnerPrompts.messages(texts.apply(a));
                 String continued = RunnerPrompts.chatContinued(RunnerPrompts.messages(texts.apply(a)), afterInterrupt);
                 String before = askTold.getOrDefault(sessionKey(chat(job.team, key), a.id()), "");
                 return told[1] == null || told[1].equals(before) ? continued : continued + "\n\n" + RunnerPrompts.askChanged(told[0]);
@@ -1357,7 +1367,9 @@ final class TeamRunner implements Execution {
         }
         Outcome done = turn(job, bubble, agent, AgentBackend.Purpose.WORK, key, "Working", "Starting on the job", true, files,
                 a -> (afterInterrupt ? RunnerPrompts.INTERRUPTED + "\n\n" : "")
-                        + RunnerPrompts.work(job.context(), bubble, a, job.withFiles(task, files), assignedBy, askBlock(live(job), a)));
+                        // A native agent is spoken to, not briefed: the job arrives in its chat the way the user would type it.
+                        + (a.nativeClaude() ? RunnerPrompts.handedOver(job.withFiles(task, files), assignedBy)
+                        : RunnerPrompts.work(job.context(), bubble, a, job.withFiles(task, files), assignedBy, askBlock(live(job), a))));
         if (done != null) {
             say(job, key, done.by().id(), done.text().strip(), Conversations.Kind.REPORT, done.files(), done.processes());
             activity(job, done.by().id(), "report", RunnerPrompts.headline(done.text(), 140), null);
@@ -1427,8 +1439,8 @@ final class TeamRunner implements Execution {
                 String resume = job.sessions.get(actor.id());
                 String text = prompt.apply(actor);
                 AgentBackend.Turn t = resume != null && continued != null
-                        ? new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), continued.apply(actor), dir, canEdit, readDir(job), images(job, files), resume, text)
-                        : new AgentBackend.Turn(actor, purpose, RunnerPrompts.system(actor), text, dir, canEdit, readDir(job), images(job, files), resume);
+                        ? new AgentBackend.Turn(actor, purpose, system(actor, purpose), continued.apply(actor), dir, canEdit, readDir(job), images(job, files), resume, text)
+                        : new AgentBackend.Turn(actor, purpose, system(actor, purpose), text, dir, canEdit, readDir(job), images(job, files), resume);
                 AgentBackend.Turn asked = budgeted(t, host.budget());
                 t = tuned(job, t);
                 // The router's difficulty lowered this agent's own effort: say so in the turn, so a short answer from an
@@ -1583,6 +1595,15 @@ final class TeamRunner implements Execution {
         return provider + " (" + a.name() + ")";
     }
 
+    /**
+     * The rules a turn runs under. A native Claude agent gets none in its chat and work turns: no role, no Pointbridge
+     * rules, nothing appended to the system prompt, so the CLI behaves exactly as it does in a terminal. Its coordination
+     * turns (planning for a team, reports) still get them, because those speak Pointbridge's TASK and report protocol.
+     */
+    private static String system(Team.Agent actor, AgentBackend.Purpose purpose) {
+        return actor.nativeClaude() && purpose.conversational() ? null : RunnerPrompts.system(actor);
+    }
+
     private AgentBackend.Listener listener(Job job, Team.Agent agent, String status, String process, String threadKey) {
         return new AgentBackend.Listener() {
             @Override public void activity(String kind, String detail, String path) { TeamRunner.this.activity(job, agent.id(), kind, detail, path, null, null); }
@@ -1600,9 +1621,46 @@ final class TeamRunner implements Execution {
             @Override public void session(String id) { if (id != null && !id.isBlank()) job.sessions.put(agent.id(), id); }
             @Override public void note(String text) { if (text != null && !text.isBlank()) say(job, threadKey, "system", text.strip(), Conversations.Kind.SYSTEM); }
             @Override public void limits(int five, int seven, long resetsAt) { host.limits(five, seven, resetsAt); }
+            @Override public void harness(AgentBackend.Harness h) { TeamRunner.this.harness(job, agent, threadKey, h); }
+            @Override public boolean permission(AgentBackend.Permission p, AgentBackend.Decision decide) {
+                String chatKey = chat(job.team, threadKey);
+                if (allowedAlways.contains(chatKey + "|" + p.tool())) {
+                    TeamRunner.this.activity(job, agent.id(), "ask", "Allowed " + p.tool() + " (always in this chat)", null, p.detail(), null);
+                    decide.made(true, false, null);
+                    return true;
+                }
+                return helpDesk.permission(agent.id(), p, (allow, always, reason) -> {
+                    if (allow && always) allowedAlways.add(chatKey + "|" + p.tool());
+                    decide.made(allow, always, reason);
+                });
+            }
             // What the agent says while its turn keeps running (a workflow still goes) is posted at once; the final reply holds the process.
             @Override public void interim(String text) { if (text != null && !text.isBlank()) say(job, threadKey, agent.id(), text.strip(), Conversations.Kind.TEXT); }
         };
+    }
+
+    /** What a native agent's CLI loaded, or null: the phone and the desktop show it beside the agent. */
+    @Override public AgentBackend.Harness harness(String agentId) { return harnesses.get(agentId); }
+
+    /**
+     * A native session reported what it loaded. Kept for the snapshot, and said once per conversation in the chat, so the
+     * session's memory, skills and MCP servers are visible rather than guessed at.
+     */
+    private void harness(Job job, Team.Agent agent, String threadKey, AgentBackend.Harness h) {
+        if (h == null || !agent.nativeClaude()) return;
+        harnesses.put(agent.id(), h);
+        host.harnessChanged(agent.id());
+        String id = h.sessionId();
+        if (id == null || id.isBlank() || !harnessShown.add(agent.id() + "|" + id)) return;
+        List<String> parts = new ArrayList<>();
+        if (h.model() != null && !h.model().isBlank()) parts.add(h.model());
+        if (!h.skills().isEmpty()) parts.add(h.skills().size() + (h.skills().size() == 1 ? " skill" : " skills"));
+        if (!h.commands().isEmpty()) parts.add(h.commands().size() + " commands");
+        if (!h.mcpServers().isEmpty()) parts.add("MCP: " + String.join(", ", h.mcpServers()));
+        if (!h.plugins().isEmpty()) parts.add(h.plugins().size() + (h.plugins().size() == 1 ? " plugin" : " plugins"));
+        if (h.memoryDir() != null && !h.memoryDir().isBlank()) parts.add("memory on");
+        say(job, threadKey, "system", agent.name() + " is a Claude Code session of its own" + (parts.isEmpty() ? "." : ": " + String.join(" · ", parts) + "."),
+                Conversations.Kind.SYSTEM);
     }
 
     /** Starts the process of a turn in {@code threadKey}; returns its id. */

@@ -83,6 +83,8 @@ final class GpuWorkspace {
     int limitFivePct = -1, limitSevenPct = -1;
     /** Budget mode (see {@link #setBudget}); saved with the project's settings. */
     boolean budgetMode;
+    /** New Claude agents start in native mode (their chat is a plain Claude Code session). */
+    boolean nativeDefault;
     /** Cap a turn's effort by the router's difficulty (see {@link #setEffortFromDifficulty}); saved with the settings. */
     boolean effortFromDifficulty;
     long limitResetsAt;
@@ -890,7 +892,7 @@ final class GpuWorkspace {
     /** Adds an agent to a bubble (or to a new bubble under the main one at {@code point}) and opens its editor. */
     void addAgent(Point2D.Float point, BubbleLayout.Bubble into) {
         if (!editable()) return;
-        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), "New agent", "claude", "", "Describe this agent's role.", head().id()), point, into);
+        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), "New agent", "claude", "", "Describe this agent's role.", head().id(), "", "", false, nativeDefault), point, into);
         if (id == null) return;
         selected = id;
         selection.clear();
@@ -917,7 +919,7 @@ final class GpuWorkspace {
             float extent = TeamPhysics.estimatedExtent(near.members.size());
             at = into != null ? new Point2D.Float(anchor.x + extent + 6, anchor.y) : new Point2D.Float(anchor.x + extent + 110, anchor.y + 40);
         }
-        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), name, provider, model, role, head().id(), effort, args, routes), at, into);
+        String id = insertAgent(new Team.Agent(UUID.randomUUID().toString(), name, provider, model, role, head().id(), effort, args, routes, nativeDefault && "claude".equals(provider)), at, into);
         if (id != null) overlays.toast("Added " + name, Overlays.OK);
         return id;
     }
@@ -1024,7 +1026,7 @@ final class GpuWorkspace {
         BubbleLayout.Bubble target = into;
         for (AgentClipboard.Copied c : copies) {
             Team.Agent a = c.agent();
-            Team.Agent fresh = new Team.Agent(UUID.randomUUID().toString(), AgentClipboard.uniqueName(a.name(), taken), a.provider(), a.model(), a.role(), head().id(), a.effort(), a.args(), a.routes());
+            Team.Agent fresh = new Team.Agent(UUID.randomUUID().toString(), AgentClipboard.uniqueName(a.name(), taken), a.provider(), a.model(), a.role(), head().id(), a.effort(), a.args(), a.routes(), a.nativeMode());
             // The first copy starts a new bubble when there's no target; the rest join it.
             String id = insertAgent(fresh, new Point2D.Float(point.x + c.dx(), point.y + c.dy()), target);
             if (id == null) break;
@@ -1089,11 +1091,14 @@ final class GpuWorkspace {
 
     void updateAgent(String id, String name, String provider, String model, String role, String effort, String args) { updateAgent(id, name, provider, model, role, effort, args, null); }
 
-    /** {@code routes} null keeps the agent's routing choice. */
-    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args, Boolean routes) {
+    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args, Boolean routes) { updateAgent(id, name, provider, model, role, effort, args, routes, null); }
+
+    /** {@code routes} and {@code nativeMode} null keep the agent's current choice. */
+    void updateAgent(String id, String name, String provider, String model, String role, String effort, String args, Boolean routes, Boolean nativeMode) {
         for (int i = 0; i < agents.size(); i++) {
             Team.Agent old = agents.get(i);
-            if (old.id().equals(id)) agents.set(i, new Team.Agent(id, name, provider, model, role, old.parent(), effort, args, routes == null ? old.routes() : routes));
+            if (old.id().equals(id)) agents.set(i, new Team.Agent(id, name, provider, model, role, old.parent(), effort, args,
+                    routes == null ? old.routes() : routes, nativeMode == null ? old.nativeMode() : nativeMode));
         }
         unsaved = true;
     }
@@ -1732,6 +1737,14 @@ final class GpuWorkspace {
                 : "Budget mode off: agents run as the team says.", Overlays.INFO);
     }
 
+    /** Whether a new Claude agent starts in native mode; the per-agent switch in its editor still decides afterwards. */
+    void setNativeDefault(boolean value) {
+        nativeDefault = value;
+        saveSettings();
+        if (overlays != null) overlays.toast(value ? "New Claude agents start as native Claude Code sessions."
+                : "New Claude agents use Pointbridge's prompts.", Overlays.INFO);
+    }
+
     /** Effort from difficulty: the router's verdict caps a Claude turn's thinking, until it is switched off again. */
     void setEffortFromDifficulty(boolean value) {
         effortFromDifficulty = value;
@@ -1806,6 +1819,7 @@ final class GpuWorkspace {
             gpuChoice = GpuChoice.NVIDIA.equals(p.getProperty("gpu")) ? GpuChoice.NVIDIA : GpuChoice.INTEGRATED;
             isolateRuns = Boolean.parseBoolean(p.getProperty("isolateRuns", "true"));
             budgetMode = Boolean.parseBoolean(p.getProperty("budget", "false"));
+            nativeDefault = Boolean.parseBoolean(p.getProperty("nativeDefault", "false"));
             effortFromDifficulty = Boolean.parseBoolean(p.getProperty("effortFromDifficulty", "false"));
             discussionRounds = Math.max(0, Math.min(3, Integer.parseInt(p.getProperty("discussionRounds", "1"))));
             Palette.apply(Palette.byId(p.getProperty("theme", "pointbridge-dark")));
@@ -1848,6 +1862,7 @@ final class GpuWorkspace {
             p.setProperty("gpu", gpuChoice);
             p.setProperty("isolateRuns", Boolean.toString(isolateRuns));
             p.setProperty("budget", Boolean.toString(budgetMode));
+            p.setProperty("nativeDefault", Boolean.toString(nativeDefault));
             p.setProperty("effortFromDifficulty", Boolean.toString(effortFromDifficulty));
             p.setProperty("discussionRounds", Integer.toString(discussionRounds));
             p.setProperty("theme", Palette.current().id());
@@ -2115,6 +2130,19 @@ final class GpuWorkspace {
         overlays.agentEditor("ui");
         smokeFrame(6.51);
         if (ui.hit("editor.routes") != null) throw new IllegalStateException("a member who isn't the main lead shows the routing switch");
+        // Native Claude Code: the switch turns the wrapper off for that agent, and saves with the team.
+        Ui.Hit nativeSwitch = ui.hit("editor.native");
+        if (nativeSwitch == null) throw new IllegalStateException("a Claude agent's editor has no native switch");
+        nativeSwitch.click().run();
+        smokeFrame(6.52);
+        smokeFrame(6.9);
+        written.add(capture("out/gpu-smoke-editor-native.png"));
+        overlays.submitModal();
+        if (!agent("ui").nativeClaude()) throw new IllegalStateException("the native switch didn't save");
+        updateAgent("ui", tuned.name(), "claude", "opus", tuned.role(), "high", "--add-dir ../shared --verbose", false, false);
+        overlays.agentEditor("ui-dev");
+        smokeFrame(6.95);
+        if (ui.hit("editor.native") != null) throw new IllegalStateException("a Codex agent's editor shows the native switch");
         overlays.closeNow();
 
         center = Center.CODE; smokeFrame(6.2); smokeFrame(6.4); written.add(capture("out/gpu-smoke-code-empty.png"));

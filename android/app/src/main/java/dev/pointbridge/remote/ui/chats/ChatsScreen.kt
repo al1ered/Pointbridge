@@ -20,6 +20,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -334,13 +335,17 @@ private fun Conversation(nav: Nav, key: String) {
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
         Header(nav, key, group, id, team, summary)
         Hairline(color = p.hairline)
+        // A native chat says what its Claude Code session loaded: its model, memory, skills, MCP servers and commands.
+        val session = if (group) null else team.agent(id)?.session
+        if (session != null) SessionCard(session, snap.settings.reducedMotion)
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val inner = maxWidth - 24.dp
             val inMax = minOf(inner - (if (group) 40.dp else 0.dp) - 6.dp, inner * .86f)
             val outMax = minOf(inner - 6.dp, inner * .8f)
             when {
                 !history.loaded && history.error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner(22.dp) }
-                history.loaded && history.messages.isEmpty() -> Empty(snap.team, key, group, id, summary?.title ?: "")
+                // A question or a running turn is content: a permission card in a chat with no messages must still show.
+                history.loaded && list.isEmpty() -> Empty(snap.team, key, group, id, summary?.title ?: "")
                 else -> LazyColumn(Modifier.fillMaxSize(), state = state, reverseLayout = true, contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 10.dp, bottom = 12.dp)) {
                     itemsIndexed(list, key = { _, it -> it.key }) { index, item ->
                         val older = list.getOrNull(index + 1)
@@ -403,8 +408,8 @@ private fun Conversation(nav: Nav, key: String) {
         }
         // "plan", not "questions": /v1/chat/send only honours {"plan":true} on a PC that says so, and none does yet.
         val canPlan = !group && team.agent(id)?.provider == "claude" && "plan" in snap.caps
-        // The agent's real slash commands, when the PC read them from its CLI.
-        val commands = if (group) emptyList() else team.agent(id)?.commands.orEmpty()
+        // The agent's real slash commands, when the PC read them from its CLI (a native session reports its own).
+        val commands = if (group) emptyList() else team.agent(id)?.slashCommands.orEmpty()
         // Answers given here are remembered only while their question is still open on the PC.
         LaunchedEffect(snap.asks) {
             if (nav.answeredAsks.isNotEmpty()) nav.answeredAsks.keys.retainAll(snap.asks.mapTo(HashSet()) { it.id })
@@ -643,21 +648,25 @@ private fun Composer(
     val source = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(14.dp)
     val pending = nav.pending[key]
-    // A slash at the start offers what this agent's CLI actually has.
-    val typed = draft.takeIf { it.startsWith("/") && ' ' !in it && '\n' !in it }?.drop(1)?.lowercase()
-    val matches = if (typed == null) emptyList() else commands.filter { it.name.lowercase().startsWith(typed) }.take(6)
+    // A slash at the start of the draft searches what this agent's CLI actually has; the / button opens the whole list.
+    val typed = dev.pointbridge.remote.net.Native.typing(draft)
+    val matches = when {
+        typed != null -> dev.pointbridge.remote.net.Native.matches(commands, typed)
+        else -> emptyList()
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp).clip(shape).background(p.composer)) {
         if (matches.isNotEmpty()) {
-            Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 6.dp)) {
+            Column(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()).padding(start = 6.dp, end = 6.dp, top = 6.dp)) {
                 for (command in matches) {
                     Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).rowPress { drafts[key] = "/" + command.name + " " }
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
+                            .rowPress { drafts[key] = dev.pointbridge.remote.net.Native.insert(command) }
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Txt("/" + command.name, Size.secondary, p.text, FontWeight.Medium, family = Mono)
                         command.argumentHint?.let { Spacer(Modifier.width(6.dp)); Txt(it, Size.small, p.text4, family = Mono) }
-                        command.description?.let { Spacer(Modifier.width(10.dp)); Txt(it, Size.small, p.text3, modifier = Modifier.weight(1f)) }
+                        command.description?.let { Spacer(Modifier.width(10.dp)); Txt(it, Size.small, p.text3, maxLines = 2, modifier = Modifier.weight(1f)) }
                     }
                 }
             }
@@ -691,6 +700,15 @@ private fun Composer(
                 Spacer(Modifier.width(2.dp))
             }
             IconButton(R.drawable.ic_paperclip, tint = p.text3, size = 38.dp, iconSize = 19.dp) { nav.dialog = Dialog.Attach(key) }
+            // Its CLI's own commands, one tap away: typing / does the same, this is for finding one you don't know.
+            if (commands.isNotEmpty()) {
+                val showing = typed != null
+                Box(
+                    Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(if (showing) p.c(0xff262626) else androidx.compose.ui.graphics.Color.Transparent)
+                        .pressable(pressedScale = .92f) { drafts[key] = if (showing) "" else "/" },
+                    contentAlignment = Alignment.Center,
+                ) { Txt("/", Size.body, if (showing) p.text else p.text3, FontWeight.Medium, family = Mono) }
+            }
             Spacer(Modifier.weight(1f))
             val size = 36.dp
             // Stop sits beside Send while something works here; sending stays possible (follow-ups wait their turn).

@@ -80,6 +80,9 @@ interface Execution {
     /** Answers a question an agent put to the user: the chosen labels, or free text. Returns null when taken, else why not. */
     default String answerQuestion(int id, java.util.List<String> options, String text) { return "There's no open question #" + id + "."; }
 
+    /** What a native Claude agent's session loaded (commands, skills, memory), or null when it hasn't run yet. */
+    default AgentBackend.Harness harness(String agentId) { return null; }
+
     /** Ends agent processes kept alive between turns (Pointbridge is quitting). */
     default void close() { }
 }

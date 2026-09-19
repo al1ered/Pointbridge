@@ -534,6 +534,7 @@ final class Overlays {
         String[] provider = {Providers.known(agent.provider()) ? agent.provider() : Providers.ALL.getFirst().id()};
         String[] effort = {agent.effort()};
         boolean[] routes = {agent.routes()};
+        boolean[] nativeMode = {agent.nativeMode()};
         // Routing only applies to the main bubble's lead: it takes every request to the main chat first.
         BubbleLayout.Bubble root = app.layout.root();
         boolean routerSeat = root != null && agentId.equals(app.layout.lead(root));
@@ -549,7 +550,7 @@ final class Overlays {
                 for (Providers.Provider p : Providers.ALL) chips = Math.max(chips, presetChips(p, model, 0, 0, w, false));
                 String warning = warning();
                 float warn = warning == null ? 0 : warningHeight(app.gpu.wrap(warning, w, 11, GpuContext.REGULAR).size());
-                return 66 + 68 + (20 + 40 + chips + 12) + 68 + warn + (routerSeat ? 68 : 0) + 124 + 54;
+                return 66 + 68 + (20 + 40 + chips + 12) + 68 + warn + (routerSeat ? 68 : 0) + ("claude".equals(provider[0]) ? 68 : 0) + 124 + 54;
             }
 
             /** What the effort field warns about for the settings as they stand (see Providers#effortWarning), or null. */
@@ -621,8 +622,24 @@ final class Overlays {
                     fy -= 48 - 46;
                 }
 
+                if ("claude".equals(provider[0])) {
+                    fy = label("Native Claude Code", x, fy + 48);
+                    hint("Its own memory, skills and / commands", x, w, fy, TEXT_HINT);
+                    String id = "editor.native";
+                    ui.region(id, x, fy, w, 34, Ui.CURSOR_HAND, () -> nativeMode[0] = !nativeMode[0]);
+                    float hoverT = ui.ease("hover." + id, ui.hover(id));
+                    Render2D.fillRound(gpu, x, fy, w, 34, 9, Ui.mix(0xff141414, 0xff1a1a1a, hoverT));
+                    gpu.textMid("Native mode", x + 12, fy + 17, 12.5f, Ui.TEXT, GpuContext.REGULAR);
+                    String what = nativeMode[0] ? "no Pointbridge prompt; it asks before it acts" : "Pointbridge's role and rules, edits allowed";
+                    float tw = gpu.textWidth("Native mode", 12.5f, GpuContext.REGULAR);
+                    gpu.textMid(gpu.ellipsize(what, w - tw - 12 - 60, 11.5f, GpuContext.REGULAR), x + 12 + tw + 10, fy + 17, 11.5f, Ui.TEXT_3, GpuContext.REGULAR);
+                    toggleSwitch(x + w - 12 - 28, fy + 17, ui.ease("editor.native.on", nativeMode[0]), ui.hover(id), false);
+                    fy -= 48 - 46;
+                }
+
                 fy = label("Role", x, fy + 48);
-                ui.textField("editor.role", role, x, fy, w, 92, "What this agent is responsible for", 12.5f, 11, 8, true);
+                ui.textField("editor.role", role, x, fy, w, 92, nativeMode[0] && "claude".equals(provider[0])
+                        ? "Not sent in native mode; CLAUDE.md and memory do this job" : "What this agent is responsible for", 12.5f, 11, 8, true);
 
                 fy = label("Extra arguments", x, fy + 104);
                 String problem = argsProblem(args.value());
@@ -635,7 +652,7 @@ final class Overlays {
                 if (name.isBlank()) { app.ui.focus("editor.name"); toast("Give the agent a name.", WARN); return false; }
                 String problem = argsProblem(args.value());
                 if (problem != null) { app.ui.focus("editor.args"); toast("Extra arguments: " + problem, WARN); return false; }
-                app.updateAgent(agentId, name.value().strip(), provider[0], model.value().strip(), role.value().strip(), effort[0], args.value().strip(), routes[0]);
+                app.updateAgent(agentId, name.value().strip(), provider[0], model.value().strip(), role.value().strip(), effort[0], args.value().strip(), routes[0], nativeMode[0]);
                 toast("Saved " + name.value().strip(), OK);
                 return true;
             }
@@ -1279,6 +1296,11 @@ final class Overlays {
                 }
                 fy = label("Team runs work in", x, fy + 54);
                 ui.segmented("settings.isolate", new String[][]{{"Isolated worktree", "ui/git-branch"}, {"Project folder", "ui/folder"}}, app.isolateRuns ? 0 : 1, x, fy, w, 36, i -> app.setIsolateRuns(i == 0));
+                // New Claude agents can start unwrapped: their chat is a Claude Code session with its own memory and commands.
+                fy = label("New Claude agents", x, fy + 54);
+                hint(app.nativeDefault ? "Their own memory, skills and / commands" : "Pointbridge's prompt, role and rules", x, w, fy, TEXT_HINT);
+                ui.segmented("settings.native", new String[][]{{"Pointbridge team"}, {"Native Claude Code"}}, app.nativeDefault ? 1 : 0, x, fy, w, 36,
+                        i -> app.setNativeDefault(i == 1));
                 fy = label("Bubble discussions", x, fy + 54);
                 ui.segmented("settings.rounds", new String[][]{{"Direct"}, {"1 round"}, {"2 rounds"}}, Math.min(2, app.discussionRounds), x, fy, w, 36, app::setDiscussionRounds);
                 // What agents did (thinking, searches, reads, edits, commands) under their messages; running turns show live unless hidden.

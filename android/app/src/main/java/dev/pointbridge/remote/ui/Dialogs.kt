@@ -203,12 +203,16 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
     var role by remember { mutableStateOf(agent?.role ?: "") }
     var args by remember { mutableStateOf(agent?.args ?: "") }
     var routes by remember { mutableStateOf(agent?.routes ?: false) }
+    // New Claude agents follow the PC's default; an existing one keeps what it was saved with.
+    var native by remember { mutableStateOf(agent?.native ?: (snapshot?.settings?.nativeDefault == true)) }
     var saving by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
     val jobs = snapshot?.run?.jobs.orEmpty()
     // The PC refuses edits to an agent that is running a turn or has one waiting (REMOTE.md, Jobs).
     val occupied = id != null && snapshot?.run?.concurrent == true && (dev.pointbridge.remote.net.Jobs.working(jobs, id) || dev.pointbridge.remote.net.Jobs.queued(jobs, id))
     val routerSeat = id != null && snapshot?.run?.concurrent == true && team?.routerSeat(id) == true
+    // Older desktops have no native mode at all; they say so by leaving nativeDefault out of settings.
+    val nativeCapable = snapshot?.settings?.nativeDefault != null
     val provider = providers.firstOrNull { it.id == providerId } ?: providers.first()
     val problem = argsProblem(args)
     val manager = team?.agent(agent?.parent)
@@ -221,6 +225,7 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
         val body = JSONObject().put("name", name.trim()).put("provider", provider.id).put("model", model.trim())
             .put("role", role.trim()).put("effort", effort).put("args", args.trim())
         if (routerSeat) body.put("routes", routes)
+        if (nativeCapable && provider.id == "claude") body.put("native", native)
         saving = true
         // Close only once the PC took it: a refusal (the agent started working meanwhile) keeps the edits here to try again.
         val done = { result: dev.pointbridge.remote.net.CommandResult ->
@@ -294,13 +299,33 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
         Spacer(Modifier.height(16.dp))
         Label("Role")
         Field(role, { role = it }, singleLine = false, minHeight = 104.dp, placeholder = "What this agent is responsible for")
+        if (nativeCapable && provider.id == "claude") {
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("Claude Code", Modifier.weight(1f))
+                Txt("Its own session, memory and commands", Size.tiny, pal.text4, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            EditorSwitch(
+                "Native Claude Code", native,
+                if (native) "unwrapped: its memory, skills, MCP and / commands, and it asks before it acts"
+                else "wrapped: Pointbridge sends the role and rules with every turn",
+            ) { native = it }
+            if (native && role.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.Top) {
+                    dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_info, pal.text4, 13.dp, Modifier.padding(top = 1.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Txt("The role above is kept, but a native chat doesn't send it. Its CLAUDE.md does that job.", Size.tiny, pal.text4, maxLines = 3, lineHeight = 15.sp)
+                }
+            }
+        }
         if (routerSeat) {
             Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Label("Routing", Modifier.weight(1f))
                 Txt("A quick turn picks who takes each request", Size.tiny, pal.text4, modifier = Modifier.padding(bottom = 8.dp))
             }
-            RoutesSwitch(routes) { routes = it }
+            EditorSwitch("Routes requests", routes, if (routes) "small jobs to an agent, big ones to a team" else "plans every request itself") { routes = it }
         }
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -312,20 +337,20 @@ private fun AgentEditor(nav: Nav, id: String?, bubble: String?) {
     LaunchedEffect(Unit) { if (id == null) runCatching { focus.requestFocus() } }
 }
 
-/** The editor's Routes requests row: what the main bubble's first member does with each request. */
+/** A switch row in the agent editor: the title, what it means right now, and the knob. */
 @Composable
-private fun RoutesSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
+private fun EditorSwitch(title: String, on: Boolean, subtitle: String, onChange: (Boolean) -> Unit) {
     val p = pal
-    val knob by androidx.compose.animation.core.animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = .8f, stiffness = 600f), label = "routes")
+    val knob by androidx.compose.animation.core.animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = .8f, stiffness = 600f), label = "switch")
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.c(0xff1f1f1f)).pressable(pressedScale = .98f) { onChange(!on) }
             .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Txt("Routes requests", Size.body, p.text)
+            Txt(title, Size.body, p.text)
             Spacer(Modifier.height(2.dp))
-            Txt(if (on) "small jobs to an agent, big ones to a team" else "plans every request itself", Size.small, p.text3)
+            Txt(subtitle, Size.small, p.text3, maxLines = 3, lineHeight = 16.sp)
         }
         Spacer(Modifier.width(10.dp))
         val track = androidx.compose.ui.graphics.lerp(p.c(0xff333333), p.c(0xffe6e6e6), knob)

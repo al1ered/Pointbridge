@@ -140,6 +140,9 @@ interface RunnerHost {
     /** The account's plan usage, as a CLI last reported it (see {@link AgentBackend.Listener#limits}). */
     default void limits(int fiveHourPct, int sevenDayPct, long resetsAt) { }
 
+    /** A native Claude agent reported what its session loaded (commands, skills, memory): the snapshot changed. */
+    default void harnessChanged(String agentId) { }
+
     /**
      * Budget mode is on: every Claude turn runs as sonnet instead of opus and at most at xhigh instead of ultracode, for this
      * run only — nothing is written to the team, so turning it off restores the full layout at once.

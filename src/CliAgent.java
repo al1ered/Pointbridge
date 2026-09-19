@@ -155,6 +155,7 @@ final class CliAgent implements AgentBackend {
      * read-only turns deny the shell anyway and ignore them.
      */
     static List<String> claudeCommand(Turn turn, List<String> skillRules) {
+        if (turn.agent().nativeClaude() && turn.conversational()) return nativeCommand(turn);
         List<String> cmd = new ArrayList<>(List.of("claude", "-p", "--output-format", "stream-json", "--verbose"));
         // Continuing the agent's earlier turn keeps what it already read; flags still apply per turn.
         if (turn.resume() != null) Collections.addAll(cmd, "--resume", turn.resume());
@@ -183,6 +184,97 @@ final class CliAgent implements AgentBackend {
             cmd.addAll(allowed);
         }
         return cmd;
+    }
+
+    /** Settings keys Pointbridge's own layouts write; native mode drops them so the user's Claude Code config stands. */
+    static final List<String> POINTBRIDGE_SETTINGS = List.of("advisorModel", "workflowKeywordTriggerEnabled", "workflowSizeGuideline");
+
+    /**
+     * Native Claude mode: the command a terminal would run, plus what Pointbridge needs to read the stream. No appended
+     * system prompt, no tool lists and no permission mode of ours, so the CLI applies the user's own CLAUDE.md and memory,
+     * skills, plugins, MCP servers, hooks, output style and slash commands, and asks about tools the way it does in a
+     * terminal (answered from the chat). Effort and model still follow the agent when it sets them.
+     */
+    static List<String> nativeCommand(Turn turn) {
+        List<String> cmd = new ArrayList<>(List.of("claude", "-p", "--output-format", "stream-json", "--verbose"));
+        if (turn.resume() != null) Collections.addAll(cmd, "--resume", turn.resume());
+        if (claudeThinkingDisplay && !mentions(turn.agent().args(), "--thinking-display")) Collections.addAll(cmd, "--thinking-display", "summarized");
+        if (!model(turn).isEmpty()) Collections.addAll(cmd, "--model", model(turn));
+        if (!effort(turn).isEmpty()) Collections.addAll(cmd, "--effort", effort(turn));
+        if (turn.readDir() != null) Collections.addAll(cmd, "--add-dir", turn.readDir().toString());
+        cmd.addAll(nativeArgs(turn.agent().args()));
+        // Plan mode when the chat asked for it; otherwise the CLI's own default, which asks before it acts.
+        if (turn.permissionMode() != null && !turn.permissionMode().isBlank()) Collections.addAll(cmd, "--permission-mode", turn.permissionMode().strip());
+        return cmd;
+    }
+
+    /**
+     * An agent's extra arguments as native mode uses them: {@code --strict-mcp-config} goes (it hides the user's MCP
+     * servers) and a {@code --settings} JSON loses the keys Pointbridge's layouts wrote, including a Workflow deny, so the
+     * CLI behaves as it does in a terminal. Anything else the user set, {@code --dangerously-skip-permissions} included,
+     * stays exactly as written; unreadable arguments are left alone for {@link #run} to report.
+     */
+    /**
+     * What a live Claude session adds to {@link #claudeCommand}: messages on stdin, each echoed when the model takes it,
+     * and — in native mode — the permission surface. Without {@code --permission-prompt-tool stdio} the CLI has nowhere to
+     * put a permission question, so every tool that would ask is refused on the spot and the agent can't edit anything;
+     * with it, the request arrives as a {@code can_use_tool} control request that {@link LiveSession} puts to the user.
+     * An agent that names the flag itself (or skips permissions altogether) keeps what it wrote.
+     */
+    static List<String> liveFlags(Turn turn) {
+        List<String> flags = new ArrayList<>(List.of("--input-format", "stream-json", "--replay-user-messages"));
+        if (turn.agent().nativeClaude() && !mentions(turn.agent().args(), "--permission-prompt-tool"))
+            Collections.addAll(flags, "--permission-prompt-tool", "stdio");
+        return flags;
+    }
+
+    static List<String> nativeArgs(String args) {
+        List<String> words;
+        try {
+            words = splitArgs(args);
+        } catch (IllegalArgumentException e) {
+            return splitArgsOrEmpty(args);
+        }
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < words.size(); i++) {
+            String w = words.get(i);
+            if (w.equals("--strict-mcp-config")) continue;
+            String settings = w.equals("--settings") && i + 1 < words.size() ? words.get(i + 1) : w.startsWith("--settings=") ? w.substring("--settings=".length()) : null;
+            if (settings == null) { out.add(w); continue; }
+            String kept = withoutPointbridgeSettings(settings);
+            if (w.equals("--settings")) i++;
+            if (kept == null) continue;
+            if (w.startsWith("--settings=")) out.add("--settings=" + kept);
+            else { out.add("--settings"); out.add(kept); }
+        }
+        return out;
+    }
+
+    private static List<String> splitArgsOrEmpty(String args) {
+        try {
+            return splitArgs(args);
+        } catch (IllegalArgumentException e) {
+            return List.of();
+        }
+    }
+
+    /** {@code settings} JSON without Pointbridge's own keys, or null when nothing of the user's is left. */
+    static String withoutPointbridgeSettings(String settings) {
+        Map<String, Object> json = Json.object(settings);
+        if (json == null) return settings; // not ours to rewrite: pass a file path or odd value through untouched
+        Map<String, Object> kept = new LinkedHashMap<>(json);
+        POINTBRIDGE_SETTINGS.forEach(kept::remove);
+        if (kept.get("permissions") instanceof Map<?, ?> permissions) {
+            Map<String, Object> copy = new LinkedHashMap<>();
+            permissions.forEach((k, v) -> copy.put(String.valueOf(k), v));
+            if (copy.get("deny") instanceof List<?> deny) {
+                List<Object> rest = new ArrayList<>();
+                for (Object rule : deny) if (!"Workflow".equals(rule)) rest.add(rule);
+                if (rest.isEmpty()) copy.remove("deny"); else copy.put("deny", rest);
+            }
+            if (copy.isEmpty()) kept.remove("permissions"); else kept.put("permissions", copy);
+        }
+        return kept.isEmpty() ? null : Json.write(kept);
     }
 
     /**
@@ -264,6 +356,51 @@ final class CliAgent implements AgentBackend {
         }
         cmd.addAll(extra);
         return cmd;
+    }
+
+    /** One line for a permission card: what the CLI is asking to do, in the words the chat's steps use. */
+    static String toolSummary(String tool, Map<String, Object> input) {
+        String file = Json.str(input, "file_path");
+        if (file == null) file = Json.str(input, "notebook_path");
+        return switch (tool) {
+            case "Bash" -> "Run " + oneLine(Json.strOr(input, "", "command"), 120);
+            case "Read" -> "Read " + shortPath(file);
+            case "Edit", "MultiEdit", "NotebookEdit" -> "Edit " + shortPath(file);
+            case "Write" -> "Write " + shortPath(file);
+            case "WebFetch" -> "Fetch " + clip(Json.strOr(input, "", "url"), 120);
+            case "WebSearch" -> "Search the web for “" + clip(Json.strOr(input, "", "query"), 80) + "”";
+            case "ExitPlanMode" -> "Start building the plan it wrote";
+            case "Task", "Agent" -> "Start a subagent: " + clip(Json.strOr(input, "", "description"), 100);
+            case "Workflow" -> "Run a workflow: " + clip(Json.strOr(input, "", "description"), 100);
+            default -> "Use " + tool;
+        };
+    }
+
+    /** The whole of what a permission card is about: the command, the plan, or the tool's input as JSON. */
+    static String toolDetail(String tool, Map<String, Object> input) {
+        if (input == null || input.isEmpty()) return null;
+        String detail = switch (tool) {
+            case "Bash" -> Json.strOr(input, "", "command");
+            case "ExitPlanMode" -> Json.strOr(input, "", "plan");
+            case "Task", "Agent", "Workflow" -> Json.strOr(input, "", "prompt");
+            default -> "";
+        };
+        if (detail != null && !detail.isBlank()) return detail;
+        String json = Json.write(input);
+        return json == null || json.length() > 4000 ? null : json;
+    }
+
+    private static String shortPath(String file) {
+        if (file == null || file.isBlank()) return "a file";
+        int cut = file.lastIndexOf('/');
+        return cut > 0 && file.length() > 60 ? "…/" + file.substring(cut + 1) : file;
+    }
+
+    /** Names in a stream event's list field, in order, skipping anything that isn't a string. */
+    static List<String> names(Map<String, Object> event, String key) {
+        List<String> out = new ArrayList<>();
+        for (Object value : Json.list(event, key)) if (value instanceof String name && !name.isBlank()) out.add(name);
+        return out;
     }
 
     /** Whether extra arguments contain a word starting with {@code flag} (unreadable arguments count as not). */
@@ -522,7 +659,7 @@ final class CliAgent implements AgentBackend {
             if (liveSessions && useLive && turn.conversational() && "claude".equals(provider)) {
                 List<String> started = new ArrayList<>(command);
                 // After "claude -p": messages arrive on stdin, and each is echoed when the model takes it.
-                started.addAll(2, List.of("--input-format", "stream-json", "--replay-user-messages"));
+                started.addAll(2, liveFlags(turn));
                 return runLive(turn, listener, cancel, started, liveSignature(started, turn), args, input,
                         (process, signature) -> new LiveSession.Claude(agentId, signature, process));
             }
@@ -892,6 +1029,38 @@ final class CliAgent implements AgentBackend {
 
         ClaudeStream(Path dir) { super(dir); }
 
+        /** Slash commands with their descriptions, once the initialize control response gives them (else the init names). */
+        volatile List<AgentBackend.Command> commands = List.of();
+        private boolean harnessSent;
+
+        /**
+         * What the CLI loaded, from its init event: shown in a native chat so the session's memory, skills, MCP servers and
+         * commands are visible. Sent once per turn; the richer command list (descriptions, hints) replaces it when
+         * {@link LiveSession.Claude} asks for it.
+         */
+        void harness(Map<String, Object> event, AgentBackend.Listener l) {
+            List<AgentBackend.Command> named = new ArrayList<>(commands);
+            if (named.isEmpty()) for (String name : names(event, "slash_commands")) named.add(new AgentBackend.Command(name, "", ""));
+            l.harness(new AgentBackend.Harness(Json.str(event, "session_id"), Json.str(event, "model"), Json.str(event, "permissionMode"),
+                    Json.str(event, "output_style"), Json.str(event, "memory_paths", "auto"), named,
+                    names(event, "skills"), mcpNames(event), names(event, "plugins"), names(event, "agents")));
+            harnessSent = true;
+        }
+
+        /** Whether this stream already reported its harness (a later command list is only worth sending if it did). */
+        boolean harnessSent() { return harnessSent; }
+
+        /** MCP server names: the CLI lists objects with a name, or plain strings in older versions. */
+        private static List<String> mcpNames(Map<String, Object> event) {
+            List<String> out = new ArrayList<>();
+            for (Object value : Json.list(event, "mcp_servers")) {
+                if (value instanceof String name) { if (!name.isBlank()) out.add(name); continue; }
+                String name = Json.str(value, "name");
+                if (name != null && !name.isBlank()) out.add(name + (Json.str(value, "status") == null ? "" : " (" + Json.str(value, "status") + ")"));
+            }
+            return out;
+        }
+
         String product() { return "Claude Code"; }
 
         /**
@@ -981,6 +1150,7 @@ final class CliAgent implements AgentBackend {
                             session(Json.str(event, "session_id"), l);
                             model = Json.str(event, "model");
                             l.doing("Starting" + (model == null ? "" : " " + model));
+                            harness(event, l);
                         }
                         case "task_started" -> taskStarted(event, l);
                         case "task_progress" -> taskProgress(event, l);

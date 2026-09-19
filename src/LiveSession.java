@@ -1,6 +1,7 @@
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -524,6 +525,11 @@ abstract class LiveSession {
         private volatile int exitCode;
         /** The last turn ended while a workflow ran or a follow-up turn was still owed: this process can't take another turn. */
         private volatile boolean owes;
+        /** The newest init event, kept so the harness can be reported again when the command list arrives. */
+        private volatile Map<String, Object> lastInit;
+        /** The CLI's slash commands with descriptions, from the initialize control request (asked once per process). */
+        private volatile List<AgentBackend.Command> commands = List.of();
+        private final AtomicBoolean askedInitialize = new AtomicBoolean();
 
         /** A result's text, and whether nothing ran or was about to answer when it came (it then belongs to the final reply). */
         private record Reply(String text, boolean settled) {}
@@ -605,12 +611,30 @@ abstract class LiveSession {
             if ("init".equals(subtype)) {
                 String id = Json.str(event, "session_id");
                 if (id != null) sessionId = id;
+                lastInit = event;
             }
             Current c;
             synchronized (lock) { c = current; }
             // Claude Code asking us something (a permission, a question). Unanswered, the CLI waits for ever and the turn hangs,
             // so every request gets an answer here even when nothing is listening; see answerControl.
             if ("control_request".equals(type)) { answerControl(event, c); return; }
+            // Our own initialize answered: the CLI's slash commands with their descriptions, for the chat's / menu.
+            if ("control_response".equals(type) && Json.strOr(event, "", "response", "request_id").startsWith("pb-initialize")) {
+                List<AgentBackend.Command> found = new ArrayList<>();
+                for (Object entry : Json.list(event, "response", "response", "commands")) {
+                    String name = Json.str(entry, "name");
+                    if (name != null && !name.isBlank()) found.add(new AgentBackend.Command(name, Json.strOr(entry, "", "description"), Json.strOr(entry, "", "argumentHint")));
+                }
+                if (!found.isEmpty()) {
+                    commands = List.copyOf(found);
+                    Map<String, Object> init = lastInit;
+                    if (c != null && init != null) {
+                        c.stream.commands = commands;
+                        c.stream.harness(init, c.listener);
+                    }
+                }
+                return;
+            }
             // Between turns nobody listens: a turn stays open while its workflows run, so nothing arrives then.
             if (c == null) return;
             // The session is reported the moment Claude Code says it, by the stream below (CliAgent.Stream.session): whatever
@@ -768,6 +792,18 @@ abstract class LiveSession {
         String turn(AgentBackend.Turn turn, String input, AgentBackend.Listener listener, AgentBackend.Cancel cancel) throws Exception {
             cancel.check();
             Current c = new Current(new CliAgent.ClaudeStream(turn.dir()), listener);
+            c.stream.commands = commands;
+            // Asked once per process, before the first message: the CLI answers with its slash commands and their
+            // descriptions, which costs no tokens and gives the chat's / menu the same list a terminal shows.
+            if (process.isAlive() && askedInitialize.compareAndSet(false, true)) {
+                Map<String, Object> request = new LinkedHashMap<>();
+                request.put("subtype", "initialize");
+                Map<String, Object> envelope = new LinkedHashMap<>();
+                envelope.put("type", "control_request");
+                envelope.put("request_id", "pb-initialize-" + requests.incrementAndGet());
+                envelope.put("request", request);
+                write(envelope);
+            }
             synchronized (lock) {
                 if (current != null && !current.finished) throw new IOException("a turn is already running");
                 current = c;
@@ -854,6 +890,11 @@ abstract class LiveSession {
             response.put("request_id", id);
             if ("can_use_tool".equals(subtype)) {
                 String tool = Json.strOr(event, "a tool", "request", "tool_name");
+                Map<String, Object> input = Json.map(event, "request", "input");
+                if (c != null && c.listener.permission(permission(tool, input), (allow, always, reason) -> decided(id, allow, reason))) {
+                    c.listener.step("ask", "Asked you to allow " + tool, null, CliAgent.toolDetail(tool, input), null);
+                    return; // the answer is written when the user gives one
+                }
                 Map<String, Object> answer = new LinkedHashMap<>();
                 answer.put("behavior", "deny");
                 answer.put("message", "Pointbridge can't ask the user from here; assume no and carry on.");
@@ -873,6 +914,29 @@ abstract class LiveSession {
                 response.put("error", "Pointbridge can't handle control request " + what + ".");
                 if (c != null) c.listener.step("warn", "Claude Code asked for " + what + "; Pointbridge can't answer it", null, null, null);
             }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("type", "control_response");
+            out.put("response", response);
+            write(out);
+        }
+
+        /** The card for a tool the CLI wants to run: its name, one line for the question, and the detail to show. */
+        private static AgentBackend.Permission permission(String tool, Map<String, Object> input) {
+            return new AgentBackend.Permission(tool, CliAgent.toolSummary(tool, input), CliAgent.toolDetail(tool, input));
+        }
+
+        /** Writes the answer to a permission request once the user gave one (from whichever thread that happens on). */
+        private void decided(String id, boolean allow, String reason) {
+            Map<String, Object> answer = new LinkedHashMap<>();
+            answer.put("behavior", allow ? "allow" : "deny");
+            if (!allow) {
+                answer.put("message", reason == null || reason.isBlank() ? "The user said no; carry on without it." : reason);
+                answer.put("interrupt", false);
+            }
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("request_id", id);
+            response.put("subtype", "success");
+            response.put("response", answer);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("type", "control_response");
             out.put("response", response);
