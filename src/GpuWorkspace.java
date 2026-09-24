@@ -45,6 +45,8 @@ final class GpuWorkspace {
     /** What the start-up migration from the old .pointbridge did, toasted once the window exists. */
     private String migrationNote;
     List<Team.Agent> agents;
+    /** Claude mode: this project's Claude Code sessions, and whether it opens in that mode (see {@link ClaudeSessions}). */
+    final ClaudeSessions claude = new ClaudeSessions();
     final BubbleLayout layout = new BubbleLayout();
     final LinkedHashSet<String> selection = new LinkedHashSet<>();
     /** Per-agent run state: Thinking, Discussing, Working, Delegated, Waiting, Done, Failed, Stopped. */
@@ -109,6 +111,8 @@ final class GpuWorkspace {
     Ui ui;
     int logo;
     CanvasView canvas;
+    /** Claude mode's centre view: the project's sessions, where the canvas is in Team mode. */
+    SessionsPanel sessionsPanel;
     CodeView code;
     ProjectPanel project;
     LivePanel live;
@@ -262,7 +266,17 @@ final class GpuWorkspace {
 
     /** Reads this workspace's team, bubbles and chats (a missing team is the default one, as on a fresh install). */
     private void loadWorkspace() {
+        claude.load(storage.resolve("claude.properties"));
+        loadForMode();
+        conversations.clear();
+        processes.clear();
+        conversations.load(storage.resolve("chats"));
+    }
+
+    /** The agents and bubbles the open mode works with: the saved team, or this project's Claude sessions. */
+    private void loadForMode() {
         layout.clear();
+        if (claude.on()) { showSessions(); return; }
         try {
             agents = Team.load(storage.resolve("team.properties"));
             layout.load(storage.resolve("bubbles.properties"), agents);
@@ -273,24 +287,230 @@ final class GpuWorkspace {
             status = e.getMessage();
         }
         agents = layout.syncAgents(agents);
-        conversations.clear();
-        processes.clear();
-        conversations.load(storage.resolve("chats"));
+    }
+
+    /** Whether this project is in Claude mode: Claude Code sessions instead of a team (see {@link ClaudeSessions}). */
+    boolean claudeMode() { return claude.on(); }
+
+    /**
+     * Switches the project between Team and Claude mode. The mode being left is saved first and then re-read from disk on
+     * the way back, so neither mode's files can be written with the other's agents.
+     */
+    String setClaudeMode(boolean on) {
+        if (claude.on() == on) return null;
+        if (busy || (execution != null && execution.busy())) return "Something is running. Stop it or wait for it to finish before switching modes.";
+        try {
+            saveWorkspace();
+        } catch (IOException e) {
+            return "Could not save this project first: " + e.getMessage();
+        }
+        claude.setOn(on);
+        loadForMode();
+        center = Center.TEAM;
+        if (chat != null) chat.reset();
+        if (canvas != null) canvas.projectChanged();
+        openChatOfSelection();
+        if (remote != null) remote.projectChanged();
+        try {
+            saveWorkspace();
+        } catch (IOException e) {
+            if (overlays != null) overlays.toast("Could not save: " + e.getMessage(), Overlays.ERROR);
+        }
+        return null;
+    }
+
+    /** Opens the selected agent's chat (after a mode switch, so the user lands in a conversation they can type into). */
+    private void openChatOfSelection() {
+        if (selected == null || chat == null) return;
+        openChat(Conversations.agentKey(selected));
+    }
+
+    // ── Claude mode: sessions ─────────────────────────────────────────────
+
+    /** This project's Claude sessions, oldest first (empty until the project has been in Claude mode). */
+    List<ClaudeSessions.Session> sessions() { return claude.sessions(); }
+
+    ClaudeSessions.Session session(String id) { return claude.byId(id); }
+
+    /**
+     * Rebuilds the agents and bubbles from the session list, keeping the selection when it still exists. In Team mode the
+     * team is what is showing, so nothing is rebuilt: editing sessions from the phone must never put them on the canvas.
+     */
+    private void sessionsChanged() {
+        if (claude.on()) {
+            String keep = selected;
+            showSessions();
+            if (keep != null && claude.byId(keep) != null) { selected = keep; selection.clear(); selection.add(keep); }
+        }
+        unsaved = true;
+        dirty = true;
+        if (remote != null) remote.projectChanged();
+    }
+
+    /** A new Claude session in {@code folder} ("" follows the project). Returns its id, or null with a toast when refused. */
+    String newSession(String name, String folder) {
+        String refused = ClaudeSessions.refuse(folder);
+        if (refused != null) { if (overlays != null) overlays.toast(refused, Overlays.WARN); return null; }
+        ClaudeSessions.Session session = claude.add(name, folder == null ? "" : folder.strip());
+        sessionsChanged();
+        select(session.id());
+        openChatOfSelection();
+        if (overlays != null) overlays.toast("New session " + session.name(), Overlays.OK);
+        return session.id();
+    }
+
+    /** Renames a session. Returns why not, or null. */
+    String renameSession(String id, String name) {
+        if (claude.byId(id) == null) return "There's no such session.";
+        if (name == null || name.isBlank()) return "The name is empty.";
+        claude.rename(id, name);
+        sessionsChanged();
+        return null;
+    }
+
+    /** Binds a session to another folder ("" follows the project). Refused while it is working. Returns why not, or null. */
+    String setSessionDir(String id, String folder) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        String refused = ClaudeSessions.refuse(folder);
+        if (refused != null) return refused;
+        if (execution != null && execution.agentBusy(id)) return session.name() + " is working. Stop it first.";
+        claude.replace(session.in(folder == null ? "" : folder.strip()));
+        sessionsChanged();
+        return null;
+    }
+
+    /** The session's model, effort and extra arguments ("" each for the CLI's own). Returns why not, or null. */
+    String setSessionOptions(String id, String model, String effort, String args) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        try {
+            CliAgent.splitArgs(args == null ? "" : args);
+        } catch (IllegalArgumentException e) {
+            return "Extra arguments: " + e.getMessage();
+        }
+        claude.replace(session.with(model == null ? "" : model.strip(), effort == null ? "" : effort.strip(), args == null ? "" : args.strip()));
+        sessionsChanged();
+        return null;
+    }
+
+    /** New session…: asks for a name and a folder (the project's, unless the user picks another). */
+    void newSessionHere() {
+        overlays.prompt("New session", "A Claude Code session in a folder you choose.", "Claude", "Create",
+                name -> newSession(name, ""));
+    }
+
+    /**
+     * Picks a folder with the desktop's own chooser (zenity, else Swing) and hands it back on the UI thread. Used for a
+     * session's working folder; the project picker has its own path because it also opens the project.
+     */
+    void pickFolder(String title, String start, java.util.function.Consumer<String> chosen) {
+        Thread.ofVirtual().start(() -> {
+            String path = null;
+            try {
+                Process p = new ProcessBuilder("zenity", "--file-selection", "--directory", "--title=" + title, "--filename=" + start + "/")
+                        .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+                String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+                if (p.waitFor() == 0 && !out.isEmpty()) path = out;
+            } catch (IOException e) {
+                path = swingChooser();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            String picked = path;
+            post(() -> { if (picked != null) chosen.accept(picked); });
+        });
+    }
+
+    /** Closes a session and its chat. Returns why not, or null. */
+    String closeSession(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        if (execution != null && execution.agentBusy(id)) return session.name() + " is working. Stop it first.";
+        claude.close(id);
+        conversations.close(Conversations.agentKey(id));
+        if (claude.on()) {
+            selection.remove(id);
+            if (id.equals(selected)) selected = null;
+        }
+        sessionsChanged();
+        if (claude.on()) {
+            if (selected == null && !agents.isEmpty()) select(agents.getFirst().id());
+            openChatOfSelection();
+        }
+        if (overlays != null) overlays.toast("Closed " + session.name(), Overlays.OK);
+        return null;
+    }
+
+    /**
+     * Claude mode's agents and bubbles: one native Claude session per bubble, with no controllers, so the chat path drives
+     * them and every coordination path (which needs a bubble with members or children) can't fire.
+     */
+    private void showSessions() {
+        claude.first();
+        agents = claude.agents();
+        layout.clear();
+        layout.markHierarchyLoaded();
+        float x = 290;
+        for (Team.Agent a : agents) {
+            layout.positions.put(a.id(), new java.awt.geom.Point2D.Float(x, 220));
+            BubbleLayout.Bubble bubble = layout.newBubble(a.name(), List.of(a.id()), x, 220, null);
+            if (layout.rootId.isEmpty()) layout.rootId = bubble.id;
+            x += 250;
+        }
+        selected = agents.isEmpty() ? null : agents.getFirst().id();
+        selection.clear();
+        if (selected != null) selection.add(selected);
     }
 
     /** Writes the team, bubbles and chats of the open project. Throws when something couldn't be saved. */
     private void saveWorkspace() throws IOException {
         if (!persist) return;
-        agents = layout.syncAgents(agents);
-        Team.save(storage.resolve("team.properties"), agents);
-        layout.save(storage.resolve("bubbles.properties"));
+        claude.save(storage.resolve("claude.properties"));
+        // Claude mode leaves the team's files exactly as they were: sessions are their own list, they have no reporting
+        // lines to derive, and switching back must find the team where it was left.
+        if (!claude.on()) {
+            agents = layout.syncAgents(agents);
+            Team.save(storage.resolve("team.properties"), agents);
+            layout.save(storage.resolve("bubbles.properties"));
+        }
         unsaved = false;
+        conversations.retain(chatKeys());
+        conversations.save(storage.resolve("chats"));
+        chatsDirty = false;
+    }
+
+    /**
+     * Every chat worth keeping: what's showing now, plus the other mode's — a session's chat must survive a save in Team
+     * mode, and the team's chats a save in Claude mode.
+     */
+    private Set<String> chatKeys() {
         Set<String> valid = new HashSet<>();
         agents.forEach(a -> valid.add(Conversations.agentKey(a.id())));
         layout.bubbles.forEach(b -> valid.add(Conversations.bubbleKey(b.id)));
-        conversations.retain(valid);
-        conversations.save(storage.resolve("chats"));
-        chatsDirty = false;
+        claude.sessions().forEach(session -> valid.add(Conversations.agentKey(session.id())));
+        if (claude.on()) savedTeamKeys(valid);
+        return valid;
+    }
+
+    /** The saved team's agent and bubble chat keys, read from its files (Claude mode doesn't hold them in memory). */
+    private void savedTeamKeys(Set<String> into) {
+        try {
+            for (Team.Agent a : Team.load(storage.resolve("team.properties"))) into.add(Conversations.agentKey(a.id()));
+        } catch (Exception e) {
+            return; // no readable team: nothing of its own to keep
+        }
+        Path file = storage.resolve("bubbles.properties");
+        if (!Files.isReadable(file)) return;
+        Properties p = new Properties();
+        try (Reader r = Files.newBufferedReader(file)) {
+            p.load(r);
+        } catch (IOException | IllegalArgumentException e) {
+            return;
+        }
+        for (String name : p.stringPropertyNames()) {
+            if (name.matches("\\d+\\.id")) into.add(Conversations.bubbleKey(p.getProperty(name)));
+        }
     }
 
     /** Why the open project can't change right now, or null. */
@@ -444,6 +664,7 @@ final class GpuWorkspace {
             canvas = new CanvasView(this);
             code = new CodeView(this);
             project = new ProjectPanel(this);
+            sessionsPanel = new SessionsPanel(this);
             live = new LivePanel(this);
             buildPanel = new BuildPanel(this);
             terminalPanel = new TerminalPanel(this);
@@ -665,33 +886,59 @@ final class GpuWorkspace {
 
         drawRail(rail, top, bottom);
         project.draw(leftX, top, leftW, centerH);
-        if (center == Center.TEAM) canvas.draw(centerX, top, centerW, centerH);
-        else code.draw(centerX, top, centerW, centerH);
+        if (center != Center.TEAM) code.draw(centerX, top, centerW, centerH);
+        else if (claude.on()) sessionsPanel.draw(centerX, top, centerW, centerH);
+        else canvas.draw(centerX, top, centerW, centerH);
         drawCenterSwitch(centerX, top);
         if (terminalOpen) terminalPanel.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
         else live.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
         chat.draw(chatX, top, chatW, bottom - top);
         menuBar.draw(rail + 4);
         statusBar.draw(leftX + 13, bottom, right - 13 - (leftX + 13));
-        if (center == Center.TEAM) canvas.drawOverlay();
+        if (center == Center.TEAM && !claude.on()) canvas.drawOverlay();
         viewer.draw();
         overlays.draw();
         if (tour != null) tour.draw(gpu, ui);
     }
 
     private void drawCenterSwitch(float x, float y) {
-        String[][] options = {{"Team", "ui/network"}, {"Code", "ui/braces"}};
+        String[][] options = claude.on() ? new String[][]{{"Sessions", "ui/message-square"}, {"Code", "ui/braces"}}
+                : new String[][]{{"Team", "ui/network"}, {"Code", "ui/braces"}};
         ui.segmented("center.switch", options, center.ordinal(), x + 10, y + 8, 176, 28, i -> center = Center.values()[i]);
+        // The mode this project works in, beside the view switch: a team, or plain Claude Code sessions.
+        float mx = x + 194;
+        ui.iconButton("center.mode", claude.on() ? "message-square" : "network", mx, y + 8, 28, 15,
+                claude.on() ? "Claude mode\tsessions only" : "Team mode\tagents and bubbles", () -> modeMenu(mx, y + 40));
+    }
+
+    /** The project's mode, as a menu: Team as it always was, or Claude Code sessions with nothing added. */
+    void modeMenu(float x, float y) {
+        List<Overlays.Item> items = List.of(
+                Overlays.Item.toggle("network", "Team\tagents, bubbles, plans", () -> !claude.on(), () -> switchMode(false), null),
+                Overlays.Item.toggle("message-square", "Claude\tsessions in a folder", claude::on, () -> switchMode(true), null));
+        overlays.menu(x, y, items);
+    }
+
+    private void switchMode(boolean on) {
+        String refused = setClaudeMode(on);
+        if (refused != null) overlays.toast(refused, Overlays.WARN);
+        else overlays.toast(on ? "Claude mode: sessions only, nothing wrapped" : "Team mode", Overlays.OK);
     }
 
     private void drawRail(float rail, float top, float bottom) {
         float size = 20;
         if (logo != 0) gpu.image(logo, (rail - size) / 2, (top - size) / 2, size, size, 0xfffefefe); // the logo is white: tint it with the theme's text
         float bx = (rail - 30) / 2;
-        ui.iconButton("rail.add", "user-plus", bx, top + 2, 30, 16, "Add agent", () -> { center = Center.TEAM; canvas.addAgentAtCenter(); });
-        ui.iconButton("rail.group", "layers", bx, top + 36, 30, 16, "New bubble from selection\tG", this::groupSelection);
-        ui.iconButton("rail.fit", "scan", bx, top + 70, 30, 16, "Fit team to view\tF", () -> { center = Center.TEAM; canvas.fit(true); });
-        ui.iconButton("rail.save", "save", bx, top + 104, 30, 16, unsaved ? "Save team (unsaved)\tCtrl S" : "Save team\tCtrl S", this::save, false, unsaved ? Ui.AMBER : Ui.TEXT_2);
+        // Claude mode has no team to add to, group or fit: the rail offers a new session instead.
+        if (claude.on()) {
+            ui.iconButton("rail.session", "plus", bx, top + 2, 30, 16, "New session", () -> { center = Center.TEAM; newSessionHere(); });
+            ui.iconButton("rail.save", "save", bx, top + 36, 30, 16, unsaved ? "Save sessions (unsaved)\tCtrl S" : "Save sessions\tCtrl S", this::save, false, unsaved ? Ui.AMBER : Ui.TEXT_2);
+        } else {
+            ui.iconButton("rail.add", "user-plus", bx, top + 2, 30, 16, "Add agent", () -> { center = Center.TEAM; canvas.addAgentAtCenter(); });
+            ui.iconButton("rail.group", "layers", bx, top + 36, 30, 16, "New bubble from selection\tG", this::groupSelection);
+            ui.iconButton("rail.fit", "scan", bx, top + 70, 30, 16, "Fit team to view\tF", () -> { center = Center.TEAM; canvas.fit(true); });
+            ui.iconButton("rail.save", "save", bx, top + 104, 30, 16, unsaved ? "Save team (unsaved)\tCtrl S" : "Save team\tCtrl S", this::save, false, unsaved ? Ui.AMBER : Ui.TEXT_2);
+        }
         BuildRunner.Result lastBuild = builds.last();
         Builds.Config nextBuild = builds.selected();
         String buildTip = builds.busy() ? "Building “" + builds.running().config().name() + "”" : nextBuild == null ? "Build" : "Build “" + nextBuild.name() + "”\tCtrl B";
@@ -752,6 +999,7 @@ final class GpuWorkspace {
         if (id.equals("canvas")) canvas.scroll(dy);
         else if (id.startsWith("code")) code.scroll(dy);
         else if (id.startsWith("tree")) project.scroll(dy);
+        else if (id.startsWith("sessions")) sessionsPanel.scrollBy(dy);
         else if (id.startsWith("live")) live.scroll(dy);
         else if (id.startsWith(TerminalPanel.FOCUS)) terminalPanel.scroll(dy);
         else if (id.startsWith("chat")) chat.scroll(dy);
@@ -814,6 +1062,17 @@ final class GpuWorkspace {
             return;
         }
         if (center != Center.TEAM) return;
+        // Claude mode has no canvas: the keys that edit a team (add, group, copy, remove) would act on sessions.
+        if (claude.on()) {
+            swallowChar = true;
+            switch (key) {
+                case GLFW_KEY_N -> { if (ctrl) newSessionHere(); else swallowChar = false; }
+                case GLFW_KEY_SLASH -> { if (shift) overlays.help(); }
+                case GLFW_KEY_ENTER, GLFW_KEY_KP_ENTER -> chat.focusComposer();
+                default -> swallowChar = false;
+            }
+            return;
+        }
         swallowChar = true;
         switch (key) {
             case GLFW_KEY_ESCAPE -> selection.clear();
@@ -1106,13 +1365,18 @@ final class GpuWorkspace {
     void save() {
         if (!persist) return;
         try {
-            agents = layout.syncAgents(agents);
-            Team.save(storage.resolve("team.properties"), agents);
-            layout.save(storage.resolve("bubbles.properties"));
+            // In Claude mode the sessions are what there is to save; the team's files stay as the user left them.
+            if (claude.on()) {
+                claude.save(storage.resolve("claude.properties"));
+            } else {
+                agents = layout.syncAgents(agents);
+                Team.save(storage.resolve("team.properties"), agents);
+                layout.save(storage.resolve("bubbles.properties"));
+            }
             unsaved = false;
-            overlays.toast("Team and bubbles saved", Overlays.OK);
+            if (overlays != null) overlays.toast(claude.on() ? "Sessions saved" : "Team and bubbles saved", Overlays.OK);
         } catch (Exception e) {
-            overlays.toast(e.getMessage(), Overlays.ERROR);
+            if (overlays != null) overlays.toast(e.getMessage(), Overlays.ERROR);
         }
     }
 
@@ -1607,7 +1871,8 @@ final class GpuWorkspace {
     /** The same with files from the attachment store (the text may then be blank). */
     void sendChat(String key, String text, List<Attachments.Attachment> files) {
         String target = chatKey(key);
-        BubbleLayout.Bubble team = teamOfChat(target);
+        // Claude mode has no teams: a message is always the session's own, so no coordination path can start.
+        BubbleLayout.Bubble team = claude.on() ? null : teamOfChat(target);
         if (files.isEmpty()) {
             if (team != null) execution.sendToBubble(team.id, text);
             else if (Conversations.isBubble(target)) execution.sendToBubble(Conversations.targetId(target), text);
@@ -1664,10 +1929,7 @@ final class GpuWorkspace {
         chatsDirty = false;
         chatsSavedAt = window == 0 ? 0 : glfwGetTime();
         if (!persist) return;
-        Set<String> valid = new HashSet<>();
-        agents.forEach(a -> valid.add(Conversations.agentKey(a.id())));
-        layout.bubbles.forEach(b -> valid.add(Conversations.bubbleKey(b.id)));
-        conversations.retain(valid);
+        conversations.retain(chatKeys());
         try {
             conversations.save(storage.resolve("chats"));
         } catch (IOException e) {
@@ -2444,6 +2706,7 @@ final class GpuWorkspace {
         smokeFrame(47.2);
         written.addAll(smokeAttachments());
         written.addAll(smokeTemplates());
+        smokeClaude(written); // last: it puts the project in the other mode
         System.out.println("GPU smoke PASS: " + glGetString(GL_RENDERER) + " / " + glGetString(GL_VERSION) + " → " + String.join(", ", written));
     }
 
@@ -2630,7 +2893,7 @@ final class GpuWorkspace {
         overlays.closeNow();
 
         // Team, then Up to its last row (Templates), Right into the list and Right again into a template's actions.
-        menuBar.open(MenuBar.menuForMnemonic('T'), true);
+        menuBar.open(menuBar.menuFor(claude.on() ? 'S' : 'T'), true);
         smokeFrame(52.0);
         overlays.key(GLFW_KEY_UP, 0);
         overlays.key(GLFW_KEY_RIGHT, 0);
@@ -3025,6 +3288,81 @@ final class GpuWorkspace {
         remote.notices.load(Map.of());
         remote.setScreenEnabled(false);
         smokeFrame(2.996);
+    }
+
+    /**
+     * Claude mode: the session list where the canvas is, a session's chat with the CLI's permission card, and the
+     * {@code /} menu of that session's own commands. The team is put back afterwards, so the rest of the smoke run is
+     * unchanged.
+     */
+    private void smokeClaude(List<String> written) throws Exception {
+        overlays.closeMenu();
+        overlays.closeNow();
+        List<Team.Agent> team = agents;
+        Execution realExecution = execution;
+        claude.setOn(true);
+        claude.add("Pointbridge", "");
+        claude.add("Renderer notes", System.getProperty("user.home", "/home/you") + "/Projects/renderer");
+        showSessions();
+        String session = agents.getFirst().id();
+        center = Center.TEAM;
+        ui.mx = -100; ui.my = -100;
+        smokeFrame(30.0);
+        smokeFrame(30.1);
+        written.add(capture("out/gpu-smoke-claude-sessions.png"));
+
+        // A session's chat: what it loaded, a slash command it ran, and the tool it now wants to use.
+        execution = new SmokeSession(realExecution, session);
+        chat.open(Conversations.agentKey(session));
+        conversations.post(Conversations.agentKey(session), "system", "Claude Code · claude-opus-5 · 4 skills · 8 commands · MCP: gmail (connected) · memory on.", Conversations.Kind.SYSTEM, 0);
+        conversations.post(Conversations.agentKey(session), "user", "Round the panel corners and check it renders.", Conversations.Kind.TEXT, 0);
+        conversations.post(Conversations.agentKey(session), session, "I'll change the radius in Render2D and run the smoke render.", Conversations.Kind.TEXT, 0);
+        long now = System.currentTimeMillis();
+        askChanged(new RunnerHost.Ask(41, session, layout.bubbles.getFirst().id, "you", null, null,
+                "Run ./run.sh --gpu-smoke?\n\n./run.sh --gpu-smoke", "waiting", now, 0, null, "question", "Bash",
+                List.of(new RunnerHost.Ask.Option(HelpDesk.ALLOW, null), new RunnerHost.Ask.Option(HelpDesk.ALWAYS, null),
+                        new RunnerHost.Ask.Option(HelpDesk.DENY, null)), false, null, now + 27 * 60_000, null));
+        smokeFrame(30.2);
+        smokeFrame(30.3);
+        written.add(capture("out/gpu-smoke-claude-permission.png"));
+
+        asks.clear();
+        conversations.thread(Conversations.agentKey(session)).draft.set("/c");
+        ui.focus("composer");
+        smokeFrame(30.4);
+        smokeFrame(30.5);
+        written.add(capture("out/gpu-smoke-claude-slash.png"));
+
+        conversations.thread(Conversations.agentKey(session)).draft.set("");
+        ui.focus(null);
+        // Settings in Claude mode: the mode switch itself, and none of the rows that only mean something to a team.
+        overlays.settings();
+        smokeFrame(30.55);
+        smokeFrame(30.56);
+        written.add(capture("out/gpu-smoke-claude-settings.png"));
+        overlays.closeNow();
+        execution = realExecution;
+        claude.setOn(false);
+        agents = team;
+        smokeFrame(30.6);
+    }
+
+    /** What a Claude-mode session reports it loaded, so the smoke shots have a card and a {@code /} menu to show. */
+    private record SmokeSession(Execution real, String session) implements Execution {
+        @Override public boolean busy() { return real.busy(); }
+        @Override public void sendToBubble(String bubbleId, String text) { }
+        @Override public void sendToAgent(String agentId, String text) { }
+        @Override public void stop() { }
+        @Override public AgentBackend.Harness harness(String agentId) {
+            if (!session.equals(agentId)) return real.harness(agentId);
+            return new AgentBackend.Harness("9f3c81d2", "claude-opus-5", "default", "default", "~/.claude/projects/pointbridge/memory/",
+                    List.of(new AgentBackend.Command("compact", "Clear the conversation history but keep a summary", ""),
+                            new AgentBackend.Command("config", "Open config panel", ""),
+                            new AgentBackend.Command("context", "Visualize current context usage as a colored grid", ""),
+                            new AgentBackend.Command("cost", "Show the total cost and duration of the current session", ""),
+                            new AgentBackend.Command("clear", "Clear conversation history and free up context", "")),
+                    List.of("pointbridge-screenshot", "pointbridge-web-check"), List.of("gmail (connected)"), List.of(), List.of("Explore", "Plan"));
+        }
     }
 
     private String capture(String file) throws IOException {

@@ -163,11 +163,31 @@ final class MenuBar {
         return null;
     }
 
-    /** The index of the menu whose title marks {@code letter} (upper case), or -1. */
+    /** The index of the menu whose title marks {@code letter} (upper case), or -1. Titles as this project's mode shows them. */
+    int menuFor(char letter) {
+        for (int i = 0; i < MENUS.size(); i++) if (Overlays.mnemonic(title(i)) == letter) return i;
+        return -1;
+    }
+
+    /** The same by the fixed titles, for code (and tests) with no project in hand. */
     static int menuForMnemonic(char letter) {
         for (int i = 0; i < MENUS.size(); i++) if (Overlays.mnemonic(MENUS.get(i).title()) == letter) return i;
         return -1;
     }
+
+    /** Claude mode has no team, so that menu is the project's sessions instead. */
+    private static final Menu CLAUDE_MENU = new Menu("&Sessions", List.of(
+            row("new-session", "plus", "&New Session…"),
+            SEP,
+            row("save-team", "save", "&Save Sessions"),
+            row("stop-run", "square", "S&top Everything")));
+
+    /** The menu at {@code index} as it applies to this project's mode. */
+    private Menu menu(int index) {
+        return app.claudeMode() && "&Team".equals(MENUS.get(index).title()) ? CLAUDE_MENU : MENUS.get(index);
+    }
+
+    private String title(int index) { return menu(index).title(); }
 
     private final GpuWorkspace app;
     private final float[] titleX = new float[MENUS.size()], titleW = new float[MENUS.size()];
@@ -188,7 +208,7 @@ final class MenuBar {
         titleY = (HEIGHT - TITLE_H) / 2;
         float tx = x;
         for (int i = 0; i < MENUS.size(); i++) {
-            String label = Overlays.plainLabel(MENUS.get(i).title());
+            String label = Overlays.plainLabel(title(i));
             titleX[i] = tx;
             titleW[i] = gpu.textWidth(label, SIZE, GpuContext.REGULAR) + TITLE_PAD * 2;
             tx += titleW[i] + 1;
@@ -199,7 +219,7 @@ final class MenuBar {
         }
         boolean underline = altHeld() || (open >= 0 && app.overlays.menuMnemonicsShown());
         for (int i = 0; i < MENUS.size(); i++) {
-            String id = "menubar." + i, title = MENUS.get(i).title();
+            String id = "menubar." + i, title = title(i);
             boolean on = i == open;
             float hoverT = ui.ease("hover." + id, open < 0 && ui.hover(id));
             if (on) Render2D.fillRound(gpu, titleX[i], titleY, titleW[i], TITLE_H, 6, 0xff262626);
@@ -245,7 +265,7 @@ final class MenuBar {
 
     /** Alt and a title's letter while a menu is open. */
     boolean openByMnemonic(char letter) {
-        int index = menuForMnemonic(letter);
+        int index = menuFor(letter);
         if (index < 0) return false;
         open(index, true);
         return true;
@@ -261,7 +281,7 @@ final class MenuBar {
         int plain = mods & Shortcut.MODS;
         if (key == GLFW_KEY_F10 && plain == 0) { open(0, true); return true; }
         if (plain == GLFW_MOD_ALT && key >= GLFW_KEY_A && key <= GLFW_KEY_Z && (app.window == 0 || altHeld())) {
-            int index = menuForMnemonic((char) ('A' + key - GLFW_KEY_A));
+            int index = menuFor((char) ('A' + key - GLFW_KEY_A));
             if (index >= 0) { open(index, true); return true; }
         }
         return false;
@@ -270,7 +290,7 @@ final class MenuBar {
     /** The items of menu {@code index} as they apply right now. */
     List<Overlays.Item> items(int index) {
         List<Overlays.Item> items = new ArrayList<>();
-        for (Row r : MENUS.get(index).rows()) items.add(item(r));
+        for (Row r : menu(index).rows()) items.add(item(r));
         return items;
     }
 
@@ -390,6 +410,7 @@ final class MenuBar {
             case "reveal" -> app.project.reveal(app.code.activePath());
             case "copy-reference" -> app.code.copyReference();
             case "add-agent" -> { app.center = GpuWorkspace.Center.TEAM; app.canvas.addAgentAtCenter(); }
+            case "new-session" -> { app.center = GpuWorkspace.Center.TEAM; app.newSessionHere(); }
             case "save-team" -> app.save();
             case "stop-run" -> app.execution.stop();
             case "save-template" -> app.saveTeamTemplate();

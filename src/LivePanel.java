@@ -450,7 +450,8 @@ final class LivePanel {
         List<GpuWorkspace.Activity> rows = activityRows();
         float listY = y, listH = h;
         // Jobs running at once: one row each, with who works on it and a Stop.
-        List<Execution.JobInfo> jobs = app.execution == null ? List.of() : app.execution.jobs();
+        // Claude mode has no jobs: a message is one session's turn, and its chat says so and can stop it.
+        List<Execution.JobInfo> jobs = app.execution == null || app.claudeMode() ? List.of() : app.execution.jobs();
         if (!jobs.isEmpty()) lastJobs = jobs;
         float jobsT = ui.ease("live.jobs", !jobs.isEmpty());
         if (jobsT > .01f && !lastJobs.isEmpty()) {

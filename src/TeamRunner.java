@@ -805,7 +805,8 @@ final class TeamRunner implements Execution {
      * process running the expensive model ({@link CliAgent#liveSignature}).
      */
     static AgentBackend.Turn budgeted(AgentBackend.Turn t, boolean budget) {
-        if (!budget || !"claude".equals(t.agent().provider())) return t;
+        // A native session is the CLI as the user set it up: Pointbridge doesn't swap its model or thinking, budget or not.
+        if (!budget || !"claude".equals(t.agent().provider()) || t.agent().nativeClaude()) return t;
         String model = null, effort = null;
         if (t.agent().model() != null && t.agent().model().toLowerCase(Locale.ROOT).contains("opus")) model = "sonnet";
         String own = t.agent().effort().strip();
@@ -910,7 +911,8 @@ final class TeamRunner implements Execution {
     // ── Direct chat ───────────────────────────────────────────────────────
 
     private void runChat(Job job, Team.Agent agent) {
-        job.dir = job.team.project();
+        // Chats run where the agent works: the project, or the folder a Claude-mode session is bound to.
+        job.dir = agent.workDir(job.team.project());
         begin(job);
         String key = job.threadKey;
         try {

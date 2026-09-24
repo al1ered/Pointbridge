@@ -54,10 +54,15 @@ final class RemoteServer {
      * What this desktop understands beyond 0.9.9, for phones that talk to both. Only what is actually implemented belongs
      * here: a phone gates its new screens on these.
      */
-    static final List<String> CAPS = List.of("stopModes", "limits", "questions");
+    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode");
 
     private static final class Refused extends RuntimeException {
         Refused(String message) { super(message); }
+    }
+
+    /** Turns a desktop refusal ("why not", or null when it went through) into the command's {@code ok:false}. */
+    private static void refuseWith(String refusal) {
+        if (refusal != null) throw new Refused(refusal);
     }
 
     /** Where an append-only, front-capped list was last seen: sequence numbers stay stable as old items drop off. */
@@ -746,7 +751,7 @@ final class RemoteServer {
                 return;
             }
             String body = switch (path) {
-                case "/v1/hello", "/v1/state", "/v1/chat", "/v1/chat/process", "/v1/activity", "/v1/output", "/v1/files", "/v1/file", "/v1/diff", "/v1/changes", "/v1/build/output", "/v1/build/problems" -> {
+                case "/v1/hello", "/v1/state", "/v1/chat", "/v1/chat/process", "/v1/activity", "/v1/output", "/v1/files", "/v1/folders", "/v1/file", "/v1/diff", "/v1/changes", "/v1/build/output", "/v1/build/problems" -> {
                     requireMethod(method, "GET");
                     yield read(path, query);
                 }
@@ -1308,6 +1313,7 @@ final class RemoteServer {
             case "/v1/activity" -> activityRows(query);
             case "/v1/output" -> outputLines(query);
             case "/v1/files" -> files(query.get("path"));
+            case "/v1/folders" -> folders(query.get("path"));
             case "/v1/file" -> file(query.get("path"));
             case "/v1/diff" -> diff(query.get("path"));
             case "/v1/build/output" -> buildOutput(query);
@@ -1566,6 +1572,18 @@ final class RemoteServer {
         out.key("providers").raw(providers());
         screenState(out);
         terminalState(out);
+
+        // Claude mode: the project is a list of Claude Code sessions instead of a team (REMOTE.md, Claude mode).
+        out.key("mode").value(app.claudeMode() ? "claude" : "team");
+        out.key("sessions").beginArray();
+        for (ClaudeSessions.Session session : app.sessions()) {
+            out.begin().key("id").value(session.id()).key("name").value(session.name())
+                    .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
+                    .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
+                    .key("createdAt").value(session.created())
+                    .key("status").value(app.statuses.get(session.id())).key("doing").value(app.doing.get(session.id())).end();
+        }
+        out.endArray();
 
         BubbleLayout.Bubble root = layout.root();
         out.key("team").begin().key("rootId").value(root == null ? null : root.id).key("unsaved").value(app.unsaved);
@@ -1839,6 +1857,36 @@ final class RemoteServer {
             if (!directory) try { size = Files.size(p); } catch (IOException ignored) { /* unreadable: size unknown */ }
             out.begin().key("name").value(p.getFileName().toString()).key("dir").value(directory).key("size").value(size).end();
         }
+        return out.endArray().end().toString();
+    }
+
+    /**
+     * Folders for the session folder picker: the subfolders of {@code path} (an absolute path; the home folder when
+     * absent), with the parent so a phone can walk up. Names only — nothing is read out of them, and files are left out.
+     */
+    private String folders(String path) throws IOException {
+        Path dir;
+        try {
+            dir = (path == null || path.isBlank() ? Path.of(System.getProperty("user.home", "/")) : Path.of(path)).toAbsolutePath().normalize();
+        } catch (RuntimeException e) {
+            throw new HttpError(400, "That isn't a folder path");
+        }
+        if (!Files.isDirectory(dir)) throw new HttpError(400, "That isn't a folder");
+        if (!Files.isReadable(dir)) throw new HttpError(403, "That folder can't be read");
+        List<Path> entries;
+        try (var stream = Files.list(dir)) {
+            entries = stream.filter(Files::isDirectory)
+                    .filter(f -> !f.getFileName().toString().startsWith("."))
+                    .sorted(Comparator.comparing(f -> f.getFileName().toString().toLowerCase(Locale.ROOT)))
+                    .limit(2000).toList();
+        } catch (IOException e) {
+            throw new HttpError(403, "That folder can't be read");
+        }
+        JsonOut out = new JsonOut().begin().key("path").value(dir.toString())
+                .key("parent").value(dir.getParent() == null ? null : dir.getParent().toString())
+                .key("project").value(projectRoot().toString()).key("home").value(System.getProperty("user.home", ""))
+                .key("entries").beginArray();
+        for (Path f : entries) out.begin().key("name").value(f.getFileName().toString()).key("path").value(f.toString()).end();
         return out.endArray().end().toString();
     }
 
@@ -2464,6 +2512,50 @@ final class RemoteServer {
         if (path.equals("/v1/run/stop")) return stop(body);
         Action action = switch (path) {
             case "/v1/team/save" -> () -> { app.save(); return null; };
+            case "/v1/mode" -> {
+                String mode = text(body, "mode", 20);
+                if (!mode.equals("team") && !mode.equals("claude")) throw new HttpError(400, "mode must be \"team\" or \"claude\"");
+                yield () -> {
+                    String refused = app.setClaudeMode(mode.equals("claude"));
+                    if (refused != null) throw new Refused(refused);
+                    return null;
+                };
+            }
+            case "/v1/session/new" -> {
+                String name = blank(optionalText(body, "name", 80)), dir = blank(optionalText(body, "dir", 4000));
+                yield () -> {
+                    if (!app.claudeMode()) throw new Refused("This project isn't in Claude mode.");
+                    String refused = ClaudeSessions.refuse(dir);
+                    if (refused != null) throw new Refused(refused);
+                    return app.newSession(name.isBlank() ? "Claude" : name, dir);
+                };
+            }
+            case "/v1/session/update" -> {
+                String id = text(body, "id", 200);
+                String name = body.containsKey("name") ? text(body, "name", 80) : null;
+                String dir = body.containsKey("dir") ? optionalText(body, "dir", 4000) : null;
+                String model = body.containsKey("model") ? optionalText(body, "model", 120) : null;
+                String effort = body.containsKey("effort") ? optionalText(body, "effort", 20) : null;
+                String args = body.containsKey("args") ? args(body, "") : null;
+                yield () -> {
+                    ClaudeSessions.Session session = app.session(id);
+                    if (session == null) throw new Refused("There's no such session.");
+                    // The folder is checked before anything is applied, so a refusal leaves the session exactly as it was.
+                    if (dir != null) refuseWith(ClaudeSessions.refuse(dir));
+                    if (name != null) refuseWith(app.renameSession(id, name));
+                    if (dir != null) refuseWith(app.setSessionDir(id, dir));
+                    if (model != null || effort != null || args != null) {
+                        ClaudeSessions.Session now = app.session(id);
+                        refuseWith(app.setSessionOptions(id, model != null ? model : now.model(),
+                                effort != null ? effort : now.effort(), args != null ? args : now.args()));
+                    }
+                    return null;
+                };
+            }
+            case "/v1/session/close" -> {
+                String id = text(body, "id", 200);
+                yield () -> { refuseWith(app.closeSession(id)); return null; };
+            }
             case "/v1/agent/add" -> {
                 String bubble = optionalText(body, "bubble", 200), name = text(body, "name", 80), provider = provider(body);
                 String model = blank(optionalText(body, "model", 120)), role = blank(optionalText(body, "role", 4000));

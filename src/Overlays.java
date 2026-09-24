@@ -1262,12 +1262,20 @@ final class Overlays {
         float[] scales = {.9f, 1f, 1.1f, 1.25f, 1.5f};
         open(new Modal("Settings", "Scale follows your display automatically; adjust it to taste.", "Done") {
             final boolean nvidia = GpuChoice.nvidiaVendor().isPresent();
-            float bodyHeight() { int rows = nvidia ? 13 : 12; return rows * (20 + 36) + (rows - 1) * 18; }
+            // Three of the rows are about a team; Claude mode has none, so it shows a shorter dialog.
+            float bodyHeight() { int rows = (nvidia ? 14 : 13) - (app.claudeMode() ? 3 : 0); return rows * (20 + 36) + (rows - 1) * 18; }
             boolean hasCancel() { return false; }
 
             void body(float x, float y, float w) {
                 Ui ui = app.ui;
-                float fy = label("Theme", x, y);
+                // Per project: a team that coworks, or plain Claude Code sessions with nothing of Pointbridge in them.
+                float fy = label("This project works as", x, y);
+                hint(app.claudeMode() ? "One session per folder, nothing added" : "Agents, bubbles, plans and reports", x, w, fy, TEXT_HINT);
+                ui.segmented("settings.mode", new String[][]{{"Team", "ui/network"}, {"Claude", "ui/message-square"}}, app.claudeMode() ? 1 : 0, x, fy, w, 36, i -> {
+                    String refused = app.setClaudeMode(i == 1);
+                    if (refused != null) toast(refused, WARN);
+                });
+                fy = label("Theme", x, fy + 54);
                 themePicker(x, fy, w);
                 fy = label("Interface scale", x, fy + 54);
                 String[][] options = new String[scales.length][];
@@ -1294,15 +1302,18 @@ final class Overlays {
                             i -> app.setGpuChoice(i == 1 ? GpuChoice.NVIDIA : GpuChoice.INTEGRATED));
                     ui.tooltip("settings.gpu", "Drawing now on " + app.renderer);
                 }
-                fy = label("Team runs work in", x, fy + 54);
-                ui.segmented("settings.isolate", new String[][]{{"Isolated worktree", "ui/git-branch"}, {"Project folder", "ui/folder"}}, app.isolateRuns ? 0 : 1, x, fy, w, 36, i -> app.setIsolateRuns(i == 0));
-                // New Claude agents can start unwrapped: their chat is a Claude Code session with its own memory and commands.
-                fy = label("New Claude agents", x, fy + 54);
-                hint(app.nativeDefault ? "Their own memory, skills and / commands" : "Pointbridge's prompt, role and rules", x, w, fy, TEXT_HINT);
-                ui.segmented("settings.native", new String[][]{{"Pointbridge team"}, {"Native Claude Code"}}, app.nativeDefault ? 1 : 0, x, fy, w, 36,
-                        i -> app.setNativeDefault(i == 1));
-                fy = label("Bubble discussions", x, fy + 54);
-                ui.segmented("settings.rounds", new String[][]{{"Direct"}, {"1 round"}, {"2 rounds"}}, Math.min(2, app.discussionRounds), x, fy, w, 36, app::setDiscussionRounds);
+                // Worktrees, wrapped agents and discussions are team settings: in Claude mode there is nothing for them to act on.
+                if (!app.claudeMode()) {
+                    fy = label("Team runs work in", x, fy + 54);
+                    ui.segmented("settings.isolate", new String[][]{{"Isolated worktree", "ui/git-branch"}, {"Project folder", "ui/folder"}}, app.isolateRuns ? 0 : 1, x, fy, w, 36, i -> app.setIsolateRuns(i == 0));
+                    // New Claude agents can start unwrapped: their chat is a Claude Code session with its own memory and commands.
+                    fy = label("New Claude agents", x, fy + 54);
+                    hint(app.nativeDefault ? "Their own memory, skills and / commands" : "Pointbridge's prompt, role and rules", x, w, fy, TEXT_HINT);
+                    ui.segmented("settings.native", new String[][]{{"Pointbridge team"}, {"Native Claude Code"}}, app.nativeDefault ? 1 : 0, x, fy, w, 36,
+                            i -> app.setNativeDefault(i == 1));
+                    fy = label("Bubble discussions", x, fy + 54);
+                    ui.segmented("settings.rounds", new String[][]{{"Direct"}, {"1 round"}, {"2 rounds"}}, Math.min(2, app.discussionRounds), x, fy, w, 36, app::setDiscussionRounds);
+                }
                 // What agents did (thinking, searches, reads, edits, commands) under their messages; running turns show live unless hidden.
                 fy = label("Agent work in chats", x, fy + 54);
                 ui.segmented("settings.process", new String[][]{{"Collapsed", "ui/chevron-right"}, {"Expanded", "ui/chevron-down"}, {"Hidden", "ui/x"}}, app.processView, x, fy, w, 36, app::setProcessView);

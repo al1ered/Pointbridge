@@ -188,6 +188,39 @@ it in the first turn of each session. Wrapped turns now put the role in the mess
 which closes most of that gap; what remains between native and wrapped is the framing itself: the role, the bubble, the
 rules and the job are tokens a terminal session never sends.
 
+### Claude mode
+
+A **project** is in one of two modes: *Team* (everything above) or *Claude*. Claude mode removes the coworking entirely —
+no canvas, no bubbles, no routing, no plans, meetings, reports, consults or testers, in the UI and on the runner path
+alike — and leaves a list of **Claude Code sessions**. A session is `claude` running in a folder you picked, and
+Pointbridge is only the wrapper around it: your text goes through as typed, everything the CLI produces comes back, and
+nothing it knows about teams is ever built into a prompt.
+
+Switch it per project in Settings → *This project works as*, from the chip beside the Sessions/Code switch, or from the
+phone (`/v1/mode`). Both modes keep their own files, so switching back finds the team where you left it.
+
+- **Sessions, not agents** (`ClaudeSessions`, saved as `claude.properties` in the project's workspace). Each has a name,
+  a working folder (the project's, or any folder you can read — the ⚙ menu on its row picks one), and optionally a model,
+  an effort and extra arguments; blank means *the CLI's own*, and Pointbridge never fills them in. New, rename, change
+  folder, close; they come back after a restart, with their conversations.
+- **A session is a native Claude agent** (above) alone in its own bubble, so the runner's chat path drives it and every
+  coordination path — which needs a bubble with members or children — cannot fire. Its chat is the CLI: permission and
+  plan cards, `/` commands from the session's own list, thinking, tool calls, subagents, workflows, todos, compaction,
+  Stop that interrupts and keeps the session, Force stop that kills it.
+- **Nothing is swapped underneath you.** Budget mode leaves native sessions alone; the router never runs; a turn is one
+  CLI process (a live session) per message.
+- **What it costs** — the acceptance test for the mode. Three-turn task, haiku, throwaway project, the CLI's own numbers:
+
+  | run | sessions | cache write | cache read | output | cost |
+  |---|---|---|---|---|---|
+  | `claude` in a terminal | 1 | 10,816 | 227,392 | 1,281 | $0.0518 |
+  | Claude mode | 1 | 10,945 | 230,618 | 1,399 | $0.0530 |
+  | the same task to a wrapped two-agent team | 6 | 67,950 | 321,278 | 4,163 | $0.1999 |
+
+  Claude mode is within 2.3% of the terminal (1.2% more cache written, 1.4% more read — the same prefix, so the cache is
+  reused turn after turn). The wrapped team costs 3.9× as much for the same work, because it is six sessions that each
+  read the project again, not one that remembers it.
+
 ### Jobs and routing
 
 The runner (`TeamRunner`) runs any number of requests at once. Nothing waits for "the run" to finish: a message can be sent to any chat at any time.

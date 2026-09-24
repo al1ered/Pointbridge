@@ -923,3 +923,83 @@ exists (`asks` in the snapshot, the `ask` event, answered with `/v1/ask/answer`)
 An agent with `--dangerously-skip-permissions` in its extra arguments never asks, exactly as in a terminal — which is
 what a native agent working unattended on team jobs wants, since an unanswered card refuses the tool and the job comes
 back with nothing done.
+
+## Claude mode
+
+A project is in one of two modes, and the snapshot says which:
+
+```json
+{"mode": "claude", "caps": ["stopModes", "limits", "questions", "claudeMode"]}
+```
+
+- **`"team"`** — everything above: agents, bubbles, jobs, plans, reports, consults.
+- **`"claude"`** — no coworking. The project is a list of **Claude Code sessions**; each is exactly `claude` running in a
+  folder, wrapped in nothing. There is no canvas, no routing, no planning and no job with several agents in it: a message
+  is one turn of one session, and Pointbridge sends the text through as written. A client that doesn't know the mode still
+  works — the sessions appear in `team.agents` as ordinary native Claude agents, each alone in its own bubble — but it
+  should hide the team surfaces (bubbles, connections, jobs, templates, *Apply to project*) when `mode` is `"claude"`,
+  since nothing there can happen.
+
+Everything in [Native Claude mode](#native-claude-mode) — the unwrapped command, the `session` object with the model,
+memory, skills, MCP servers and slash commands, permission and plan cards through `asks`/`/v1/ask/answer`, the
+interrupt-and-continue meaning of Stop — applies to every session, because a session *is* a native agent. Claude mode only
+removes the rest.
+
+### Sessions in the snapshot
+
+```json
+{"sessions": [
+  {"id": "0b1e…", "name": "Claude", "dir": "", "folder": "/home/me/pointbridge",
+   "model": "", "effort": "", "args": "", "createdAt": 1758700000000,
+   "status": "Working", "doing": "Reading src/Team.java"}]}
+```
+
+- `id` is also the agent id, so the chat key is `agent:<id>`, `/v1/chat?key=agent:<id>` reads it, `/v1/chat/send` writes
+  to it, and the session's `session` object (slash commands included) is on that agent in `team.agents`.
+- `dir` is what the user chose: `""` means *follow the project*. `folder` is the absolute folder the session actually runs
+  in, resolved for display.
+- `model`, `effort` and `args` are `""` when the session takes the CLI's own — Pointbridge never fills them in. `model` is
+  passed as `--model`, `args` are extra command-line arguments, split shell-style.
+- `status`/`doing` are the same two fields agents have, or `null` when the session is idle.
+- The list is present in both modes (a project keeps its sessions while it is in Team mode, and its team while it is in
+  Claude mode); it is empty until the project has been in Claude mode once.
+
+### Commands (`POST`)
+
+| path | body | does |
+|---|---|---|
+| `/v1/mode` | `{"mode":"claude"\|"team"}` | switches the project's mode. The mode being left is saved first and the other is re-read from disk, so the team and the sessions can never overwrite each other. `ok:false` with `Something is running. Stop it or wait for it to finish before switching modes.` while a turn is running; `400` for any other `mode` |
+| `/v1/session/new` | `{"name"?,"dir"?}` | a new session. `dir` is a folder on the PC (absolute; `""` or absent follows the project) and must exist and be readable, else `ok:false` with `“…” isn't a folder.` / `“…” can't be read.`. A repeated name gets a number. Answers `data: "<id>"` |
+| `/v1/session/update` | `{"id","name"?,"dir"?,"model"?,"effort"?,"args"?}` | changes only the fields given. A `dir` that isn't a readable folder is refused before anything is applied; it is also refused while that session is working (`… is working. Stop it first.`), and `args` must split shell-style, else `400`. `model`/`effort`/`args` of `""` hand the choice back to the CLI |
+| `/v1/session/close` | `{"id"}` | closes a session and deletes its chat. Refused while it is working |
+
+`/v1/session/new` is refused with `This project isn't in Claude mode.` outside Claude mode; the others work in both, so a
+phone can tidy sessions without switching — a session edited while the desktop shows the team changes only the session
+list, never the team on the canvas.
+
+### `GET /v1/folders?path=<absolute path>`
+The folder picker for `dir`: the readable subfolders of `path` (the home folder when absent), so a phone can walk the PC's
+filesystem down and up. Folder names only — nothing is read out of them and files are not listed.
+
+```json
+{"path": "/home/me/Projects", "parent": "/home/me", "project": "/home/me/pointbridge", "home": "/home/me",
+ "entries": [{"name": "pointbridge", "path": "/home/me/Projects/pointbridge"}]}
+```
+
+Unlike `/v1/files`, this is not limited to the project: a session may run in any folder the user can read. `400` when the
+path isn't a folder, `403` when it can't be read.
+
+### What a phone must implement
+
+1. Read `mode` from the snapshot and show the session list instead of the canvas when it is `"claude"`.
+2. Session list from `sessions`: name, `folder`, `model` (or “CLI default”), and `status`/`doing` while it works. Tapping
+   one opens the chat at `agent:<id>`.
+3. New session (name + `/v1/folders` picker), rename, change folder, model/effort/extra arguments, close — the four
+   commands above.
+4. The chat itself is the existing chat surface: `/v1/chat/send` with the text **verbatim** (never prefixed, never
+   reworded, `/`-commands sent as typed), the `session.commands` list as a `/` menu, permission and plan cards through
+   `asks` and `/v1/ask/answer`, Stop through `/v1/run/stop` with `{"key":"agent:<id>","mode":"interrupt"}` (`"kill"` force
+   stops).
+5. A mode switch in the project's own settings, through `/v1/mode`.
+
+Nothing else in this document changes: the same events, the same chat, the same attachments, the same terminal.

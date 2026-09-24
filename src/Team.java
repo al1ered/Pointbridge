@@ -8,11 +8,14 @@ final class Team {
      * arguments for this agent's CLI, written shell-style (see {@link CliAgent#splitArgs}). {@code routes}: as the main
      * bubble's lead, it hands each request to whoever fits instead of planning it (see TeamRunner).
      */
-    record Agent(String id, String name, String provider, String model, String role, String parent, String effort, String args, boolean routes, boolean nativeMode) {
+    record Agent(String id, String name, String provider, String model, String role, String parent, String effort, String args, boolean routes, boolean nativeMode, String dir) {
         Agent {
             effort = effort == null ? "" : effort;
             args = args == null ? "" : args;
+            dir = dir == null ? "" : dir;
         }
+
+        Agent(String id, String name, String provider, String model, String role, String parent, String effort, String args, boolean routes, boolean nativeMode) { this(id, name, provider, model, role, parent, effort, args, routes, nativeMode, ""); }
 
         Agent(String id, String name, String provider, String model, String role, String parent, String effort, String args, boolean routes) { this(id, name, provider, model, role, parent, effort, args, routes, false); }
 
@@ -20,12 +23,20 @@ final class Team {
 
         Agent(String id, String name, String provider, String model, String role, String parent) { this(id, name, provider, model, role, parent, "", "", false, false); }
 
-        Agent withParent(String newParent) { return new Agent(id, name, provider, model, role, newParent, effort, args, routes, nativeMode); }
+        Agent withParent(String newParent) { return new Agent(id, name, provider, model, role, newParent, effort, args, routes, nativeMode, dir); }
 
-        Agent withRoutes(boolean on) { return new Agent(id, name, provider, model, role, parent, effort, args, on, nativeMode); }
+        Agent withRoutes(boolean on) { return new Agent(id, name, provider, model, role, parent, effort, args, on, nativeMode, dir); }
 
         /** Native Claude mode: this agent's chat is a plain Claude Code session (its own memory, skills, slash commands). */
-        Agent withNative(boolean on) { return new Agent(id, name, provider, model, role, parent, effort, args, routes, on); }
+        Agent withNative(boolean on) { return new Agent(id, name, provider, model, role, parent, effort, args, routes, on, dir); }
+
+        /** The folder this agent works in ("" for the project's own folder; Claude mode binds a session to any folder). */
+        Agent withDir(String folder) { return new Agent(id, name, provider, model, role, parent, effort, args, routes, nativeMode, folder); }
+
+        /** Where this agent's turns run: its own folder when it has one, else {@code project}. */
+        java.nio.file.Path workDir(java.nio.file.Path project) {
+            return dir.isBlank() ? project : java.nio.file.Path.of(dir);
+        }
 
         /** Native mode only means anything for Claude Code; other CLIs ignore the flag. */
         boolean nativeClaude() { return nativeMode && "claude".equals(provider); }
@@ -74,7 +85,7 @@ final class Team {
     static void save(Path path, List<Agent> agents) throws IOException {
         validate(agents); Properties p = new Properties(); p.setProperty("count", "" + agents.size());
         for (int i=0; i<agents.size(); i++) {
-            Agent a=agents.get(i); String[] v={a.id(),a.name(),a.provider(),a.model(),a.role(),a.parent(),a.effort(),a.args(),Boolean.toString(a.routes()),Boolean.toString(a.nativeMode())};
+            Agent a=agents.get(i); String[] v={a.id(),a.name(),a.provider(),a.model(),a.role(),a.parent(),a.effort(),a.args(),Boolean.toString(a.routes()),Boolean.toString(a.nativeMode()),a.dir()};
             for(int j=0;j<v.length;j++) p.setProperty(i+"."+j,v[j]);
         }
         Files.createDirectories(path.getParent());
@@ -91,8 +102,8 @@ final class Team {
         int count=Integer.parseInt(p.getProperty("count"));
         if(count<1||count>30)throw new IOException("Invalid team size.");
         List<Agent> result=new ArrayList<>();
-        // Effort (6), extra arguments (7), routing (8) and native mode (9) were added later; older files simply lack them.
-        for(int i=0;i<count;i++)result.add(new Agent(p.getProperty(i+".0",""),p.getProperty(i+".1",""),p.getProperty(i+".2",""),p.getProperty(i+".3",""),p.getProperty(i+".4",""),p.getProperty(i+".5",""),p.getProperty(i+".6",""),p.getProperty(i+".7",""),Boolean.parseBoolean(p.getProperty(i+".8","false")),Boolean.parseBoolean(p.getProperty(i+".9","false"))));
+        // Effort (6), extra arguments (7), routing (8), native mode (9) and the working folder (10) were added later; older files simply lack them.
+        for(int i=0;i<count;i++)result.add(new Agent(p.getProperty(i+".0",""),p.getProperty(i+".1",""),p.getProperty(i+".2",""),p.getProperty(i+".3",""),p.getProperty(i+".4",""),p.getProperty(i+".5",""),p.getProperty(i+".6",""),p.getProperty(i+".7",""),Boolean.parseBoolean(p.getProperty(i+".8","false")),Boolean.parseBoolean(p.getProperty(i+".9","false")),p.getProperty(i+".10","")));
         validate(result);return result;
     }
 }
