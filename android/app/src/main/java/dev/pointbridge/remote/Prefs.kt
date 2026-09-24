@@ -41,6 +41,10 @@ class Prefs(context: Context) {
     private val _inlineAi = MutableStateFlow(sp.getBoolean("inlineAi", true))
     val inlineAi: StateFlow<Boolean> = _inlineAi.asStateFlow()
 
+    /** Folders recently picked for a Claude session, newest first, so the picker opens where work happens. */
+    private val _folderRecents = MutableStateFlow(sp.getString("folderRecents", "").orEmpty().lines().filter { it.startsWith("/") })
+    val folderRecents: StateFlow<List<String>> = _folderRecents.asStateFlow()
+
     private val marks = MutableStateFlow(loadMarks())
     val readMarks: StateFlow<Map<String, Long>> = marks.asStateFlow()
 
@@ -53,6 +57,13 @@ class Prefs(context: Context) {
     fun setScreenFps(fps: Int) { _screenFps.value = fps; sp.edit().putInt("screenFps", fps).apply() }
     fun setInlineAi(on: Boolean) { _inlineAi.value = on; sp.edit().putBoolean("inlineAi", on).apply() }
     fun setScreenQuality(id: String) { _screenQuality.value = id; sp.edit().putString("screenQuality", id).apply() }
+
+    fun rememberFolder(path: String) {
+        val next = dev.pointbridge.remote.net.Sessions.remember(_folderRecents.value, path)
+        if (next == _folderRecents.value) return
+        _folderRecents.value = next
+        sp.edit().putString("folderRecents", next.joinToString("\n")).apply()
+    }
 
     /** Marks a chat read up to [seq]. */
     fun markRead(key: String, seq: Long) {

@@ -108,6 +108,7 @@ fun DialogHost(nav: Nav) {
                     is Dialog.CaptureWeb -> CaptureWeb(nav, dialog.key)
                     Dialog.Projects -> ProjectPicker(nav)
                     is Dialog.SaveBuildShortcut -> SaveBuildShortcut(nav, dialog.command)
+                    is Dialog.EditSession -> SessionEditor(nav, dialog.id)
                 }
             }
         }
@@ -119,7 +120,8 @@ fun DialogHost(nav: Nav) {
 @Composable
 private fun Card(
     title: String, subtitle: String?, action: String, nav: Nav, danger: Boolean = false, enabled: Boolean = true,
-    busy: Boolean = false, cancel: Boolean = true, cancelLabel: String = "Cancel", onSubmit: () -> Boolean, body: @Composable ColumnScope.() -> Unit,
+    busy: Boolean = false, cancel: Boolean = true, cancelLabel: String = "Cancel", onCancel: (() -> Unit)? = null,
+    onSubmit: () -> Boolean, body: @Composable ColumnScope.() -> Unit,
 ) {
     val p = pal
     val shape = RoundedCornerShape(16.dp)
@@ -139,7 +141,7 @@ private fun Card(
         Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             if (busy) Spinner(18.dp)
             Spacer(Modifier.weight(1f))
-            if (cancel) Button(cancelLabel, kind = ButtonKind.GHOST) { nav.dialog = null }
+            if (cancel) Button(cancelLabel, kind = ButtonKind.GHOST) { if (onCancel != null) onCancel() else nav.dialog = null }
             Button(action, kind = if (danger) ButtonKind.DANGER else ButtonKind.PRIMARY, enabled = enabled && !busy) {
                 if (onSubmit()) nav.dialog = null
             }
@@ -668,6 +670,234 @@ private fun CaptureWeb(nav: Nav, key: String) {
 // ── Projects ──────────────────────────────────────────────────────────────
 
 /** The PC's project index. Opening one swaps the whole workspace: team, chats, files and builds. */
+// ── Claude mode ───────────────────────────────────────────────────────────
+
+/**
+ * A Claude Code session (REMOTE.md, Claude mode): its name, the folder it runs in, and the model, effort and extra
+ * arguments handed to the CLI. Blank means the CLI's own choice, and nothing here fills that in for the user.
+ */
+@Composable
+private fun SessionEditor(nav: Nav, id: String?) {
+    val snapshot by nav.remote.snapshot.collectAsState()
+    val snap = snapshot ?: return
+    val session = snap.session(id)
+    val home = remember(snap.project.path) { Regex("^/home/[^/]+").find(snap.project.path)?.value }
+    val providers = snap.providers.takeIf { it.isNotEmpty() } ?: FALLBACK_PROVIDERS
+    val claude = providers.firstOrNull { it.id == "claude" } ?: FALLBACK_PROVIDERS.first()
+    var name by remember { mutableStateOf(session?.name ?: "Claude") }
+    var dir by remember { mutableStateOf(session?.dir ?: "") }
+    var model by remember { mutableStateOf(session?.model ?: "") }
+    var effort by remember { mutableStateOf(session?.effort ?: "") }
+    var args by remember { mutableStateOf(session?.args ?: "") }
+    var saving by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
+    val focus = remember { FocusRequester() }
+    val problem = argsProblem(args)
+    // The PC refuses a change to a session that is mid-turn; its own status says so in both modes.
+    val working = session?.busy == true
+
+    if (picking) {
+        FolderPicker(nav, dir.ifBlank { session?.folder ?: snap.project.path }, home, onBack = { picking = false }) { picked ->
+            dir = picked
+            nav.app.prefs.rememberFolder(picked)
+            picking = false
+        }
+        return
+    }
+
+    val follows = dir.isBlank()
+    Card(
+        if (id == null) "New session" else "Session settings",
+        if (id == null) "Claude Code, running in a folder you pick. Nothing is wrapped around it." else null,
+        if (id == null) "Start" else "Save", nav,
+        enabled = name.isNotBlank() && problem == null && !working, busy = saving,
+        onSubmit = {
+            saving = true
+            val trimmed = JSONObject().put("name", name.trim()).put("dir", dir.trim())
+            if (id == null) {
+                nav.run("/v1/session/new", trimmed, quiet = true) { made ->
+                    val newId = made.text
+                    if (!made.ok || newId == null) { saving = false; return@run }
+                    val extras = JSONObject().put("id", newId).put("model", model.trim()).put("effort", effort).put("args", args.trim())
+                    // The new session takes its name and folder; model, effort and arguments follow in one update.
+                    if (model.isBlank() && effort.isBlank() && args.isBlank()) {
+                        saving = false
+                        if (nav.dialog is Dialog.EditSession) nav.dialog = null
+                        nav.openChat("agent:$newId")
+                    } else nav.run("/v1/session/update", extras, quiet = true) {
+                        saving = false
+                        if (nav.dialog is Dialog.EditSession) nav.dialog = null
+                        nav.openChat("agent:$newId")
+                    }
+                }
+            } else {
+                val body = trimmed.put("id", id).put("model", model.trim()).put("effort", effort).put("args", args.trim())
+                nav.run("/v1/session/update", body) { result ->
+                    saving = false
+                    if (result.ok && nav.dialog is Dialog.EditSession) nav.dialog = null
+                }
+            }
+            false
+        },
+    ) {
+        if (working) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(pal.c(0xff1f1f1f)).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Spinner(13.dp, pal.amber)
+                Spacer(Modifier.width(10.dp))
+                Txt("${session.name} is working. Stop it first, or wait for the turn to end.", Size.small, pal.text2, maxLines = 3, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                // Interrupt, not kill: the session keeps its conversation and the next message carries on.
+                Button("Stop", height = 32.dp) { id?.let { nav.stop(dev.pointbridge.remote.net.StopTarget.Agent(it), snap.caps) } }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+        Label("Name")
+        Field(name, { name = it }, Modifier.focusRequester(focus), placeholder = "Claude")
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Label("Folder", Modifier.weight(1f))
+            if (!follows) Txt("Follow the project", Size.tiny, pal.text3, modifier = Modifier.rowPress { dir = "" }.padding(bottom = 8.dp))
+        }
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp)).background(pal.c(0xff0b0b0b))
+                .pressable(pressedScale = .99f) { picking = true }.padding(horizontal = 13.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_folder, pal.text3, 16.dp)
+            Spacer(Modifier.width(10.dp))
+            Txt(
+                dev.pointbridge.remote.net.Sessions.trail(if (follows) session?.folder ?: snap.project.path else dir, home),
+                Size.body, if (follows) pal.text3 else pal.text, modifier = Modifier.weight(1f), family = dev.pointbridge.remote.ui.theme.Mono,
+            )
+            Spacer(Modifier.width(8.dp))
+            dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_chevron_right, pal.text3, 16.dp)
+        }
+        if (follows) {
+            Spacer(Modifier.height(6.dp))
+            Txt("Follows the project, so it moves when the project does.", Size.tiny, pal.text4, maxLines = 2)
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Label("Model", Modifier.weight(1f))
+            Txt("Blank uses the CLI default", Size.tiny, pal.text4, modifier = Modifier.padding(bottom = 8.dp))
+        }
+        Field(model, { model = it }, placeholder = claude.modelHint)
+        if (claude.models.size > 1) {
+            Spacer(Modifier.height(10.dp))
+            Chips(claude.models, model.trim()) { model = it }
+        }
+        if (claude.efforts.size > 1) {
+            Spacer(Modifier.height(16.dp))
+            Label("Effort")
+            Chips(claude.efforts, effort) { effort = it }
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Txt("Extra arguments", Size.small, if (problem != null) pal.amber else pal.text2, FontWeight.Medium, Modifier.weight(1f).padding(bottom = 8.dp))
+            Txt(problem ?: "Added to the claude command", Size.tiny, if (problem != null) pal.amber else pal.text4, modifier = Modifier.padding(bottom = 8.dp))
+        }
+        Field(args, { args = it }, placeholder = "--dangerously-skip-permissions", mono = true)
+        if (id != null) {
+            Spacer(Modifier.height(18.dp))
+            Hairline(color = pal.hairline)
+            Spacer(Modifier.height(14.dp))
+            Txt(
+                "Close this session", Size.secondary, if (working) pal.text4 else pal.dangerText, FontWeight.Medium,
+                Modifier.rowPress {
+                    if (!working) nav.dialog = Dialog.Confirm(
+                        "Close ${session?.name ?: "this session"}?",
+                        "The session ends and its chat is deleted. The folder and everything in it stay as they are.",
+                        "Close session", danger = true,
+                    ) { nav.run("/v1/session/close", JSONObject().put("id", id)) }
+                }.padding(vertical = 6.dp),
+            )
+        }
+    }
+    LaunchedEffect(Unit) { if (id == null) runCatching { focus.requestFocus() } }
+}
+
+/** How many folders the picker lists before it asks for a narrower search; a folder can hold thousands. */
+private const val FOLDER_ROWS = 40
+
+/**
+ * Walking the PC's folders (REMOTE.md, `GET /v1/folders`), inside the session editor so the edits behind it survive:
+ * the trail across the top, recents, type-ahead, and a path typed in full.
+ */
+@Composable
+private fun FolderPicker(nav: Nav, start: String, home: String?, onBack: () -> Unit, onPick: (String) -> Unit) {
+    val p = pal
+    val recents by nav.app.prefs.folderRecents.collectAsState()
+    var path by remember { mutableStateOf(dev.pointbridge.remote.net.Sessions.normalize(start) ?: home.orEmpty()) }
+    var typed by remember { mutableStateOf("") }
+    var listing by remember { mutableStateOf<dev.pointbridge.remote.net.FolderList?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    LaunchedEffect(path) {
+        loading = true
+        error = null
+        try {
+            listing = nav.remote.folders(path)
+            listing?.path?.let { if (it.isNotBlank()) path = it }
+        } catch (e: Exception) {
+            error = Remote.describe(e)
+        }
+        loading = false
+    }
+    fun go(next: String) {
+        typed = ""
+        path = next
+    }
+    val entries = listing?.entries.orEmpty()
+    val shown = remember(entries, typed) { dev.pointbridge.remote.net.Sessions.filter(entries, typed) }
+    val crumbs = remember(path, home, listing?.home) { dev.pointbridge.remote.net.Sessions.crumbs(path, listing?.home ?: home) }
+    val jump = dev.pointbridge.remote.net.Sessions.resolve(typed, path, listing?.home ?: home)?.takeIf { typed.trim().let { t -> t.startsWith("/") || t.startsWith("~") } }
+
+    Card("Folder", dev.pointbridge.remote.net.Sessions.short(path, listing?.home ?: home), "Use this folder", nav,
+        enabled = !loading && error == null, cancelLabel = "Back", onCancel = onBack, onSubmit = { onPick(path); false }) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            crumbs.forEachIndexed { i, crumb ->
+                if (i > 0) dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_chevron_right, p.text4, 13.dp)
+                val last = i == crumbs.lastIndex
+                Txt(crumb.name, Size.small, if (last) p.text else p.text3, FontWeight.Medium,
+                    Modifier.rowPress { if (!last) go(crumb.path) }.padding(horizontal = 6.dp, vertical = 6.dp))
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Field(typed, { typed = it }, placeholder = "Type to narrow, or a path", mono = true)
+        if (typed.isBlank() && recents.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Chips(recents.map { Choice(dev.pointbridge.remote.net.Sessions.leaf(it), it) }, path) { go(it) }
+        }
+        Spacer(Modifier.height(12.dp))
+        when {
+            loading -> Row(Modifier.fillMaxWidth().padding(vertical = 18.dp), horizontalArrangement = Arrangement.Center) { Spinner(18.dp) }
+            error != null -> Txt(error!!, Size.secondary, p.amber, maxLines = 3)
+            else -> Column(Modifier.fillMaxWidth()) {
+                if (jump != null && jump != path) FolderRow(jump, dev.pointbridge.remote.net.Sessions.short(jump, listing?.home ?: home), R.drawable.ic_arrow_right) { go(jump) }
+                listing?.parent?.let { FolderRow(it, dev.pointbridge.remote.net.Sessions.leaf(it), R.drawable.ic_arrow_up) { go(it) } }
+                shown.take(FOLDER_ROWS).forEach { folder -> FolderRow(folder.path, folder.name, R.drawable.ic_folder) { go(folder.path) } }
+                if (shown.size > FOLDER_ROWS) {
+                    Spacer(Modifier.height(6.dp))
+                    Txt("${shown.size - FOLDER_ROWS} more folders   type to narrow", Size.tiny, p.text4)
+                }
+                val nothing = if (entries.isEmpty()) "Nothing inside this folder" else if (shown.isEmpty()) "No folder matches" else null
+                if (nothing != null) Txt(nothing, Size.secondary, p.text3, modifier = Modifier.padding(vertical = 10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderRow(key: String, label: String, icon: Int, onClick: () -> Unit) {
+    androidx.compose.runtime.key(key) {
+        Row(Modifier.fillMaxWidth().height(44.dp).rowPress(onClick = onClick).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            dev.pointbridge.remote.ui.common.Icon(icon, pal.text3, 16.dp)
+            Spacer(Modifier.width(12.dp))
+            Txt(label, Size.body, pal.text2, family = dev.pointbridge.remote.ui.theme.Mono)
+        }
+    }
+}
+
 @Composable
 private fun ProjectPicker(nav: Nav) {
     val p = pal

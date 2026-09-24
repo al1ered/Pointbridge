@@ -561,6 +561,11 @@ class Remote(private val context: Context) {
         Parse.entries(requireHttp().get("/v1/files?path=" + Http.q(path)))
     }
 
+    /** One level of the PC's folder tree (REMOTE.md, `GET /v1/folders`); a blank path means the home folder. */
+    suspend fun folders(path: String): FolderList = withContext(Dispatchers.IO) {
+        Parse.folders(requireHttp().get("/v1/folders" + if (path.isBlank()) "" else "?path=" + Http.q(path)))
+    }
+
     suspend fun file(path: String): FileView = withContext(Dispatchers.IO) {
         Parse.file(requireHttp().get("/v1/file?path=" + Http.q(path), readTimeout = 30000))
     }

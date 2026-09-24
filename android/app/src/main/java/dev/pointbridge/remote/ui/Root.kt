@@ -154,7 +154,8 @@ private fun Main(nav: Nav) {
                     label = "tab",
                 ) { tab ->
                     when (tab) {
-                        Tab.NODES -> NodesScreen(nav)
+                        // Claude mode has no canvas: the first tab is the project's list of Claude sessions.
+                        Tab.NODES -> if (snapshot?.claudeMode == true) dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else NodesScreen(nav)
                         Tab.EXPLORER -> ExplorerScreen(nav)
                         Tab.CHATS -> ChatsScreen(nav)
                         Tab.SETTINGS -> SettingsScreen(nav)
@@ -251,6 +252,8 @@ private fun BottomBar(nav: Nav) {
     val unread = snapshot?.chats?.sumOf { c -> (marks[c.markKey]?.let { (c.lastSeq - it).coerceAtLeast(0) } ?: 0L) }?.toInt() ?: 0
     // An agent waiting on an answer marks the tab even when nothing is unread.
     val asking = snapshot?.asks?.any { it.open } == true
+    // Claude mode: the first tab is Sessions, not the team canvas.
+    val claudeMode = snapshot?.claudeMode == true
     val slide by animateFloatAsState(nav.tab.ordinal.toFloat(), spring(dampingRatio = .82f, stiffness = 520f), label = "tab")
     Column(Modifier.fillMaxWidth().background(p.panel)) {
         BoxWithConstraints(Modifier.fillMaxWidth().height(62.dp)) {
@@ -277,7 +280,7 @@ private fun BottomBar(nav: Nav) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Box(Modifier.padding(top = 12.dp).size(22.dp)) {
-                            Icon(TAB_ICONS[i], color, 21.dp, Modifier.align(Alignment.Center))
+                            Icon(if (tab == Tab.NODES && claudeMode) R.drawable.ic_layers else TAB_ICONS[i], color, 21.dp, Modifier.align(Alignment.Center))
                             if (tab == Tab.CHATS && unread == 0 && asking) {
                                 Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-3).dp).size(9.dp)
                                     .clip(RoundedCornerShape(5.dp)).background(p.amber))
@@ -291,7 +294,7 @@ private fun BottomBar(nav: Nav) {
                             }
                         }
                         Spacer(Modifier.height(8.dp))
-                        Txt(tab.label, Size.tiny, color, FontWeight.Medium)
+                        Txt(if (tab == Tab.NODES && claudeMode) "Sessions" else tab.label, Size.tiny, color, FontWeight.Medium)
                     }
                 }
             }

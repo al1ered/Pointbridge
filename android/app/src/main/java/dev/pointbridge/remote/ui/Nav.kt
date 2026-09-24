@@ -45,6 +45,8 @@ sealed interface Dialog {
     data object Projects : Dialog
     /** Name a build command and keep it as a one-tap shortcut for this project. */
     data class SaveBuildShortcut(val command: String) : Dialog
+    /** A Claude session: [id] to change one, null to start one (REMOTE.md, Claude mode). */
+    data class EditSession(val id: String?) : Dialog
 }
 
 /** A file on its way into a message: uploading, uploaded ([attachment] set), or failed. */
@@ -282,7 +284,11 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     companion object {
         const val MAX_ATTACHMENTS = 10
         /** Commands desktops up to Pointbridge 0.9.9 don't know (connection modes, asking for help, answering). */
-        private val NEWER_COMMANDS = setOf("/v1/bubble/link", "/v1/bubble/connections", "/v1/ask/stop", "/v1/ask/answer")
+        private val NEWER_COMMANDS = setOf(
+            "/v1/bubble/link", "/v1/bubble/connections", "/v1/ask/stop", "/v1/ask/answer",
+            // Claude mode (Pointbridge 0.11 and later).
+            "/v1/mode", "/v1/session/new", "/v1/session/update", "/v1/session/close",
+        )
         val IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
     }
 }

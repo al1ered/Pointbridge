@@ -155,7 +155,8 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                 }
                 Spacer(Modifier.width(8.dp))
                 // Budget mode changes what every Claude turn runs as, so it stands next to the number it is there to protect.
-                if (snap.settings.budget) BudgetPill(Modifier.padding(end = 8.dp))
+                // Budget mode swaps a wrapped turn's model; it never touches a session's own CLI.
+                if (snap.settings.budget && !snap.claudeMode) BudgetPill(Modifier.padding(end = 8.dp))
                 snap.limits?.let { LimitsMeter(it, Modifier.padding(end = 8.dp)) }
                 Icon(R.drawable.ic_chevron_down, p.text3, 18.dp, Modifier.rotate(180f * (1 - progress)))
             }
@@ -163,7 +164,8 @@ fun LiveSheet(nav: Nav, modifier: Modifier = Modifier) {
                 Column(Modifier.fillMaxSize().alpha((progress * 1.6f).coerceAtMost(1f))) {
                     snap.limits?.let { LimitsLine(it) }
                     QuestionsBand(nav, snap)
-                    JobsBand(nav, snap, now)
+                    // Jobs are a team surface: in Claude mode a message is one turn of one session (REMOTE.md, Claude mode).
+                    if (!snap.claudeMode) JobsBand(nav, snap, now)
                     val count = snap.changes?.count ?: 0
                     Segmented(listOf("Activity", "Changes" + if (count > 0) "  $count" else "", "Output"), tab, Modifier.padding(horizontal = 14.dp), height = 38.dp) { tab = it }
                     Spacer(Modifier.height(8.dp))
@@ -405,7 +407,8 @@ private fun ChangesList(nav: Nav, snap: Snapshot, changes: Changes?) {
                         shown.branch?.let { withStyle(SpanStyle(color = p.text3)) { append("   $it") } }
                     }, style = style(Size.small, family = Mono))
                 }
-                if (shown.applyable) {
+                // Applying a run's worktree belongs to team runs; a session edits the project itself.
+                if (shown.applyable && !snap.claudeMode) {
                     Button("Apply to project", kind = ButtonKind.PRIMARY, height = 38.dp) {
                         nav.dialog = Dialog.Confirm(
                             "Apply the run's changes?",

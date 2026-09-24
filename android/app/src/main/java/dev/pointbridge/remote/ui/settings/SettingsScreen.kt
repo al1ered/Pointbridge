@@ -144,13 +144,41 @@ fun SettingsScreen(nav: Nav) {
                 }
             }
 
+            val snap = snapshot
+            // Claude mode: the project is a list of Claude Code sessions, so the team's own settings have nothing to act on.
+            val claudeMode = snap?.claudeMode == true
+            if (snap != null && snap.modeCapable) {
+                Section(snap.project.name) {
+                    Setting("Mode", if (claudeMode) "A list of Claude Code sessions, each one claude running in a folder. No coworking." else "A team of agents in bubbles, with jobs, plans and reports.") {
+                        Segmented(listOf("Team", "Claude"), if (claudeMode) 1 else 0, icons = listOf(R.drawable.ic_network, R.drawable.ic_layers)) { picked ->
+                            val want = if (picked == 1) "claude" else "team"
+                            when {
+                                want == snap.mode -> Unit
+                                // The PC refuses the switch mid-turn, in these words.
+                                snap.run.busy -> nav.toast("Something is running. Stop it or wait for it to finish before switching modes.", dev.pointbridge.remote.ui.ToastKind.WARN)
+                                else -> nav.run("/v1/mode", JSONObject().put("mode", want))
+                            }
+                        }
+                    }
+                    Hairline(color = p.hairline)
+                    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.Top) {
+                        Icon(R.drawable.ic_info, p.text4, 15.dp, Modifier.padding(top = 1.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Txt("A project keeps its team while it is in Claude mode, and its sessions while it is in Team mode.", Size.small, p.text3, maxLines = 3)
+                    }
+                }
+            }
+
             if (settings != null) {
                 Section("Pointbridge on " + (pairing?.name ?: "your PC")) {
                     ThemeRow("Theme", settings.theme, follow = null) { nav.dialog = Dialog.ThemePicker(phone = false) }
-                    Hairline(color = p.hairline)
-                    Setting("Canvas backdrop") {
-                        val value = (pending["backdrop"] as? String) ?: settings.backdrop
-                        Segmented(BACKDROPS.map { it.second }, BACKDROPS.indexOfFirst { it.first == value }.coerceAtLeast(0)) { set("backdrop", BACKDROPS[it].first) }
+                    // No canvas in Claude mode, so nothing to put behind one.
+                    if (!claudeMode) {
+                        Hairline(color = p.hairline)
+                        Setting("Canvas backdrop") {
+                            val value = (pending["backdrop"] as? String) ?: settings.backdrop
+                            Segmented(BACKDROPS.map { it.second }, BACKDROPS.indexOfFirst { it.first == value }.coerceAtLeast(0)) { set("backdrop", BACKDROPS[it].first) }
+                        }
                     }
                     Hairline(color = p.hairline)
                     Setting("Sounds") {
@@ -162,33 +190,38 @@ fun SettingsScreen(nav: Nav) {
                         val reduced = (pending["reducedMotion"] as? Boolean) ?: settings.reducedMotion
                         Segmented(listOf("Full", "Reduced"), if (reduced) 1 else 0, icons = listOf(R.drawable.ic_sparkles, R.drawable.ic_square)) { set("reducedMotion", it == 1) }
                     }
-                    Hairline(color = p.hairline)
-                    Setting("Team runs work in") {
-                        val isolated = (pending["isolateRuns"] as? Boolean) ?: settings.isolateRuns
-                        Segmented(listOf("Isolated worktree", "Project folder"), if (isolated) 0 else 1, icons = listOf(R.drawable.ic_git_branch, R.drawable.ic_folder)) { set("isolateRuns", it == 0) }
+                    if (!claudeMode) {
+                        Hairline(color = p.hairline)
+                        Setting("Team runs work in") {
+                            val isolated = (pending["isolateRuns"] as? Boolean) ?: settings.isolateRuns
+                            Segmented(listOf("Isolated worktree", "Project folder"), if (isolated) 0 else 1, icons = listOf(R.drawable.ic_git_branch, R.drawable.ic_folder)) { set("isolateRuns", it == 0) }
+                        }
                     }
-                    if (settings.nativeDefault != null) {
+                    if (!claudeMode && settings.nativeDefault != null) {
                         Hairline(color = p.hairline)
                         Setting("New Claude agents", "Native runs Claude Code as it is: its own session, memory, skills and / commands") {
                             val value = (pending["nativeDefault"] as? Boolean) ?: settings.nativeDefault
                             Segmented(listOf("Wrapped", "Native"), if (value) 1 else 0, icons = listOf(R.drawable.ic_layers, R.drawable.ic_square_terminal)) { set("nativeDefault", it == 1) }
                         }
                     }
-                    if ("limits" in snapshot?.caps.orEmpty()) {
+                    // Budget mode swaps a wrapped turn's model; a session runs the CLI as the user set it up.
+                    if (!claudeMode && "limits" in snapshot?.caps.orEmpty()) {
                         Hairline(color = p.hairline)
                         Setting("Claude spending", "Budget mode runs every Claude turn as sonnet, thinking at most at xhigh") {
                             val budget = (pending["budget"] as? Boolean) ?: settings.budget
                             Segmented(listOf("Full", "Budget"), if (budget) 1 else 0, icons = listOf(R.drawable.ic_sparkles, R.drawable.ic_square)) { set("budget", it == 1) }
                         }
                     }
-                    Hairline(color = p.hairline)
-                    Setting("Bubble discussions") {
-                        val rounds = (pending["discussionRounds"] as? Int) ?: settings.discussionRounds
-                        Segmented(listOf("Direct", "1 round", "2 rounds"), rounds.coerceIn(0, 2)) { set("discussionRounds", it) }
+                    if (!claudeMode) {
+                        Hairline(color = p.hairline)
+                        Setting("Bubble discussions") {
+                            val rounds = (pending["discussionRounds"] as? Int) ?: settings.discussionRounds
+                            Segmented(listOf("Direct", "1 round", "2 rounds"), rounds.coerceIn(0, 2)) { set("discussionRounds", it) }
+                        }
                     }
                     if (settings.processView != null) {
                         Hairline(color = p.hairline)
-                        Setting("Agent work in chats", "What agents did during a turn, under their messages") {
+                        Setting(if (claudeMode) "Session work in chats" else "Agent work in chats", "What ran during a turn, under the messages") {
                             val value = (pending["processView"] as? String) ?: settings.processView
                             Segmented(PROCESS_VIEWS.map { it.second }, PROCESS_VIEWS.indexOfFirst { it.first == value }.coerceAtLeast(0)) { set("processView", PROCESS_VIEWS[it].first) }
                         }

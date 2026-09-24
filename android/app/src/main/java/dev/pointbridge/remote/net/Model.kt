@@ -304,6 +304,29 @@ data class Choice(val label: String, val value: String)
 /** A CLI an agent can run, with its model presets and effort levels (the first of each is Default, value ""). */
 data class Provider(val id: String, val label: String, val icon: String, val modelHint: String, val models: List<Choice>, val efforts: List<Choice>)
 
+/**
+ * One Claude Code session in Claude mode (REMOTE.md, Claude mode). [id] is also the agent id, so its chat is
+ * `agent:<id>`. [dir] is what the user chose (`""` follows the project) and [folder] the folder it actually runs in.
+ * [model], [effort] and [args] are `""` when the session takes the CLI's own — never fill them in for the user.
+ */
+data class ClaudeSession(
+    val id: String, val name: String, val dir: String, val folder: String,
+    val model: String, val effort: String, val args: String, val createdAt: Long,
+    val status: String?, val doing: String?,
+) {
+    val busy: Boolean get() = status == "Working" || status == "Thinking"
+    val chatKey: String get() = "agent:$id"
+    /** Whether this session follows the project's folder rather than one the user picked. */
+    val followsProject: Boolean get() = dir.isBlank()
+}
+
+/** One level of the PC's folder tree (REMOTE.md, `GET /v1/folders`). */
+data class FolderList(
+    val path: String, val parent: String?, val project: String?, val home: String?, val entries: List<Folder>,
+)
+
+data class Folder(val name: String, val path: String)
+
 data class Snapshot(
     val instance: String, val project: Project, val run: Run, val settings: Settings, val team: Team,
     val chats: List<ChatSummary>, val changes: Changes?, val providers: List<Provider> = emptyList(),
@@ -318,7 +341,19 @@ data class Snapshot(
     val caps: Set<String> = emptySet(),
     /** How much of Claude's usage windows is spent, when the PC reports it. */
     val limits: Limits? = null,
-)
+    /** The project's mode: `team` or `claude` (REMOTE.md, Claude mode). Older desktops send none and mean `team`. */
+    val mode: String = "team",
+    /** The project's Claude Code sessions, newest last. Sent in both modes; empty until Claude mode has been used. */
+    val sessions: List<ClaudeSession> = emptyList(),
+) {
+    /** Whether this project is a list of Claude sessions rather than a team: hide every team surface. */
+    val claudeMode: Boolean get() = mode == "claude"
+
+    /** Whether the PC knows about modes at all. An older desktop stays a team and never offers the switch. */
+    val modeCapable: Boolean get() = "claudeMode" in caps
+
+    fun session(id: String?): ClaudeSession? = id?.let { s -> sessions.firstOrNull { it.id == s } }
+}
 
 /** Claude's usage windows as the PC last saw them (REMOTE.md, /v1/state `limits`). */
 data class Limits(val fiveHourPct: Int?, val sevenDayPct: Int?, val resetsAt: Long) {
@@ -416,7 +451,11 @@ data class ProjectEntry(val id: String?, val path: String, val name: String, val
 
 data class Hello(val instance: String, val name: String, val project: String, val path: String)
 
-data class CommandResult(val ok: Boolean, val message: String?, val error: String?, val data: JSONObject?) {
+data class CommandResult(
+    val ok: Boolean, val message: String?, val error: String?, val data: JSONObject?,
+    /** `data` when the PC answers with a plain string, such as the new session's id from `/v1/session/new`. */
+    val text: String? = null,
+) {
     companion object {
         fun failed(error: String) = CommandResult(false, null, error, null)
     }
@@ -477,6 +516,8 @@ object Parse {
                     it.optLong("resetsAt"),
                 )
             },
+            mode = o.s("mode", "team").ifBlank { "team" },
+            sessions = o.optJSONArray("sessions").objects(::session).filter { it.id.isNotBlank() },
         )
     }
 
@@ -610,5 +651,20 @@ object Parse {
 
     fun hello(o: JSONObject) = Hello(o.s("instance"), o.s("name"), o.s("project"), o.s("path"))
 
-    fun result(o: JSONObject) = CommandResult(o.optBoolean("ok"), o.str("message"), o.str("error"), o.optJSONObject("data"))
+    fun result(o: JSONObject) = CommandResult(
+        o.optBoolean("ok"), o.str("message"), o.str("error"), o.optJSONObject("data"),
+        // Some commands answer with a bare string: /v1/session/new hands back the new session's id.
+        o.opt("data")?.takeIf { it !is JSONObject && it !is JSONArray && it != JSONObject.NULL }?.toString()?.takeIf { it.isNotBlank() },
+    )
+
+    fun session(o: JSONObject) = ClaudeSession(
+        o.s("id"), o.s("name"), o.s("dir"), o.s("folder"), o.s("model"), o.s("effort"), o.s("args"),
+        o.optLong("createdAt"), o.str("status"), o.str("doing"),
+    )
+
+    fun folders(o: JSONObject) = FolderList(
+        o.s("path"), o.str("parent")?.takeIf { it.isNotBlank() }, o.str("project")?.takeIf { it.isNotBlank() },
+        o.str("home")?.takeIf { it.isNotBlank() },
+        o.optJSONArray("entries").objects { Folder(it.s("name"), it.s("path")) }.filter { it.path.isNotBlank() },
+    )
 }
