@@ -331,7 +331,41 @@ final class ChatDemo {
                         List.of(HelpDesk.PLAN_GO, HelpDesk.PLAN_MORE)));
                 return "native-plan";
             }
+            // Selecting the chat's text: a drag across two messages, a word inside a step's command output, and Light+.
+            case 23 -> {
+                app.askChanged(answered(permissionAsk(24, HelpDesk.PLAN_HEADER, "The plan is ready.", List.of(HelpDesk.PLAN_GO, HelpDesk.PLAN_MORE)), HelpDesk.PLAN_GO));
+                app.updateAgent("core-dev", app.agent("core-dev").name(), app.agent("core-dev").provider(), app.agent("core-dev").model(),
+                        app.agent("core-dev").role(), app.agent("core-dev").effort(), app.agent("core-dev").args(), null, false);
+                if (app.execution instanceof Native nativeExec) app.execution = nativeExec.real;
+                app.chat.open("agent:ui");
+                app.chat.openProcess(CHIPS, false);
+                app.chat.smokeSelect("chips", "Padding");
+                return "selection";
+            }
+            case 24 -> {
+                app.chat.open("agent:ui");
+                app.chat.openProcess(CHIPS, true);
+                app.chat.openStep(CHIPS, 4);
+                app.chat.smokeSelectWord("Intel");
+                return "selection-step";
+            }
+            case 25 -> {
+                Palette.apply(Palette.byId("light-plus"));
+                app.chat.open("agent:ui");
+                app.chat.openProcess(CHIPS, false);
+                app.chat.smokeSelect("tightened", "Titles");
+                return "selection-light";
+            }
+            case 26 -> {
+                Palette.apply(Palette.THEMES.getFirst());
+                app.chat.open("agent:ui");
+                app.chat.openProcess(CHIPS, true);
+                app.chat.openStep(CHIPS, 4);
+                app.chat.smokeSelect("GPU smoke PASS", "tightened");
+                return "selection-output";
+            }
             default -> {
+                app.chat.clearSelection();
                 app.askChanged(answered(permissionAsk(24, HelpDesk.PLAN_HEADER, "The plan is ready.", List.of(HelpDesk.PLAN_GO, HelpDesk.PLAN_MORE)), HelpDesk.PLAN_GO));
                 app.updateAgent("core-dev", app.agent("core-dev").name(), app.agent("core-dev").provider(), app.agent("core-dev").model(),
                         app.agent("core-dev").role(), app.agent("core-dev").effort(), app.agent("core-dev").args(), null, false);

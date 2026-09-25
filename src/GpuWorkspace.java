@@ -781,6 +781,7 @@ final class GpuWorkspace {
                 if (ui.pressed.equals("canvas")) canvas.drag();
                 else if (ui.pressed.equals("code")) code.drag();
                 else if (ui.pressed.equals(TerminalPanel.FOCUS)) terminalPanel.drag();
+                else if (ui.pressed.startsWith("chat")) chat.drag();
                 else if (ui.pressed.equals("viewer.image")) viewer.drag();
                 else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
             }
@@ -959,6 +960,8 @@ final class GpuWorkspace {
                 String focusBefore = ui.focus;
                 Ui.Hit hit = ui.press();
                 String id = hit == null ? null : hit.id();
+                // Text selection in the chat: a press on it starts one, a press anywhere else drops it.
+                if (chat != null) { if (id != null && id.startsWith("chat")) chat.press(mods); else chat.clearSelection(); }
                 if ("code".equals(id)) {
                     ui.focus("code");
                     code.press(button, mods);
@@ -975,6 +978,7 @@ final class GpuWorkspace {
                 else if (hit != null && hit.id().equals("canvas")) canvas.contextMenu();
                 else if (hit != null && hit.id().equals("code")) code.press(button, mods);
                 else if (hit != null && hit.id().equals(TerminalPanel.FOCUS)) terminalPanel.contextMenu();
+                else if (hit != null && hit.id().startsWith("chat") && chat != null) chat.contextMenu();
             } else if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
                 Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
                 if (hit != null && hit.id().equals("canvas")) { ui.pressed = "canvas"; canvas.press(button, mods); }
@@ -986,6 +990,7 @@ final class GpuWorkspace {
             if ("code".equals(ui.pressed)) code.release();
             if (TerminalPanel.FOCUS.equals(ui.pressed)) terminalPanel.release();
             if ("viewer.image".equals(ui.pressed)) viewer.release();
+            if (chat != null && ui.pressed != null && ui.pressed.startsWith("chat") && chat.release()) ui.pressed = null;
             if (button == GLFW_MOUSE_BUTTON_LEFT) ui.release();
             else if (button == GLFW_MOUSE_BUTTON_MIDDLE) ui.pressed = null;
         }
@@ -1037,6 +1042,8 @@ final class GpuWorkspace {
         }
         // A focused terminal takes every key but its own copy and paste, Alt+F12 and zoom (above).
         if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus) && !viewer.isOpen() && terminalPanel.key(key, mods)) return;
+        // Text selected in the chat takes Copy and Escape, before the menu bar's Ctrl C reaches the code editor.
+        if (chat != null && !viewer.isOpen() && chat.key(key, mods)) { swallowChar = true; return; }
         if (menuBar != null && !viewer.isOpen() && menuBar.key(key, mods)) { swallowChar = true; return; }
         // 1-6 answer a question an agent is putting to you in the open chat, when you aren't typing into anything.
         if (!ctrl && !shift && key >= GLFW_KEY_1 && key <= GLFW_KEY_6 && ui.focus == null && chat != null && chat.answerByNumber(key - GLFW_KEY_1)) {
@@ -2186,6 +2193,7 @@ final class GpuWorkspace {
                     if (ui.pressed.equals("canvas")) canvas.drag();
                     else if (ui.pressed.equals("code")) code.drag();
                     else if (ui.pressed.equals(TerminalPanel.FOCUS)) terminalPanel.drag();
+                    else if (ui.pressed.startsWith("chat")) chat.drag();
                     else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
                 }
                 dirty = true;
@@ -2621,7 +2629,23 @@ final class GpuWorkspace {
             smokeFrame(20.0 + n);
             smokeFrame(20.5 + n);
             written.add(capture("out/gpu-smoke-chat-" + chatStage + ".png"));
+            // The selection renders also check the copy path: the keys the draw records and the ones the layout
+            // enumerates have to line up, or the clipboard would quietly come out short.
+            if (chatStage.startsWith("selection")) {
+                String copied = chat.selectionText();
+                if (copied == null || copied.isBlank()) throw new IllegalStateException("the " + chatStage + " render selected text that copies to nothing");
+                System.out.println("smoke: " + chatStage + " copies \"" + copied.replace("\n", "\\n") + "\"");
+                // Scrolling draws different items and culls others: a spot in the text has to mean the same thing after it.
+                chat.scroll(6);
+                smokeFrame(20.7 + n);
+                chat.scroll(-6);
+                smokeFrame(20.8 + n);
+                if (!copied.equals(chat.selectionText()))
+                    throw new IllegalStateException("the " + chatStage + " selection moved when the chat scrolled:\n" + copied + "\n---\n" + chat.selectionText());
+            }
         }
+
+        smokeChatDrag(written);
 
         // A shared team: QA takes jobs from both Core team and UI team, sitting between them with a link from each.
         chat.back();
@@ -3222,6 +3246,51 @@ final class GpuWorkspace {
 
     private void smokeFrame(double time) {
         render(time);
+    }
+
+    /**
+     * Selecting chat text through the real input path: press on a word, drag to another, drag past the top edge (which
+     * scrolls the conversation under the pointer), let go, then click elsewhere to drop it.
+     */
+    private void smokeChatDrag(List<String> written) throws Exception {
+        // The main chat is taller than the panel, so a drag at its edge has something to scroll.
+        chat.open("bubble:b1");
+        chat.clearSelection();
+        smokeFrame(38.0);
+        smokeFrame(38.1);
+        float[] at = chat.smokeSpot("Settings section"), to = chat.smokeSpot("Missing CLIs");
+        if (at == null || to == null) throw new IllegalStateException("the chat drag render found no words to drag over");
+        ui.mx = at[0];
+        ui.my = at[1];
+        mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+        ui.mx = to[0];
+        ui.my = to[1];
+        chat.drag();
+        smokeFrame(38.2);
+        String dragged = chat.selectionText();
+        // Both ends land mid-word, and the bullet marker of the line between them comes with it.
+        if (dragged == null || !dragged.contains("provider picker in the agent editor") || !dragged.contains("\n– Missin"))
+            throw new IllegalStateException("a drag across the chat selected “" + (dragged == null ? null : dragged.replace("\n", "\\n")) + "”");
+        written.add(capture("out/gpu-smoke-chat-selection-drag.png"));
+        // Past the top edge: the conversation scrolls under the pointer and the selection follows it up.
+        Ui.Hit panel = ui.hit("chat");
+        float before = chat.smokeScroll();
+        if (before <= 0) throw new IllegalStateException("the chat drag render needs a conversation that scrolls");
+        ui.my = panel.y() - 40;
+        for (double t = 38.3; t < 38.9; t += .05) smokeFrame(t);
+        float scrolled = before - chat.smokeScroll();
+        if (scrolled <= 0) throw new IllegalStateException("dragging past the top edge didn't scroll the chat");
+        mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+        if (!chat.hasSelection()) throw new IllegalStateException("letting go lost the selection");
+        // A plain click elsewhere drops it, and still reaches what it clicked on.
+        ui.mx = panel.x() + panel.w() / 2;
+        ui.my = panel.y() + panel.h() / 2;
+        mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+        mouse(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+        if (chat.hasSelection()) throw new IllegalStateException("a click in the chat left the selection behind");
+        smokeFrame(39.0);
+        System.out.println("smoke: chat drag selection OK (“" + dragged.replace("\n", "\\n") + "”, edge scroll " + Math.round(scrolled) + " units,"
+                + " the click cleared it and the chat followed the latest message again)");
     }
 
     /** The Project menu (the open project ticked, recent ones, found folders) and Manage projects, on throwaway folders. */

@@ -8,6 +8,8 @@ import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static org.lwjgl.glfw.GLFW.*;
+
 /**
  * Chats, laid out like Telegram. The panel opens on a list of even rows: each bubble's group chat
  * followed by the agents in it, every row a round avatar, a name, the last message and its time.
@@ -25,6 +27,12 @@ final class ChatPanel {
             BADGE = 0xff3a3a3a, SEPARATOR = 0xff1a1a1a;
     private static final Pattern HEADING = Pattern.compile("^\\s*#{1,4}\\s+(.*)$"),
             BULLET = Pattern.compile("^(\\s*)([-*•]|\\d{1,2}[.)])\\s+(.*)$");
+    /** The theme's text-selection colour, the one the code editor and the text fields use. */
+    private static final int SELECTION = 0xff2f4a6e;
+    /** Where a run of text sits inside its item: sections are numbered in the order the item draws them. */
+    private static final int SEC_PROCS = 1, SEC_ROWS = 2, SEC_NOTE = 1, SEC_NOTE_PROCS = 2, SEC_LIVE = 1, SEC_ASK = 1;
+    /** The question card sits under the message list, so it sorts after every item in it. */
+    private static final int ASK_ITEM = Integer.MAX_VALUE - 1;
     private static final ZoneId ZONE = ZoneId.systemDefault();
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm").withZone(ZONE),
             WEEKDAY = DateTimeFormatter.ofPattern("EEE").withZone(ZONE), SHORT_DATE = DateTimeFormatter.ofPattern("d MMM").withZone(ZONE),
@@ -44,6 +52,14 @@ final class ChatPanel {
     /** Agent turns opened or closed by hand (else the Settings choice decides), the steps opened in each, laid-out steps. */
     private final Map<String, Boolean> runOpen = new HashMap<>();
     private final Map<String, Set<Integer>> openSteps = new HashMap<>();
+    /** Selecting the chat's text: what is selected, and where every run of it was drawn. */
+    private final ChatText sel;
+    /** What the last frame laid out, so copying can read text that has scrolled out of view. */
+    private List<Item> lastItems = List.of();
+    private RunnerHost.Ask lastAsk;
+    private float lastAskWidth;
+    private int lastAskMax;
+    private String[] pendingSelect;
     private final Map<String, Timeline> timelines = new HashMap<>();
     private final Set<String> loadTried = new HashSet<>();
     /** The visible part of the message list this frame, so long timelines only draw what shows. */
@@ -53,7 +69,10 @@ final class ChatPanel {
     private boolean listShown = true;
     private double switchedAt = -1;
 
-    ChatPanel(GpuWorkspace app) { this.app = app; }
+    ChatPanel(GpuWorkspace app) {
+        this.app = app;
+        sel = new ChatText((text, size, face) -> app.gpu.textWidth(text, size, face));
+    }
 
     /** Another project's chats loaded: back to the list, with no scroll positions or layouts kept from the old ones. */
     void reset() {
@@ -64,6 +83,9 @@ final class ChatPanel {
         openSteps.clear();
         timelines.clear();
         loadTried.clear();
+        sel.clear();
+        lastItems = List.of();
+        lastAsk = null;
         listShown = true;
         listScroll = listTarget = 0;
         if (app.ui != null && app.ui.focus != null && app.ui.focus.startsWith("composer")) app.ui.focus(null);
@@ -94,12 +116,14 @@ final class ChatPanel {
         if (key == null || !valid(key)) return;
         app.conversations.activate(key);
         view(key).follow = true;
+        sel.clear();
         if (listShown) switchedAt = app.ui.time;
         listShown = false;
     }
 
     /** Closes the conversation and shows the list. */
     void back() {
+        sel.clear();
         if (!listShown) switchedAt = app.ui.time;
         listShown = true;
         app.conversations.active = null;
@@ -129,6 +153,7 @@ final class ChatPanel {
         Conversations.Thread thread = app.conversations.thread(key);
         TextInput draft = thread.draft;
         if (draft.isBlank() && thread.pending.isEmpty() || app.execution == null) return;
+        sel.clear();
         // Never refused while something runs: a busy agent gets the message as soon as its current turn ends.
         String text = draft.value().strip();
         // A free-text question waiting here takes the message as its answer, rather than starting another turn.
@@ -284,7 +309,11 @@ final class ChatPanel {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         ui.panel(x, y, w, h, Ui.PANEL);
-        ui.region("chat", x, y, w, h, Ui.CURSOR_ARROW, null);
+        // An I-beam only where there are words, so the rest of the panel still points as it did.
+        ui.region("chat", x, y, w, h, sel.overText(ui.mx, ui.my) ? Ui.CURSOR_TEXT : Ui.CURSOR_ARROW, null);
+        sel.frame();
+        // The selection follows the pointer every frame, not only when it moves: a drag past the edge scrolls under it.
+        if (sel.selecting() && ui.pressed != null && ui.pressed.startsWith("chat")) sel.drag(ui.mx, ui.my);
         if (Math.abs(w - lastWidth) > .5f) { blocks.clear(); lastWidth = w; }
         if (blocks.size() > 5000) blocks.clear();
         String key = activeKey();
@@ -304,6 +333,11 @@ final class ChatPanel {
         gpu.popTransform();
         gpu.popOpacity();
         gpu.unclip();
+        if (pendingSelect != null) {
+            boolean found = pendingSelect.length == 1 ? sel.selectWord(pendingSelect[0]) : sel.select(pendingSelect[0], pendingSelect[1]);
+            pendingSelect = null;
+            if (!found) throw new IllegalStateException("smoke selection found no such text in the chat");
+        }
     }
 
     // ── List ──────────────────────────────────────────────────────────────
@@ -454,6 +488,7 @@ final class ChatPanel {
         drawMessages(key, thread, x, top, w, (askH > 0 ? askY : composerY) - 8 - top);
         drawHeader(key, thread, x, y, w);
         if (question != null) drawQuestion(question, x + 12, askY, w - 24, askH, askMax);
+        else lastAsk = null;
         drawComposer(key, thread, x + 12, composerY, w - 24, composerH);
     }
 
@@ -507,11 +542,169 @@ final class ChatPanel {
         });
     }
 
+    // ── Selecting text ────────────────────────────────────────────────────
+
+    /** A press in the chat: starts a selection, extends one with Shift, or takes a word or a paragraph. */
+    void press(int mods) { sel.press(app.ui.mx, app.ui.my, (mods & GLFW_MOD_SHIFT) != 0, app.ui.time); }
+
+    void drag() { sel.drag(app.ui.mx, app.ui.my); }
+
+    /** Lets go; true when the press ended in a selection, so the click under it doesn't also fire. */
+    boolean release() { return sel.release(); }
+
+    boolean hasSelection() { return sel.has(); }
+
+    void clearSelection() { sel.clear(); }
+
+    /** Copy and Escape, while the chat holds a selection. */
+    boolean key(int code, int mods) {
+        if (!sel.has()) return false;
+        if ((mods & GLFW_MOD_CONTROL) != 0 && (mods & GLFW_MOD_SHIFT) == 0 && code == GLFW_KEY_C) { copySelection(); return true; }
+        if (code == GLFW_KEY_ESCAPE) { sel.clear(); return true; }
+        return false;
+    }
+
+    /** Right click in the chat: copy what's selected, or the whole message under the pointer. */
+    void contextMenu() {
+        if (activeKey() == null) return; // the list of chats has nothing to copy
+        Ui ui = app.ui;
+        ChatText.Spot at = sel.overText(ui.mx, ui.my) ? sel.spotAt(ui.mx, ui.my) : null;
+        List<Overlays.Item> items = new ArrayList<>();
+        items.add(Overlays.Item.of("copy", "Copy\tCtrl C", this::copySelection).disabledWhen(sel.has() ? null : "Select some text first"));
+        items.add(Overlays.Item.of("message-square", "Copy this message", () -> copyItem(at == null ? -1 : at.item()))
+                .disabledWhen(at == null ? "Right-click on a message" : null));
+        app.overlays.menu(ui.mx, ui.my, items);
+    }
+
+    /** Puts the selection on the clipboard. With nothing selected the clipboard is left as it was. */
+    void copySelection() { toClipboard(selectionText()); }
+
+    private void copyItem(int ordinal) {
+        if (ordinal < 0) return;
+        List<ChatText.Frag> frags = new ArrayList<>();
+        collect(ordinal, ordinal, frags);
+        toClipboard(ChatText.join(frags, new ChatText.Spot(ordinal, Long.MIN_VALUE, 0), new ChatText.Spot(ordinal, Long.MAX_VALUE, Integer.MAX_VALUE)));
+    }
+
+    private void toClipboard(String text) {
+        if (text == null || text.isEmpty() || app.ui.window == 0) return;
+        glfwSetClipboardString(app.ui.window, text);
+        app.overlays.toast("Copied " + (text.indexOf('\n') < 0 ? text.length() + " characters" : text.lines().count() + " lines"), Overlays.OK);
+    }
+
+    /** The selected text, as it would paste: line breaks kept, wrapped lines joined, messages a blank line apart. */
+    String selectionText() {
+        if (!sel.has()) return null;
+        ChatText.Spot from = sel.start(), to = sel.end();
+        List<ChatText.Frag> frags = new ArrayList<>();
+        collect(from.item(), to.item(), frags);
+        return ChatText.join(frags, from, to);
+    }
+
+    /** Every run of text in items {@code from}..{@code to}, read from the layout so culled and folded parts agree. */
+    private void collect(int from, int to, List<ChatText.Frag> out) {
+        for (int i = Math.max(0, from); i < lastItems.size() && i <= to; i++) fragments(lastItems.get(i), i, out);
+        if (lastAsk != null && ASK_ITEM >= from && ASK_ITEM <= to) askFragments(lastAsk, out);
+    }
+
+    private void fragments(Item it, int ordinal, List<ChatText.Frag> out) {
+        switch (it.kind()) {
+            case SERVICE -> {
+                String[] lines = it.label().split("\n");
+                for (int i = 0; i < lines.length; i++) out.add(new ChatText.Frag(ordinal, ChatText.key(SEC_NOTE, 0, i, 1), lines[i], i == lines.length - 1));
+                procFragments(it.procs(), ordinal, SEC_NOTE_PROCS, out);
+            }
+            case BUBBLE -> {
+                procFragments(it.procs(), ordinal, SEC_PROCS, out);
+                if (it.message().text().isBlank()) return;
+                Block b = it.block();
+                float limit = b.collapsible() && !expanded.contains(it.message()) ? b.collapsedHeight() : b.height();
+                float ry = 0;
+                List<Row> rows = b.rows();
+                for (int i = 0; i < rows.size() && ry < limit - .5f; ry += rows.get(i).height(), i++) {
+                    Row r = rows.get(i);
+                    switch (r.style()) {
+                        case BODY, HEADING, CODE, BLANK -> out.add(new ChatText.Frag(ordinal, ChatText.key(SEC_ROWS, 0, i, 1), r.text(), r.end()));
+                        case BULLET -> {
+                            if (r.marker() != null) out.add(new ChatText.Frag(ordinal, ChatText.key(SEC_ROWS, 0, i, 0), r.marker(), false));
+                            out.add(new ChatText.Frag(ordinal, ChatText.key(SEC_ROWS, 0, i, 1), r.text(), r.end()));
+                        }
+                        default -> { }
+                    }
+                }
+            }
+            case LIVE -> liveFragments(it, ordinal, out);
+            default -> { }
+        }
+    }
+
+    private void procFragments(List<Proc> procs, int ordinal, int section, List<ChatText.Frag> out) {
+        for (int p = 0; p < procs.size(); p++) {
+            Proc proc = procs.get(p);
+            if (proc.open() && proc.timeline() != null) timelineFragments(proc.timeline(), ordinal, section, p, out);
+        }
+    }
+
+    private void timelineFragments(Timeline t, int ordinal, int section, int part, List<ChatText.Frag> out) {
+        for (StepView v : t.steps()) {
+            List<Line> lines = v.lines();
+            for (int i = 0; i < lines.size(); i++) out.add(new ChatText.Frag(ordinal, ChatText.key(section, part, v.step().index, i), lines.get(i).text(), lines.get(i).end()));
+        }
+        if (t.note() != null) out.add(new ChatText.Frag(ordinal, ChatText.key(section, part, 0xffff, 1), t.note(), true));
+    }
+
+    private void liveFragments(Item it, int ordinal, List<ChatText.Frag> out) {
+        AgentProcess.Run run = it.live();
+        if (run == null) return;
+        if (runOpen.getOrDefault(run.id, false)) {
+            timelineFragments(timeline(activeKey(), run, it.w() - BX * 2, null), ordinal, SEC_LIVE, 0, out);
+            return;
+        }
+        if (run.steps == null) return;
+        for (int i = Math.max(0, run.steps.size() - RECENT); i < run.steps.size(); i++) {
+            AgentProcess.Step s = run.steps.get(i);
+            String look = s.look();
+            String title = look.equals("think") || look.equals("message") ? oneLine(s.text != null ? s.text : s.title) : s.title;
+            out.add(new ChatText.Frag(ordinal, ChatText.key(SEC_LIVE, 0, i, 1), title, true));
+        }
+    }
+
+    private void askFragments(RunnerHost.Ask ask, List<ChatText.Frag> out) {
+        List<int[]> lines = app.ui.layout(ask.question(), lastAskWidth, 12.5f);
+        int shown = Math.min(lastAskMax, lines.size());
+        for (int i = 0; i < shown; i++) {
+            int[] span = lines.get(i);
+            out.add(new ChatText.Frag(ASK_ITEM, ChatText.key(SEC_ASK, 0, i, 1), ask.question().substring(span[0], span[1]),
+                    i == shown - 1 || endsLine(ask.question(), span)));
+        }
+    }
+
+    /** Whether a laid-out span ends its source line (rather than being wrapped on). */
+    private static boolean endsLine(String text, int[] span) { return span[1] >= text.length() || text.charAt(span[1]) == '\n'; }
+
+    /** Where the word {@code needle} was drawn, for a smoke render that drags a selection over it. */
+    float[] smokeSpot(String needle) { return sel.spotOf(needle); }
+
+    /** How far the open conversation is scrolled (the smoke render). */
+    float smokeScroll() {
+        String key = activeKey();
+        return key == null ? 0 : view(key).scroll;
+    }
+
+    /** Selects text for a smoke render; applied once the frame after it has drawn its runs. */
+    void smokeSelect(String from, String to) { pendingSelect = new String[]{from, to}; }
+
+    /** Selects the word {@code at} sits in, as a double click would (the smoke render). */
+    void smokeSelectWord(String at) { pendingSelect = new String[]{at}; }
+
     // ── Message layout ────────────────────────────────────────────────────
 
     private enum Style { BODY, HEADING, BULLET, CODE_START, CODE, CODE_END, BLANK }
 
-    private record Row(String text, Style style, float indent, String marker) {
+    private record Row(String text, Style style, float indent, String marker, boolean end) {
+        /** A row that ends its source line: wrapped continuations say so themselves. */
+        Row(String text, Style style, float indent, String marker) { this(text, style, indent, marker, true); }
+
         float height() {
             return switch (style) {
                 case BODY, BULLET -> LINE;
@@ -557,7 +750,8 @@ final class ChatPanel {
                 continue;
             }
             if (code) {
-                for (String part : gpu.wrap(line, width - 20, CODE_SIZE, GpuContext.MONO)) rows.add(new Row(part, Style.CODE, 0, null));
+                List<String> codeParts = gpu.wrap(line, width - 20, CODE_SIZE, GpuContext.MONO);
+                for (int i = 0; i < codeParts.size(); i++) rows.add(new Row(codeParts.get(i), Style.CODE, 0, null, i == codeParts.size() - 1));
                 continue;
             }
             if (line.isBlank()) {
@@ -567,8 +761,10 @@ final class ChatPanel {
             String clean = line.replace("**", "");
             Matcher heading = HEADING.matcher(clean), bullet = BULLET.matcher(clean);
             if (heading.matches()) {
-                for (String part : gpu.wrap(heading.group(1), width, SIZE, GpuContext.SEMIBOLD)) {
-                    rows.add(new Row(part, Style.HEADING, 0, null));
+                List<String> parts = gpu.wrap(heading.group(1), width, SIZE, GpuContext.SEMIBOLD);
+                for (int i = 0; i < parts.size(); i++) {
+                    String part = parts.get(i);
+                    rows.add(new Row(part, Style.HEADING, 0, null, i == parts.size() - 1));
                     lastWidth = gpu.textWidth(part, SIZE, GpuContext.SEMIBOLD);
                     widest = Math.max(widest, lastWidth);
                 }
@@ -576,15 +772,19 @@ final class ChatPanel {
                 String marker = bullet.group(2).matches("[-*•]") ? "–" : bullet.group(2);
                 float indent = Math.min(3, bullet.group(1).length() / 2) * 12 + gpu.textWidth(marker, SIZE, GpuContext.REGULAR) + 7;
                 boolean first = true;
-                for (String part : gpu.wrap(bullet.group(3), width - indent, SIZE, GpuContext.REGULAR)) {
-                    rows.add(new Row(part, Style.BULLET, indent, first ? marker : null));
+                List<String> parts = gpu.wrap(bullet.group(3), width - indent, SIZE, GpuContext.REGULAR);
+                for (int i = 0; i < parts.size(); i++) {
+                    String part = parts.get(i);
+                    rows.add(new Row(part, Style.BULLET, indent, first ? marker : null, i == parts.size() - 1));
                     lastWidth = indent + gpu.textWidth(part, SIZE, GpuContext.REGULAR);
                     widest = Math.max(widest, lastWidth);
                     first = false;
                 }
             } else {
-                for (String part : gpu.wrap(clean, width, SIZE, GpuContext.REGULAR)) {
-                    rows.add(new Row(part, Style.BODY, 0, null));
+                List<String> parts = gpu.wrap(clean, width, SIZE, GpuContext.REGULAR);
+                for (int i = 0; i < parts.size(); i++) {
+                    String part = parts.get(i);
+                    rows.add(new Row(part, Style.BODY, 0, null, i == parts.size() - 1));
                     lastWidth = gpu.textWidth(part, SIZE, GpuContext.REGULAR);
                     widest = Math.max(widest, lastWidth);
                 }
@@ -601,6 +801,16 @@ final class ChatPanel {
         return new Block(width, rows, height, Math.min(width, widest), collapsed, collapseAt, keep, lastWidth);
     }
 
+    /**
+     * Draws one run of selectable text, with the selection's highlight behind the glyphs. {@code key} says where
+     * the run sits in its item's content, so a spot in the text means the same thing from one frame to the next.
+     */
+    private void text(long key, String s, float x, float cy, float h, float size, int colour, int face, boolean end) {
+        float[] band = sel.record(key, s, x, cy - h / 2, h, size, face, end);
+        if (band != null) Render2D.fillRound(app.gpu, band[0], cy - h / 2 + 1, Math.max(2, band[1] - band[0]), h - 2, 3, SELECTION);
+        app.gpu.textMid(s, x, cy, size, colour, face);
+    }
+
     /** Draws rows up to {@code limit} tall. Code plates span from CODE_START to CODE_END. */
     private void drawRows(Block b, float x, float y, float width, float limit) {
         GpuContext gpu = app.gpu;
@@ -610,14 +820,15 @@ final class ChatPanel {
             Row r = rows.get(i);
             if (ry - y >= limit - .5f) break;
             switch (r.style()) {
-                case BODY -> gpu.textMid(r.text(), x, ry + LINE / 2, SIZE, Ui.TEXT, GpuContext.REGULAR);
-                case HEADING -> gpu.textMid(r.text(), x, ry + (LINE + 3) / 2 + 1, SIZE, Ui.TEXT, GpuContext.SEMIBOLD);
+                case BODY -> text(ChatText.key(SEC_ROWS, 0, i, 1), r.text(), x, ry + LINE / 2, LINE, SIZE, Ui.TEXT, GpuContext.REGULAR, r.end());
+                case HEADING -> text(ChatText.key(SEC_ROWS, 0, i, 1), r.text(), x, ry + (LINE + 3) / 2 + 1, LINE + 3, SIZE, Ui.TEXT, GpuContext.SEMIBOLD, r.end());
                 case BULLET -> {
                     if (r.marker() != null) {
                         float mw = gpu.textWidth(r.marker(), SIZE, GpuContext.REGULAR);
-                        gpu.textMid(r.marker(), x + r.indent() - mw - 7, ry + LINE / 2, SIZE, r.marker().equals("–") ? Ui.TEXT_2 : Ui.TEXT, GpuContext.REGULAR);
+                        text(ChatText.key(SEC_ROWS, 0, i, 0), r.marker(), x + r.indent() - mw - 7, ry + LINE / 2, LINE, SIZE,
+                                r.marker().equals("–") ? Ui.TEXT_2 : Ui.TEXT, GpuContext.REGULAR, false);
                     }
-                    gpu.textMid(r.text(), x + r.indent(), ry + LINE / 2, SIZE, Ui.TEXT, GpuContext.REGULAR);
+                    text(ChatText.key(SEC_ROWS, 0, i, 1), r.text(), x + r.indent(), ry + LINE / 2, LINE, SIZE, Ui.TEXT, GpuContext.REGULAR, r.end());
                 }
                 case CODE_START -> {
                     float plate = 0;
@@ -627,7 +838,7 @@ final class ChatPanel {
                     }
                     Render2D.fillRound(gpu, x, ry + 1, width, plate - 2, 6, CODE_PLATE);
                 }
-                case CODE -> gpu.textMid(r.text(), x + 10, ry + CODE_LINE / 2, CODE_SIZE, 0xffc8c8c8, GpuContext.MONO);
+                case CODE -> text(ChatText.key(SEC_ROWS, 0, i, 1), r.text(), x + 10, ry + CODE_LINE / 2, CODE_LINE, CODE_SIZE, 0xffc8c8c8, GpuContext.MONO, r.end());
                 default -> { }
             }
             ry += r.height();
@@ -745,15 +956,25 @@ final class ChatPanel {
                 cy += lh;
             }
         }
+        lastItems = items;
         float content = cy + 12;
 
         float maxScroll = Math.max(0, content - viewH);
         if (view.target >= maxScroll - 2) view.follow = true;
-        if (view.follow) view.target = maxScroll;
+        // A message arriving while text is selected leaves the view where it is, so the highlight doesn't run away.
+        if (view.follow && !sel.has()) view.target = maxScroll;
         view.target = Ui.clamp(view.target, 0, maxScroll);
         view.scroll = Ui.clamp(view.scroll, 0, Math.max(maxScroll, view.scroll));
         view.scroll += (view.target - view.scroll) * (ui.instant ? 1 : 1 - (float) Math.exp(-16 * ui.dt));
         if (Math.abs(view.target - view.scroll) > .01f) ui.animating = true; else view.scroll = view.target;
+        // Dragging a selection past the top or bottom edge scrolls the conversation, as the code editor does.
+        if (sel.selecting() && ui.pressed != null && ui.pressed.startsWith("chat")) {
+            float speed = ui.my < top ? (ui.my - top) * 10 : ui.my > top + viewH ? (ui.my - top - viewH) * 10 : 0;
+            if (speed != 0) {
+                view.target = view.scroll = Ui.clamp(view.target + speed * (float) ui.dt, 0, maxScroll);
+                ui.animating = true;
+            }
+        }
 
         if (messages.isEmpty()) {
             drawEmpty(key, x, top, w, viewH);
@@ -763,6 +984,7 @@ final class ChatPanel {
         gpu.clip(x, top, w, viewH);
         viewTop = top;
         viewBottom = top + viewH;
+        sel.clip(top, top + viewH);
         // Short conversations sit at the bottom, next to the composer, as in Telegram.
         float origin = top - view.scroll + Math.max(0, viewH - content);
         for (int i = 0; i < items.size(); i++) {
@@ -774,6 +996,7 @@ final class ChatPanel {
             gpu.pushOpacity(appear);
             gpu.pushTransform();
             gpu.translate(0, (1 - appear) * 8);
+            sel.item(i);
             switch (it.kind()) {
                 case DATE -> pill(it.label(), x + w / 2, iy);
                 case SERVICE -> service(it, i, key, x + w / 2, iy, serviceWidth(inner));
@@ -828,7 +1051,7 @@ final class ChatPanel {
             gpu.textMid(gpu.ellipsize(it.header(), bw - BX * 2, 12, GpuContext.MEDIUM), bx + BX, ty + NAME_LINE / 2 - 1, 12, Ui.TEXT_2, GpuContext.MEDIUM);
             ty += NAME_LINE;
         }
-        if (!it.procs().isEmpty()) ty = drawProcs(it.procs(), "chat.proc." + index, key, bx + BX, ty, bw - BX * 2, false) + 2;
+        if (!it.procs().isEmpty()) ty = drawProcs(it.procs(), "chat.proc." + index, key, bx + BX, ty, bw - BX * 2, false, SEC_PROCS) + 2;
         if (it.media() != null) {
             if (it.header() == null) ty += 2;
             drawMedia(it.media(), index, key, bx + BX, ty, out);
@@ -920,12 +1143,12 @@ final class ChatPanel {
         float pw = it.w(), ph = lines.length * 16 + 6;
         Render2D.fillRound(gpu, cx - pw / 2, y, pw, ph, lines.length == 1 ? ph / 2 : 11, PILL);
         float ly = y + 3;
-        for (String line : lines) {
-            float lw = gpu.textWidth(line, PILL_SIZE, GpuContext.REGULAR);
-            gpu.textMid(line, cx - lw / 2, ly + 8, PILL_SIZE, Ui.TEXT_2, GpuContext.REGULAR);
+        for (int i = 0; i < lines.length; i++) {
+            float lw = gpu.textWidth(lines[i], PILL_SIZE, GpuContext.REGULAR);
+            text(ChatText.key(SEC_NOTE, 0, i, 1), lines[i], cx - lw / 2, ly + 8, 16, PILL_SIZE, Ui.TEXT_2, GpuContext.REGULAR, i == lines.length - 1);
             ly += 16;
         }
-        if (!it.procs().isEmpty()) drawProcs(it.procs(), "chat.sproc." + index, key, cx - procWidth / 2, y + ph + 4, procWidth, true);
+        if (!it.procs().isEmpty()) drawProcs(it.procs(), "chat.sproc." + index, key, cx - procWidth / 2, y + ph + 4, procWidth, true, SEC_NOTE_PROCS);
     }
 
     private void drawEmpty(String key, float x, float top, float w, float h) {
@@ -957,7 +1180,9 @@ final class ChatPanel {
     /** A turn under a message: whether its steps show, its label, its height here and its laid-out steps when open. */
     private record Proc(AgentProcess.Run run, boolean open, String label, String count, float height, Timeline timeline, boolean plate) {}
 
-    private record Line(String text, int face, float size, int colour, float height) {}
+    private record Line(String text, int face, float size, int colour, float height, boolean end) {
+        Line(String text, int face, float size, int colour, float height) { this(text, face, size, colour, height, true); }
+    }
 
     /** One step laid out: its icon, its lines, and the toggle under them (more lines, output) when there is one. */
     private record StepView(AgentProcess.Step step, String icon, int iconColour, List<Line> lines, String toggle, float height) {}
@@ -1030,7 +1255,7 @@ final class ChatPanel {
     }
 
     /** Draws a message's disclosures (and the steps of open ones); returns the y under them. */
-    private float drawProcs(List<Proc> procs, String id, String key, float x, float y, float w, boolean centred) {
+    private float drawProcs(List<Proc> procs, String id, String key, float x, float y, float w, boolean centred, int section) {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         for (int i = 0; i < procs.size(); i++) {
@@ -1052,10 +1277,10 @@ final class ChatPanel {
             if (p.open() && p.timeline() != null) {
                 if (p.plate()) {
                     Render2D.fillRound(gpu, x - PLATE_PAD, y + 2, w + PLATE_PAD * 2, p.timeline().height() + PLATE_PAD * 2, 11, PILL);
-                    drawTimeline(rid, key, p.run(), p.timeline(), x, y + 2 + PLATE_PAD, w);
+                    drawTimeline(rid, key, p.run(), p.timeline(), x, y + 2 + PLATE_PAD, w, section, i);
                     y += p.timeline().height() + PLATE_PAD * 2 + 4;
                 } else {
-                    drawTimeline(rid, key, p.run(), p.timeline(), x, y + 2, w);
+                    drawTimeline(rid, key, p.run(), p.timeline(), x, y + 2, w, section, i);
                     y += p.timeline().height() + 8;
                 }
             }
@@ -1197,7 +1422,8 @@ final class ChatPanel {
                 if (!out.isEmpty() && !out.getLast().text().isEmpty()) out.add(new Line("", face, size, colour, 6));
                 continue;
             }
-            for (String part : app.gpu.wrap(line, w, size, face)) out.add(new Line(part, face, size, colour, lineH));
+            List<String> parts = app.gpu.wrap(line, w, size, face);
+            for (int i = 0; i < parts.size(); i++) out.add(new Line(parts.get(i), face, size, colour, lineH, i == parts.size() - 1));
             if (out.size() > 400) break;
         }
         while (!out.isEmpty() && out.getLast().text().isEmpty()) out.removeLast();
@@ -1210,7 +1436,7 @@ final class ChatPanel {
         return "…\n" + String.join("\n", Arrays.copyOfRange(lines, lines.length - n, lines.length));
     }
 
-    private void drawTimeline(String id, String key, AgentProcess.Run run, Timeline t, float x, float y, float w) {
+    private void drawTimeline(String id, String key, AgentProcess.Run run, Timeline t, float x, float y, float w, int section, int part) {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         float sy = y;
@@ -1231,7 +1457,8 @@ final class ChatPanel {
             float ly = sy;
             for (int i = 0; i < v.lines().size(); i++) {
                 Line l = v.lines().get(i);
-                if (!l.text().isEmpty()) gpu.textMid(l.text(), x + STEP_INDENT, ly + l.height() / 2, l.size(), i == 0 && file ? Ui.mix(l.colour(), Ui.TEXT, hoverT) : l.colour(), l.face());
+                if (!l.text().isEmpty()) text(ChatText.key(section, part, s.index, i), l.text(), x + STEP_INDENT, ly + l.height() / 2, l.height(), l.size(),
+                        i == 0 && file ? Ui.mix(l.colour(), Ui.TEXT, hoverT) : l.colour(), l.face(), l.end());
                 ly += l.height();
             }
             if (v.toggle() != null) {
@@ -1243,7 +1470,8 @@ final class ChatPanel {
             }
             sy += v.height();
         }
-        if (t.note() != null) gpu.textMid(gpu.ellipsize(t.note(), w - STEP_INDENT, 11, GpuContext.REGULAR), x + STEP_INDENT, sy + STEP_LINE / 2, 11, Ui.TEXT_3, GpuContext.REGULAR);
+        if (t.note() != null) text(ChatText.key(section, part, 0xffff, 1), gpu.ellipsize(t.note(), w - STEP_INDENT, 11, GpuContext.REGULAR),
+                x + STEP_INDENT, sy + STEP_LINE / 2, STEP_LINE, 11, Ui.TEXT_3, GpuContext.REGULAR, true);
     }
 
     /**
@@ -1278,15 +1506,16 @@ final class ChatPanel {
         gpu.textMid(elapsed, bx + bw - BX - ew, ty + LIVE_LINE / 2, TIME_SIZE, Ui.TEXT_3, GpuContext.REGULAR);
         ty += LIVE_LINE;
         if (open) {
-            drawTimeline(id, key, run, timeline(key, run, bw - BX * 2, null), bx + BX, ty + 2, bw - BX * 2);
+            drawTimeline(id, key, run, timeline(key, run, bw - BX * 2, null), bx + BX, ty + 2, bw - BX * 2, SEC_LIVE, 0);
         } else if (run.steps != null) {
             for (int i = Math.max(0, run.steps.size() - RECENT); i < run.steps.size(); i++) {
                 AgentProcess.Step s = run.steps.get(i);
                 String look = s.look();
                 app.icons.draw(icon(look), bx + BX, ty + LIVE_ROW / 2 - 6, 12, look.equals("error") || s.failed ? errorColour() : Ui.TEXT_3);
                 String title = look.equals("think") || look.equals("message") ? oneLine(s.text != null ? s.text : s.title) : s.title;
-                gpu.textMid(gpu.ellipsize(title, bw - BX * 2 - 18, 11.5f, look.equals("command") ? GpuContext.MONO : GpuContext.REGULAR), bx + BX + 18, ty + LIVE_ROW / 2,
-                        look.equals("command") ? 11 : 11.5f, Ui.TEXT_3, look.equals("command") ? GpuContext.MONO : GpuContext.REGULAR);
+                text(ChatText.key(SEC_LIVE, 0, i, 1), gpu.ellipsize(title, bw - BX * 2 - 18, 11.5f, look.equals("command") ? GpuContext.MONO : GpuContext.REGULAR),
+                        bx + BX + 18, ty + LIVE_ROW / 2, LIVE_ROW, look.equals("command") ? 11 : 11.5f, Ui.TEXT_3,
+                        look.equals("command") ? GpuContext.MONO : GpuContext.REGULAR, true);
                 ty += LIVE_ROW;
             }
         }
@@ -1731,11 +1960,18 @@ final class ChatPanel {
         }
         float qy = ty + 18;
         List<int[]> lines = ui.layout(ask.question(), w - 2 * ASK_PAD, 12.5f);
-        for (int i = 0; i < Math.min(max, lines.size()); i++) {
+        lastAsk = ask;
+        lastAskWidth = w - 2 * ASK_PAD;
+        lastAskMax = max;
+        sel.item(ASK_ITEM);
+        sel.clip(y, y + h);
+        int shown = Math.min(max, lines.size());
+        for (int i = 0; i < shown; i++) {
             int[] span = lines.get(i);
             String line = ask.question().substring(span[0], span[1]);
             if (i == max - 1 && lines.size() > max) line = gpu.ellipsize(line + " …", w - 2 * ASK_PAD, 12.5f, GpuContext.REGULAR);
-            gpu.textMid(line, x + ASK_PAD, qy + i * 18, 12.5f, Ui.TEXT, GpuContext.REGULAR);
+            text(ChatText.key(SEC_ASK, 0, i, 1), line, x + ASK_PAD, qy + i * 18, 18, 12.5f, Ui.TEXT, GpuContext.REGULAR,
+                    i == shown - 1 || endsLine(ask.question(), span));
         }
         float oy = qy + Math.min(max, Math.max(1, lines.size())) * 18 + 6;
         if (ask.options().isEmpty()) {
