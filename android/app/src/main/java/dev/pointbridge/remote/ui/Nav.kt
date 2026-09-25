@@ -185,6 +185,11 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
      * session is nothing but the command it runs, so this is the whole of "open" — there is no chat of ours in between.
      */
     fun openSession(session: dev.pointbridge.remote.net.ClaudeSession) {
+        // A desktop older than terminal-backed sessions still has a chat behind each one: open that instead.
+        if (remote.snapshot.value?.caps?.contains("claudeTerminals") != true) {
+            openChat(session.chatKey)
+            return
+        }
         val known = session.terminal
         if (known != null && session.running) {
             terminalId = known

@@ -119,7 +119,10 @@ final class SessionsPanel {
         float reopenW = gpu.textWidth("Reopen", 11.5f, GpuContext.MEDIUM) + 24;
         float textX = x + 46, textW = w - 16 - (textX - x) - reopenW - 44;
         gpu.textMid(gpu.ellipsize(session.name(), textW, 12.5f, GpuContext.MEDIUM), textX, rowY + 18, 12.5f, Ui.TEXT_2, GpuContext.MEDIUM);
-        String second = "Closed " + ago(was.closedAt()) + " · " + folderLabel(session);
+        // A closed session keeps its terminal: say so here, because Claude mode shows no other terminal list.
+        Terminals.Session shell = app.terminalOfSession(session.id());
+        String second = "Closed " + ago(was.closedAt()) + " · " + folderLabel(session)
+                + (shell == null ? "" : shell.running() ? " · still running" : " · stopped");
         gpu.textMid(gpu.ellipsize(second, textW, 11, GpuContext.REGULAR), textX, rowY + 35, 11, Ui.TEXT_4, GpuContext.REGULAR);
 
         float bx = x + w - 34;
@@ -131,6 +134,9 @@ final class SessionsPanel {
         ClaudeSessions.Session session = was.session();
         List<Overlays.Item> items = new ArrayList<>();
         items.add(Overlays.Item.of("undo-2", "Reopen", () -> report(app.reopenSession(session.id()))));
+        Terminals.Session shell = app.terminalOfSession(session.id());
+        items.add(Overlays.Item.of("x", "End its terminal", () -> report(app.endSessionTerminal(session.id())))
+                .disabledWhen(shell == null ? "This session has no terminal running." : null));
         items.add(Overlays.Item.divider());
         items.add(Overlays.Item.danger("trash-2", "Delete for good…", () -> app.overlays.confirm("Delete " + session.name() + "?",
                 "Pointbridge forgets this session. Claude Code's own record of its conversations, the folder and "

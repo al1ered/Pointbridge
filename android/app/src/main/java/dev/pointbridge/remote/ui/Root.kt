@@ -157,8 +157,9 @@ private fun Main(nav: Nav) {
                         // Claude mode has no canvas: the first tab is the project's list of Claude sessions.
                         Tab.NODES -> if (snapshot?.claudeMode == true) dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else NodesScreen(nav)
                         Tab.EXPLORER -> ExplorerScreen(nav)
-                        // …and no chats of ours, so a tab left on Chats lands on the sessions.
-                        Tab.CHATS -> if (snapshot?.claudeMode == true) dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else ChatsScreen(nav)
+                        // …and, where a session is a terminal, no chats of ours: a tab left on Chats lands on the sessions.
+                        Tab.CHATS -> if (snapshot?.claudeMode == true && snapshot?.caps?.contains("claudeTerminals") == true)
+                            dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else ChatsScreen(nav)
                         Tab.SETTINGS -> SettingsScreen(nav)
                     }
                 }
@@ -255,6 +256,8 @@ private fun BottomBar(nav: Nav) {
     val asking = snapshot?.asks?.any { it.open } == true
     // Claude mode: the first tab is Sessions, not the team canvas.
     val claudeMode = snapshot?.claudeMode == true
+    // …and on a desktop where a session is a terminal, the Chats tab is that terminal; an older one still has chats.
+    val claudeTerminals = claudeMode && snapshot?.caps?.contains("claudeTerminals") == true
     val slide by animateFloatAsState(nav.tab.ordinal.toFloat(), spring(dampingRatio = .82f, stiffness = 520f), label = "tab")
     Column(Modifier.fillMaxWidth().background(p.panel)) {
         BoxWithConstraints(Modifier.fillMaxWidth().height(62.dp)) {
@@ -269,7 +272,7 @@ private fun BottomBar(nav: Nav) {
                     Column(
                         Modifier.width(item).height(62.dp).clickable(remember { MutableInteractionSource() }, null) {
                             // Claude mode has no chats of ours: that tab opens the terminal the sessions run in.
-                            if (claudeMode && tab == Tab.CHATS) {
+                            if (claudeTerminals && tab == Tab.CHATS) {
                                 nav.terminalOpen = true
                                 return@clickable
                             }
@@ -288,15 +291,15 @@ private fun BottomBar(nav: Nav) {
                         Box(Modifier.padding(top = 12.dp).size(22.dp)) {
                             val icon = when {
                                 tab == Tab.NODES && claudeMode -> R.drawable.ic_layers
-                                tab == Tab.CHATS && claudeMode -> R.drawable.ic_square_terminal
+                                tab == Tab.CHATS && claudeTerminals -> R.drawable.ic_square_terminal
                                 else -> TAB_ICONS[i]
                             }
                             Icon(icon, color, 21.dp, Modifier.align(Alignment.Center))
-                            if (!claudeMode && tab == Tab.CHATS && unread == 0 && asking) {
+                            if (!claudeTerminals && tab == Tab.CHATS && unread == 0 && asking) {
                                 Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-3).dp).size(9.dp)
                                     .clip(RoundedCornerShape(5.dp)).background(p.amber))
                             }
-                            if (!claudeMode && tab == Tab.CHATS && unread > 0) {
+                            if (!claudeTerminals && tab == Tab.CHATS && unread > 0) {
                                 val count = if (unread > 99) "99+" else unread.toString()
                                 Box(Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-5).dp).height(17.dp).widthIn(min = 17.dp)
                                     .clip(RoundedCornerShape(9.dp)).background(p.blue).padding(horizontal = 5.dp), contentAlignment = Alignment.Center) {
@@ -307,7 +310,7 @@ private fun BottomBar(nav: Nav) {
                         Spacer(Modifier.height(8.dp))
                         val label = when {
                             tab == Tab.NODES && claudeMode -> "Sessions"
-                            tab == Tab.CHATS && claudeMode -> "Terminal"
+                            tab == Tab.CHATS && claudeTerminals -> "Terminal"
                             else -> tab.label
                         }
                         Txt(label, Size.tiny, color, FontWeight.Medium)

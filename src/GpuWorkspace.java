@@ -470,6 +470,34 @@ final class GpuWorkspace {
      */
     Terminals.Session sessionTerminal(String id, boolean start) { return sessionTerminal(id, start, null); }
 
+    /**
+     * The terminal a session runs in whether it is open or closed, or null when it has none. Closing a session leaves its
+     * shell running on purpose (the conversation is still there when it is reopened), so the closed list has to be able to
+     * show it and end it — in Claude mode there is no other terminal panel to find it in.
+     */
+    Terminals.Session terminalOfSession(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) {
+            ClaudeSessions.Closed was = claude.closedById(id);
+            session = was == null ? null : was.session();
+        }
+        if (session == null || terminals == null || session.terminal().isBlank()) return null;
+        return terminals.get(session.terminal());
+    }
+
+    /** Ends a session's terminal (open or closed): the shell is hung up and the session forgets it. Returns why not, or null. */
+    String endSessionTerminal(String id) {
+        Terminals.Session shell = terminalOfSession(id);
+        if (shell == null) return "That session has no terminal running.";
+        terminals.close(shell.id);
+        ClaudeSessions.Session open = claude.byId(id);
+        if (open != null) claude.replace(open.inTerminal(""));
+        terminalRefused.remove(id);
+        saveSessionsQuietly();
+        dirty = true;
+        return null;
+    }
+
     /** As above, with {@code extra} added to the command this once (a {@code --resume} the user picked). */
     Terminals.Session sessionTerminal(String id, boolean start, String extra) {
         ClaudeSessions.Session session = claude.byId(id);
@@ -591,7 +619,7 @@ final class GpuWorkspace {
     String deleteSession(String id) {
         ClaudeSessions.Closed was = claude.closedById(id);
         if (was == null) return "There's no such closed session.";
-        Terminals.Session shell = was.session().terminal().isBlank() || terminals == null ? null : terminals.get(was.session().terminal());
+        Terminals.Session shell = terminalOfSession(id);
         if (shell != null) terminals.close(shell.id);
         claude.forget(id);
         conversations.forget(Conversations.agentKey(id));
