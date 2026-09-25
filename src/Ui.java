@@ -18,6 +18,8 @@ final class Ui {
     static final int TEXT = 0xffededed, TEXT_2 = 0xffa1a1a1, TEXT_3 = 0xff6f6f6f, TEXT_4 = 0xff4b4b4b;
     static final int GREEN = 0xff4ade80, AMBER = 0xfffbbf24, RED = 0xfff87171, BLUE = 0xff7ab8ff;
     static final int USER_BUBBLE = 0xff4a4a4a, AGENT_BUBBLE = 0xff212121;
+    /** A folded paste inside a text field: a plate the width of its placeholder, and the placeholder's own ink. */
+    static final int CHIP_PLATE = 0xff26344a, CHIP_TEXT = 0xffbed4f2;
 
     /** Panel header row: height and title size shared by Project, Live and Chat so the headers line up. */
     static final float HEADER = 34, TITLE_SIZE = 12.5f;
@@ -353,7 +355,7 @@ final class Ui {
 
     // ── Text fields ───────────────────────────────────────────────────────
 
-    private record FieldGeometry(float x, float y, float w, float innerX, float innerY, float innerW, float size, float lineHeight, List<int[]> lines) {}
+    private record FieldGeometry(float x, float y, float w, float h, float innerX, float innerY, float innerW, float size, float lineHeight, float ox, float oy, List<int[]> lines) {}
 
     TextInput input(String id) { return inputs.get(id); }
 
@@ -388,8 +390,6 @@ final class Ui {
         float lineHeight = Math.round(size * 1.45f);
         String value = in.value();
         List<int[]> lines = layout(value, in.multiline ? innerW : Float.MAX_VALUE, size);
-        fields.put(id, new FieldGeometry(x, y, width, innerX, innerY, innerW, size, lineHeight, lines));
-
         int caretLine = lineOf(lines, in.caret);
         float caretX = gpu.textWidth(value.substring(lines.get(caretLine)[0], in.caret), size, GpuContext.REGULAR);
         if (in.multiline) {
@@ -408,8 +408,20 @@ final class Ui {
 
         gpu.clip(x + 1, y + 1, width - 2, height - 2);
         float ox = in.multiline ? 0 : -in.scroll, oy = in.multiline ? -in.scroll : (innerH - lineHeight) / 2;
+        fields.put(id, new FieldGeometry(x, y, width, height, innerX, innerY, innerW, size, lineHeight, ox, oy, lines));
         if (value.isEmpty() && placeholder != null) {
             gpu.textMid(placeholder, innerX, innerY + oy + lineHeight / 2, size, TEXT_3, GpuContext.REGULAR);
+        }
+        List<int[]> atoms = in.atoms();
+        for (int[] a : atoms) {
+            for (int i = 0; i < lines.size(); i++) {
+                int[] line = lines.get(i);
+                int s = Math.max(a[0], line[0]), e = Math.min(a[1], line[1]);
+                if (s >= e) continue;
+                float x0 = gpu.textWidth(value.substring(line[0], s), size, GpuContext.REGULAR);
+                float x1 = gpu.textWidth(value.substring(line[0], e), size, GpuContext.REGULAR);
+                Render2D.fillRound(gpu, innerX + ox + x0 - 3, innerY + oy + i * lineHeight + 1, x1 - x0 + 6, lineHeight - 2, 5, CHIP_PLATE);
+            }
         }
         if (focused && in.hasSelection()) {
             int s = in.selectionStart(), e = in.selectionEnd();
@@ -426,7 +438,27 @@ final class Ui {
             float ly = innerY + oy + i * lineHeight;
             if (ly + lineHeight < y || ly > y + height) continue;
             int[] line = lines.get(i);
-            gpu.textMid(value.substring(line[0], line[1]), innerX + ox, ly + lineHeight / 2, size, TEXT, GpuContext.REGULAR);
+            if (atoms.isEmpty()) {
+                gpu.textMid(value.substring(line[0], line[1]), innerX + ox, ly + lineHeight / 2, size, TEXT, GpuContext.REGULAR);
+                continue;
+            }
+            // Split at the placeholders so each is drawn in the chip's own colour.
+            float cx = innerX + ox;
+            int at = line[0];
+            for (int[] a : atoms) {
+                int s = Math.max(a[0], line[0]), e = Math.min(a[1], line[1]);
+                if (s >= e) continue;
+                if (s > at) {
+                    String run = value.substring(at, s);
+                    gpu.textMid(run, cx, ly + lineHeight / 2, size, TEXT, GpuContext.REGULAR);
+                    cx += gpu.textWidth(run, size, GpuContext.REGULAR);
+                }
+                String chip = value.substring(s, e);
+                gpu.textMid(chip, cx, ly + lineHeight / 2, size, CHIP_TEXT, GpuContext.REGULAR);
+                cx += gpu.textWidth(chip, size, GpuContext.REGULAR);
+                at = e;
+            }
+            if (at < line[1]) gpu.textMid(value.substring(at, line[1]), cx, ly + lineHeight / 2, size, TEXT, GpuContext.REGULAR);
         }
         if (focused) {
             double since = time - in.touched;
@@ -442,9 +474,18 @@ final class Ui {
 
     /** Places the caret of a field at the current mouse position (also used while drag-selecting). */
     void placeCaret(String id, boolean extend) {
+        int at = indexAt(id);
+        TextInput in = inputs.get(id);
+        if (at < 0 || in == null) return;
+        in.place(at, extend);
+        in.touched = time;
+    }
+
+    /** The character index of a field nearest the mouse, or -1 when the field wasn't drawn. */
+    int indexAt(String id) {
         FieldGeometry g = fields.get(id);
         TextInput in = inputs.get(id);
-        if (g == null || in == null) return;
+        if (g == null || in == null) return -1;
         String value = in.value();
         int lineIndex;
         float localX;
@@ -463,8 +504,30 @@ final class Ui {
             float d = Math.abs(gpu.textWidth(value.substring(line[0], i), g.size(), GpuContext.REGULAR) - localX);
             if (d < bestDistance) { bestDistance = d; best = i; }
         }
-        in.place(best, extend);
-        in.touched = time;
+        return best;
+    }
+
+    /**
+     * Where a character range of a field landed on screen, one {x, y, w, h} per line it covers; rows scrolled out of the
+     * field are left out. Empty when the field wasn't drawn this frame.
+     */
+    List<float[]> rects(String id, int start, int end) {
+        List<float[]> out = new ArrayList<>();
+        FieldGeometry g = fields.get(id);
+        TextInput in = inputs.get(id);
+        if (g == null || in == null) return out;
+        String value = in.value();
+        for (int i = 0; i < g.lines().size(); i++) {
+            int[] line = g.lines().get(i);
+            int s = Math.max(start, line[0]), e = Math.min(end, line[1]);
+            if (s >= e || e > value.length()) continue;
+            float ry = g.innerY() + g.oy() + i * g.lineHeight();
+            if (ry + g.lineHeight() <= g.y() || ry >= g.y() + g.h()) continue;
+            float x0 = gpu.textWidth(value.substring(line[0], s), g.size(), GpuContext.REGULAR);
+            float x1 = gpu.textWidth(value.substring(line[0], e), g.size(), GpuContext.REGULAR);
+            out.add(new float[]{g.innerX() + g.ox() + x0, ry, x1 - x0, g.lineHeight()});
+        }
+        return out;
     }
 
     /** Wraps text into [start, end) index ranges so carets map back to the buffer. */
@@ -526,7 +589,9 @@ final class Ui {
                     case GLFW_KEY_A -> in.selectAll();
                     case GLFW_KEY_C -> { if (in.hasSelection()) glfwSetClipboardString(window, in.selected()); }
                     case GLFW_KEY_X -> { if (in.hasSelection()) { glfwSetClipboardString(window, in.selected()); in.insert(""); } }
-                    case GLFW_KEY_V -> { String clip = glfwGetClipboardString(window); if (clip != null) in.insert(clip); }
+                    case GLFW_KEY_V -> { String clip = glfwGetClipboardString(window); if (clip != null) in.paste(clip); }
+                    case GLFW_KEY_Z -> { if (shift) in.redo(); else in.undo(); }
+                    case GLFW_KEY_Y -> in.redo();
                     default -> { return false; }
                 }
             }

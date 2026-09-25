@@ -53,7 +53,8 @@ import dev.pointbridge.remote.ui.theme.pal
 
 /**
  * Claude mode's home (REMOTE.md, Claude mode): the project as a list of Claude Code sessions, in place of the canvas.
- * Each row is one `claude` running in a folder; tapping it opens that session's chat.
+ * Each row is one `claude` running in a folder; tapping it opens that session's terminal — the CLI itself, with nothing
+ * of Pointbridge's in between.
  */
 @Composable
 fun SessionsScreen(nav: Nav) {
@@ -120,7 +121,7 @@ private fun SessionRow(nav: Nav, snap: Snapshot, session: ClaudeSession, home: S
     val p = pal
     Row(
         Modifier.fillMaxWidth().height(74.dp)
-            .rowPress(onLongClick = { nav.dialog = Dialog.EditSession(session.id) }) { nav.openChat(session.chatKey) }
+            .rowPress(onLongClick = { nav.dialog = Dialog.EditSession(session.id) }) { nav.openSession(session) }
             .padding(start = 16.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -129,19 +130,15 @@ private fun SessionRow(nav: Nav, snap: Snapshot, session: ClaudeSession, home: S
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Txt(session.name, Size.name, p.text, FontWeight.Medium, Modifier.weight(1f, fill = false))
-                if (session.busy) {
+                if (session.running) {
                     Spacer(Modifier.width(9.dp))
-                    Spinner(12.dp, p.green)
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(p.green))
                 }
             }
             Spacer(Modifier.height(4.dp))
-            if (session.busy) {
-                Txt(Sessions.busyLine(session), Size.secondary, p.text2)
-            } else {
-                Txt(Sessions.folderLabel(session, home), Size.secondary, p.text3, family = Mono)
-                Spacer(Modifier.height(2.dp))
-                Txt(Sessions.detail(session), Size.small, p.text4)
-            }
+            Txt(Sessions.folderLabel(session, home), Size.secondary, p.text3, family = Mono)
+            Spacer(Modifier.height(2.dp))
+            Txt(Sessions.detail(session), Size.small, p.text4, family = Mono)
         }
         if (asking) {
             Spacer(Modifier.width(8.dp))

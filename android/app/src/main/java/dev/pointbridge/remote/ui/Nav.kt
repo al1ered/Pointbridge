@@ -89,6 +89,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     val drafts = mutableStateMapOf<String, String>()
     /** Files waiting in each chat's composer. */
     val pending = mutableStateMapOf<String, SnapshotStateList<Pending>>()
+    /** Long pastes folded to a placeholder in each chat's draft; the text goes back in when the message is sent. */
+    private val pasteFolds = mutableMapOf<String, dev.pointbridge.remote.net.Pastes>()
     /** The last send per chat the PC said waits for a busy agent (REMOTE.md, Jobs). */
     val queuedSends = mutableStateMapOf<String, dev.pointbridge.remote.net.QueuedSend>()
     /** Questions answered from this phone, by ask id, so the card says so before the PC's next snapshot. */
@@ -178,6 +180,26 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     }
 
     /** Sends a command and shows the toast Pointbridge answered with. */
+    /**
+     * Opens a Claude session: the PC starts its terminal if it isn't running, and the phone shows that terminal. A
+     * session is nothing but the command it runs, so this is the whole of "open" — there is no chat of ours in between.
+     */
+    fun openSession(session: dev.pointbridge.remote.net.ClaudeSession) {
+        val known = session.terminal
+        if (known != null && session.running) {
+            terminalId = known
+            terminalOpen = true
+            return
+        }
+        run("/v1/session/terminal", JSONObject().put("id", session.id), quiet = true) { result ->
+            val id = result.text ?: result.data?.optString("id")?.takeIf { it.isNotBlank() } ?: known
+            if (result.ok && id != null) {
+                terminalId = id
+                terminalOpen = true
+            }
+        }
+    }
+
     fun run(path: String, body: JSONObject = JSONObject(), quiet: Boolean = false, then: (CommandResult) -> Unit = {}) {
         scope.launch {
             val result = remote.command(path, body)
@@ -215,6 +237,28 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     }
 
     fun pendingFor(key: String): SnapshotStateList<Pending> = pending.getOrPut(key) { mutableStateListOf() }
+
+    fun pastes(key: String): dev.pointbridge.remote.net.Pastes = pasteFolds.getOrPut(key) { dev.pointbridge.remote.net.Pastes() }
+
+    /** Uploads a paste too large to travel inside a message and puts the file in [key]'s composer. */
+    fun attachPaste(key: String, chunk: dev.pointbridge.remote.net.Pastes.Chunk) {
+        val name = chunk.file ?: return
+        val list = pendingFor(key)
+        val item = Pending(++pendingIds, name, "file", null)
+        list += item
+        pastes(key).uploaded(chunk.id, item.local)
+        item.job = scope.launch {
+            try {
+                item.attachment = remote.uploadText(chunk.text, name) { sent, total -> if (total > 0) item.progress = (sent.toFloat() / total).coerceIn(0f, 1f) }
+                item.progress = 1f
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                item.error = dev.pointbridge.remote.net.Remote.describe(e)
+                toast(item.error!!, ToastKind.WARN)
+            }
+        }
+    }
 
     /** Uploads files picked on the phone into [key]'s composer. */
     fun attach(key: String, uris: List<Uri>) {
@@ -288,6 +332,8 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
             "/v1/bubble/link", "/v1/bubble/connections", "/v1/ask/stop", "/v1/ask/answer",
             // Claude mode (Pointbridge 0.11 and later).
             "/v1/mode", "/v1/session/new", "/v1/session/update", "/v1/session/close",
+            // A session is a terminal (Pointbridge 0.12 and later).
+            "/v1/session/terminal", "/v1/session/restart",
         )
         val IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
     }

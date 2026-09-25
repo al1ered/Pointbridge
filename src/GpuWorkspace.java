@@ -47,6 +47,8 @@ final class GpuWorkspace {
     List<Team.Agent> agents;
     /** Claude mode: this project's Claude Code sessions, and whether it opens in that mode (see {@link ClaudeSessions}). */
     final ClaudeSessions claude = new ClaudeSessions();
+    /** Where Claude Code keeps its own conversations, read-only (tests point this at a stand-in). */
+    Path claudeStoreRoot = ClaudeStore.defaultRoot();
     final BubbleLayout layout = new BubbleLayout();
     final LinkedHashSet<String> selection = new LinkedHashSet<>();
     /** Per-agent run state: Thinking, Discussing, Working, Delegated, Waiting, Done, Failed, Stopped. */
@@ -129,6 +131,8 @@ final class GpuWorkspace {
     BuildRunner builds;
     BuildPanel buildPanel;
     TerminalPanel terminalPanel;
+    /** Claude mode: the panel that shows the selected session's own terminal, pinned to it (no tabs, no + of its own). */
+    TerminalPanel claudeTerminal;
     AttachmentImages images;
     AttachmentViewer viewer;
     private double attachmentsCleanedAt;
@@ -163,6 +167,8 @@ final class GpuWorkspace {
     private boolean dirty = true, chatsDirty;
     private double chatsSavedAt;
     private final boolean smoke;
+    /** Whether this instance owns the user's terminal registry: it reattaches at start and leaves shells running at quit. */
+    private final boolean ownShells;
     /** Team, chats and settings are read from and written to {@link #store}: not for the smoke render or demos. */
     private final boolean persist;
     /**
@@ -211,6 +217,9 @@ final class GpuWorkspace {
         }
         if (start == null) start = Path.of("");
         repo = start.toAbsolutePath().normalize().toString();
+        // Only the real app keeps the user's registry of running shells; smoke renders, demos and tests get their own.
+        ownShells = persist && dataFolder == null;
+        if (!ownShells) terminals.stateDir(temporaryStore().resolve("terminals"));
         storage = persist ? workspaceOrTemporary(projectPath()) : temporaryStore();
         attachments = new Attachments(persist ? storage.resolve("attachments") : temporaryStore());
         builds = new BuildRunner(projectPath(), smoke || demo ? null : Builds.stateDir(System.getenv()), new BuildRunner.Host() {
@@ -228,6 +237,7 @@ final class GpuWorkspace {
         selected = head().id();
         selection.add(selected);
         if (persist && dataFolder == null) discoverProjects();
+        if (ownShells) terminals.adopt(); // the shells an earlier Pointbridge left running come back with their screens
     }
 
     /** The project's workspace, created if needed; a throwaway folder when the data folder can't be written. */
@@ -270,6 +280,7 @@ final class GpuWorkspace {
         loadForMode();
         conversations.clear();
         processes.clear();
+        terminalRefused.clear();
         conversations.load(storage.resolve("chats"));
     }
 
@@ -354,7 +365,7 @@ final class GpuWorkspace {
         ClaudeSessions.Session session = claude.add(name, folder == null ? "" : folder.strip());
         sessionsChanged();
         select(session.id());
-        openChatOfSelection();
+        if (claude.on()) focusSessionTerminal(); else openChatOfSelection();
         if (overlays != null) overlays.toast("New session " + session.name(), Overlays.OK);
         return session.id();
     }
@@ -422,13 +433,17 @@ final class GpuWorkspace {
         });
     }
 
-    /** Closes a session and its chat. Returns why not, or null. */
+    /**
+     * Closes a session: it moves to the Closed list with its name, folder, model, when it was closed and the CLI
+     * conversation it was having, and its chat is kept. Nothing is deleted — {@link #deleteSession} does that. Returns
+     * why not, or null.
+     */
     String closeSession(String id) {
         ClaudeSessions.Session session = claude.byId(id);
         if (session == null) return "There's no such session.";
         if (execution != null && execution.agentBusy(id)) return session.name() + " is working. Stop it first.";
         claude.close(id);
-        conversations.close(Conversations.agentKey(id));
+        conversations.close(Conversations.agentKey(id)); // the tab, not the conversation
         if (claude.on()) {
             selection.remove(id);
             if (id.equals(selected)) selected = null;
@@ -438,8 +453,188 @@ final class GpuWorkspace {
             if (selected == null && !agents.isEmpty()) select(agents.getFirst().id());
             openChatOfSelection();
         }
-        if (overlays != null) overlays.toast("Closed " + session.name(), Overlays.OK);
+        if (overlays != null) overlays.toast("Closed " + session.name() + " — it's in Closed, reopen it any time", Overlays.OK);
         return null;
+    }
+
+    // ── Claude mode: the terminal a session runs in ───────────────────────
+
+    /** Sessions whose terminal failed to start this run, so a frame doesn't try again and again. */
+    private final Set<String> terminalRefused = new HashSet<>();
+
+    /**
+     * The terminal a session runs in — a real shell running its command ({@code claude --dangerously-skip-permissions}
+     * by default) in its folder, with nothing of Pointbridge's added. With {@code start} it is opened when the session
+     * has none; otherwise null means "not running". The shell stays after the command ends, so the scrollback and the
+     * folder are still there.
+     */
+    Terminals.Session sessionTerminal(String id, boolean start) { return sessionTerminal(id, start, null); }
+
+    /** As above, with {@code extra} added to the command this once (a {@code --resume} the user picked). */
+    Terminals.Session sessionTerminal(String id, boolean start, String extra) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null || terminals == null) return null;
+        Terminals.Session live = session.terminal().isBlank() ? null : terminals.get(session.terminal());
+        if (live != null || !start || terminalRefused.contains(id)) return live;
+        String refused = terminals.refusal();
+        if (refused != null) {
+            terminalRefused.add(id);
+            if (overlays != null) overlays.toast(refused, Overlays.WARN);
+            return null;
+        }
+        Path folder = session.folder(projectPath());
+        if (!Files.isDirectory(folder)) {
+            terminalRefused.add(id);
+            if (overlays != null) overlays.toast("“" + folder + "” isn't a folder any more — pick another for " + session.name(), Overlays.WARN);
+            return null;
+        }
+        try {
+            // The shell outlives the command, so /exit leaves the conversation on screen instead of closing the terminal.
+            String command = session.command() + (extra == null || extra.isBlank() ? "" : " " + extra.strip())
+                    + "; exec " + terminals.interactiveShell() + " -l";
+            Terminals.Session opened = terminals.open(TerminalPanel.CLAUDE_OWNER, 100, 30, folder, command);
+            claude.replace(session.inTerminal(opened.id));
+            saveSessionsQuietly();
+            return opened;
+        } catch (IOException e) {
+            terminalRefused.add(id);
+            if (overlays != null) overlays.toast("Couldn't start " + session.name() + ": " + e.getMessage(), Overlays.ERROR);
+            return null;
+        }
+    }
+
+    /**
+     * Starts the session again on a conversation Claude Code already has: the same command with {@code --resume <id>},
+     * which is what a terminal would type. Returns why not, or null.
+     */
+    String continueConversation(String id, String cliId) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        if (cliId == null || cliId.isBlank()) return "That conversation has no id.";
+        return restartSessionTerminal(id, "--resume " + cliId.strip());
+    }
+
+    /** Runs a session's command again: its terminal is closed and a new one takes its place. Returns why not, or null. */
+    String restartSessionTerminal(String id) { return restartSessionTerminal(id, null); }
+
+    /** As {@link #restartSessionTerminal(String)}, with {@code extra} added to the command for this run only. */
+    String restartSessionTerminal(String id, String extra) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        Terminals.Session live = session.terminal().isBlank() || terminals == null ? null : terminals.get(session.terminal());
+        if (live != null) terminals.close(live.id);
+        claude.replace(session.inTerminal(""));
+        terminalRefused.remove(id);
+        Terminals.Session next = sessionTerminal(id, true, extra);
+        dirty = true;
+        return next == null ? "Couldn't start " + session.name() + "." : null;
+    }
+
+    /** The command a session runs ("" puts Claude Code's own back). Returns why not, or null. */
+    String setSessionCommand(String id, String command) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        String wanted = command == null ? "" : command.strip();
+        if (wanted.equals(session.command())) return null;
+        claude.replace(session.running(wanted));
+        sessionsChanged();
+        ClaudeSessions.Session now = claude.byId(id);
+        if (overlays != null && now != null) overlays.toast("Runs " + now.command() + " next time it starts", Overlays.OK);
+        return null;
+    }
+
+    /** Writes the session list without a toast: the terminal a session was bound to is worth keeping on its own. */
+    private void saveSessionsQuietly() {
+        if (!persist) return;
+        try {
+            claude.save(storage.resolve("claude.properties"));
+        } catch (IOException ignored) {
+            // the binding is remembered for this run either way
+        }
+    }
+
+    /** Puts the keyboard in the selected session's terminal (a click on a session row means "type here"). */
+    void focusSessionTerminal() {
+        if (ui != null && claude.on() && center == Center.TEAM) ui.focus(TerminalPanel.CLAUDE_FOCUS);
+    }
+
+    /** This project's closed sessions, most recently closed first. */
+    List<ClaudeSessions.Closed> closedSessions() { return claude.closed(); }
+
+    /** The CLI conversation a session's chat continues, or null when its next message starts a fresh one. */
+    String cliSessionOf(String id) {
+        return execution instanceof TeamRunner runner ? runner.chatSession(storage, Conversations.agentKey(id), id) : null;
+    }
+
+    /**
+     * Reopens a closed session with the id it had, so its chat comes back and the next message continues the CLI
+     * conversation it was having ({@code claude --resume}). Returns why not, or null.
+     */
+    String reopenSession(String id) {
+        if (claude.closedById(id) == null) return "There's no such closed session.";
+        ClaudeSessions.Session session = claude.reopen(id);
+        String cli = cliSessionOf(id);
+        sessionsChanged();
+        if (claude.on()) {
+            select(session.id());
+            openChatOfSelection();
+        }
+        if (overlays != null) overlays.toast(cli != null ? "Reopened " + session.name() + " — the next message continues where it left off"
+                : "Reopened " + session.name(), Overlays.OK);
+        return null;
+    }
+
+    /**
+     * Deletes a closed session for good: its record, its chat and the CLI conversation Pointbridge would have continued.
+     * Claude Code's own record of that conversation is left alone. Returns why not, or null.
+     */
+    String deleteSession(String id) {
+        ClaudeSessions.Closed was = claude.closedById(id);
+        if (was == null) return "There's no such closed session.";
+        Terminals.Session shell = was.session().terminal().isBlank() || terminals == null ? null : terminals.get(was.session().terminal());
+        if (shell != null) terminals.close(shell.id);
+        claude.forget(id);
+        conversations.forget(Conversations.agentKey(id));
+        if (execution instanceof TeamRunner runner) runner.setChatSession(storage, Conversations.agentKey(id), id, null);
+        chatsDirty = true;
+        sessionsChanged();
+        if (overlays != null) overlays.toast("Deleted " + was.session().name(), Overlays.OK);
+        return null;
+    }
+
+    /**
+     * Makes a session continue a conversation the CLI already has (one started here, or in a plain terminal): its next
+     * message resumes that conversation instead of the one it had. Returns why not, or null.
+     */
+    String attachSession(String id, String cli) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        if (cli == null || cli.isBlank()) return "That isn't a conversation id.";
+        if (execution != null && execution.agentBusy(id)) return session.name() + " is working. Stop it first.";
+        if (!(execution instanceof TeamRunner runner)) return "Sessions can't be attached right now.";
+        String wanted = cli.strip();
+        if (wanted.equals(cliSessionOf(id))) return null;
+        runner.setChatSession(storage, Conversations.agentKey(id), id, wanted);
+        postMessage(Conversations.agentKey(id), "system", "Continuing Claude Code conversation " + wanted
+                + ". Its history lives in the CLI, not here, so this chat starts from what you type next.", Conversations.Kind.SYSTEM);
+        chatsDirty = true;
+        dirty = true;
+        if (remote != null) remote.projectChanged();
+        if (overlays != null) overlays.toast(session.name() + " continues that conversation from the next message", Overlays.OK);
+        return null;
+    }
+
+    /** The folder a session runs in, open or closed; null when there is no such session. */
+    Path sessionFolder(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) session = claude.closedById(id) == null ? null : claude.closedById(id).session();
+        return session == null ? null : session.folder(projectPath());
+    }
+
+    /** The conversations Claude Code already has for a session's folder, newest first (read-only; never written to). */
+    List<ClaudeStore.Conversation> attachable(String id) {
+        Path folder = sessionFolder(id);
+        return folder == null ? List.of() : ClaudeStore.list(claudeStoreRoot, folder, 50);
     }
 
     /**
@@ -489,6 +684,8 @@ final class GpuWorkspace {
         agents.forEach(a -> valid.add(Conversations.agentKey(a.id())));
         layout.bubbles.forEach(b -> valid.add(Conversations.bubbleKey(b.id)));
         claude.sessions().forEach(session -> valid.add(Conversations.agentKey(session.id())));
+        // A closed session keeps its conversation: it is what reopening brings back.
+        claude.closed().forEach(closed -> valid.add(Conversations.agentKey(closed.session().id())));
         if (claude.on()) savedTeamKeys(valid);
         return valid;
     }
@@ -668,6 +865,7 @@ final class GpuWorkspace {
             live = new LivePanel(this);
             buildPanel = new BuildPanel(this);
             terminalPanel = new TerminalPanel(this);
+            claudeTerminal = new TerminalPanel(this, TerminalPanel.CLAUDE_FOCUS, TerminalPanel.CLAUDE_OWNER);
             chat = new ChatPanel(this);
             images = new AttachmentImages(this);
             images.synchronous = smoke;
@@ -749,7 +947,9 @@ final class GpuWorkspace {
             if (execution != null) execution.close();
             if (chatsDirty) saveChats();
             if (remote != null) remote.close();
-            terminals.closeAll();
+            // Quitting never ends a shell: the helpers keep them running and the next start reattaches. Demos and
+            // smoke renders own nothing to come back to, so theirs are hung up instead of left behind.
+            if (ownShells) terminals.detachAll(); else terminals.closeAll();
             if (ui != null) ui.destroyCursors();
             if (icons != null) icons.close();
             if (images != null) images.close();
@@ -780,7 +980,7 @@ final class GpuWorkspace {
             if (ui.pressed != null) {
                 if (ui.pressed.equals("canvas")) canvas.drag();
                 else if (ui.pressed.equals("code")) code.drag();
-                else if (ui.pressed.equals(TerminalPanel.FOCUS)) terminalPanel.drag();
+                else if (terminalOf(ui.pressed) != null && ui.pressed.equals(terminalOf(ui.pressed).focus)) terminalOf(ui.pressed).drag();
                 else if (ui.pressed.startsWith("chat")) chat.drag();
                 else if (ui.pressed.equals("viewer.image")) viewer.drag();
                 else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
@@ -886,9 +1086,24 @@ final class GpuWorkspace {
         float liveY = top + centerH + gap;
 
         drawRail(rail, top, bottom);
+        if (claude.on()) {
+            // Claude mode: the files, one list of sessions and the session's own terminal — no chat of ours, no Live panel.
+            float listW = Ui.clamp(w * .2f, 210, 320), listX = right - listW;
+            float cX = leftX + leftW + gap, cW = listX - gap - cX;
+            project.draw(leftX, top, leftW, bottom - top);
+            if (center != Center.TEAM) code.draw(cX, top, cW, bottom - top);
+            else drawSessionTerminal(cX, top, cW, bottom - top);
+            drawCenterSwitch(cX, top);
+            sessionsPanel.draw(listX, top, listW, bottom - top);
+            menuBar.draw(rail + 4);
+            statusBar.draw(leftX + 13, bottom, right - 13 - (leftX + 13));
+            viewer.draw();
+            overlays.draw();
+            if (tour != null) tour.draw(gpu, ui);
+            return;
+        }
         project.draw(leftX, top, leftW, centerH);
         if (center != Center.TEAM) code.draw(centerX, top, centerW, centerH);
-        else if (claude.on()) sessionsPanel.draw(centerX, top, centerW, centerH);
         else canvas.draw(centerX, top, centerW, centerH);
         drawCenterSwitch(centerX, top);
         if (terminalOpen) terminalPanel.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
@@ -896,10 +1111,26 @@ final class GpuWorkspace {
         chat.draw(chatX, top, chatW, bottom - top);
         menuBar.draw(rail + 4);
         statusBar.draw(leftX + 13, bottom, right - 13 - (leftX + 13));
-        if (center == Center.TEAM && !claude.on()) canvas.drawOverlay();
+        if (center == Center.TEAM) canvas.drawOverlay();
         viewer.draw();
         overlays.draw();
         if (tour != null) tour.draw(gpu, ui);
+    }
+
+    /** The selected session's terminal, started the first time it is looked at. */
+    private void drawSessionTerminal(float x, float y, float w, float h) {
+        ClaudeSessions.Session session = selected == null ? null : claude.byId(selected);
+        if (session == null) {
+            claudeTerminal.pin(null, "", null);
+            claudeTerminal.draw(x, y, w, h);
+            return;
+        }
+        Terminals.Session t = sessionTerminal(session.id(), true);
+        claudeTerminal.pin(t == null ? null : t.id, session.name(), () -> {
+            String refused = restartSessionTerminal(session.id());
+            if (refused != null && overlays != null) overlays.toast(refused, Overlays.WARN);
+        });
+        claudeTerminal.draw(x, y, w, h);
     }
 
     private void drawCenterSwitch(float x, float y) {
@@ -970,30 +1201,47 @@ final class GpuWorkspace {
                     boolean keepsFocus = id != null && (id.startsWith("menubar.") || id.startsWith("status.") || (id.startsWith("menu.") && overlays.barMenuOpen() >= 0));
                     if (Objects.equals(focusBefore, ui.focus) && !keepsFocus && (id == null || ui.input(id) == null)) ui.focus(null);
                     if ("canvas".equals(id)) canvas.press(button, mods);
-                    if (TerminalPanel.FOCUS.equals(id)) terminalPanel.press(mods);
+                    TerminalPanel pressed = TerminalPanel.FOCUS.equals(id) || TerminalPanel.CLAUDE_FOCUS.equals(id) ? terminalOf(id) : null;
+                    if (pressed != null) pressed.press(mods);
                 }
             } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
                 Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
                 if (overlays.menuOpen()) overlays.closeMenu();
                 else if (hit != null && hit.id().equals("canvas")) canvas.contextMenu();
                 else if (hit != null && hit.id().equals("code")) code.press(button, mods);
-                else if (hit != null && hit.id().equals(TerminalPanel.FOCUS)) terminalPanel.contextMenu();
+                else if (hit != null && terminalOf(hit.id()) != null && hit.id().equals(terminalOf(hit.id()).focus)) terminalOf(hit.id()).contextMenu();
                 else if (hit != null && hit.id().startsWith("chat") && chat != null) chat.contextMenu();
             } else if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
                 Ui.Hit hit = ui.hitAt(ui.mx, ui.my);
                 if (hit != null && hit.id().equals("canvas")) { ui.pressed = "canvas"; canvas.press(button, mods); }
                 else if (hit != null && hit.id().startsWith("code")) code.press(button, mods);
-                else if (hit != null && hit.id().equals(TerminalPanel.FOCUS)) terminalPanel.paste();
+                else if (hit != null && terminalOf(hit.id()) != null && hit.id().equals(terminalOf(hit.id()).focus)) terminalOf(hit.id()).paste();
             }
         } else if (action == GLFW_RELEASE) {
             if ("canvas".equals(ui.pressed)) canvas.release();
             if ("code".equals(ui.pressed)) code.release();
-            if (TerminalPanel.FOCUS.equals(ui.pressed)) terminalPanel.release();
+            if (terminalOf(ui.pressed) != null && ui.pressed.equals(terminalOf(ui.pressed).focus)) terminalOf(ui.pressed).release();
             if ("viewer.image".equals(ui.pressed)) viewer.release();
             if (chat != null && ui.pressed != null && ui.pressed.startsWith("chat") && chat.release()) ui.pressed = null;
             if (button == GLFW_MOUSE_BUTTON_LEFT) ui.release();
             else if (button == GLFW_MOUSE_BUTTON_MIDDLE) ui.pressed = null;
         }
+    }
+
+    /** The terminal panel the keyboard is in, or null: the docked one, or Claude mode's pinned one. */
+    private TerminalPanel focusedTerminal() {
+        if (ui == null) return null;
+        if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus)) return terminalPanel;
+        if (claudeTerminal != null && TerminalPanel.CLAUDE_FOCUS.equals(ui.focus)) return claudeTerminal;
+        return null;
+    }
+
+    /** The terminal panel a region id belongs to, or null. */
+    private TerminalPanel terminalOf(String id) {
+        if (id == null) return null;
+        if (id.startsWith(TerminalPanel.CLAUDE_FOCUS)) return claudeTerminal;
+        if (id.startsWith(TerminalPanel.FOCUS)) return terminalPanel;
+        return null;
     }
 
     private void scroll(double dy) {
@@ -1006,7 +1254,7 @@ final class GpuWorkspace {
         else if (id.startsWith("tree")) project.scroll(dy);
         else if (id.startsWith("sessions")) sessionsPanel.scrollBy(dy);
         else if (id.startsWith("live")) live.scroll(dy);
-        else if (id.startsWith(TerminalPanel.FOCUS)) terminalPanel.scroll(dy);
+        else if (terminalOf(id) != null) terminalOf(id).scroll(dy);
         else if (id.startsWith("chat")) chat.scroll(dy);
         else if (id.startsWith("conn.")) overlays.scrollConnections(dy);
         else if (id.startsWith("projects.")) overlays.scrollProjects(dy);
@@ -1020,7 +1268,8 @@ final class GpuWorkspace {
     /** A typed character (GLFW's character callback), after the key that produced it went through {@link #key}. */
     private void character(int codepoint) {
         if (swallowChar) { swallowChar = false; return; }
-        if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus) && overlays != null && !overlays.blocking()) { terminalPanel.character(codepoint); dirty = true; return; }
+        TerminalPanel typing = overlays != null && !overlays.blocking() ? focusedTerminal() : null;
+        if (typing != null) { typing.character(codepoint); dirty = true; return; }
         if ("code".equals(ui.focus) && overlays != null && !overlays.blocking()) { if (code.character(codepoint)) dirty = true; return; }
         if (ui.character(codepoint)) dirty = true;
     }
@@ -1041,7 +1290,8 @@ final class GpuWorkspace {
             return;
         }
         // A focused terminal takes every key but its own copy and paste, Alt+F12 and zoom (above).
-        if (terminalOpen && TerminalPanel.FOCUS.equals(ui.focus) && !viewer.isOpen() && terminalPanel.key(key, mods)) return;
+        TerminalPanel keys = viewer.isOpen() ? null : focusedTerminal();
+        if (keys != null && keys.key(key, mods)) return;
         // Text selected in the chat takes Copy and Escape, before the menu bar's Ctrl C reaches the code editor.
         if (chat != null && !viewer.isOpen() && chat.key(key, mods)) { swallowChar = true; return; }
         if (menuBar != null && !viewer.isOpen() && menuBar.key(key, mods)) { swallowChar = true; return; }
@@ -1912,11 +2162,15 @@ final class GpuWorkspace {
             merged.messages.addAll(all.subList(Math.max(0, all.size() - 2000), all.size()));
             if (old != null) {
                 merged.draft.set(old.draft.value());
+                merged.pastes.adopt(old.pastes);
                 merged.typing.addAll(old.typing);
                 merged.unread = old.unread;
                 merged.pending.addAll(old.pending);
             }
-            if (merged.draft.isBlank()) merged.draft.set(group.draft.value());
+            if (merged.draft.isBlank()) {
+                merged.draft.set(group.draft.value());
+                merged.pastes.adopt(group.pastes);
+            }
             for (Attachments.Attachment a : group.pending) if (!merged.pending.contains(a)) merged.pending.add(a);
             merged.typing.addAll(group.typing);
             merged.unread += group.unread;
@@ -1932,7 +2186,8 @@ final class GpuWorkspace {
         }
     }
 
-    private void saveChats() {
+    /** Writes the chats worth keeping (the frame loop and quitting call it; tests flush with it). */
+    void saveChats() {
         chatsDirty = false;
         chatsSavedAt = window == 0 ? 0 : glfwGetTime();
         if (!persist) return;
@@ -2192,7 +2447,7 @@ final class GpuWorkspace {
                 if (ui.pressed != null) {
                     if (ui.pressed.equals("canvas")) canvas.drag();
                     else if (ui.pressed.equals("code")) code.drag();
-                    else if (ui.pressed.equals(TerminalPanel.FOCUS)) terminalPanel.drag();
+                    else if (terminalOf(ui.pressed) != null && ui.pressed.equals(terminalOf(ui.pressed).focus)) terminalOf(ui.pressed).drag();
                     else if (ui.pressed.startsWith("chat")) chat.drag();
                     else if (ui.input(ui.pressed) != null) ui.placeCaret(ui.pressed, true);
                 }
@@ -2646,6 +2901,7 @@ final class GpuWorkspace {
         }
 
         smokeChatDrag(written);
+        smokePaste(written);
 
         // A shared team: QA takes jobs from both Core team and UI team, sitting between them with a link from each.
         chat.back();
@@ -3293,6 +3549,53 @@ final class GpuWorkspace {
                 + " the click cleared it and the chat followed the latest message again)");
     }
 
+    /**
+     * A long paste in the composer: it folds into a chip, typing carries on around it, the chip's card shows what it
+     * holds, and what would be sent is the pasted text again, exactly as it came in.
+     */
+    private void smokePaste(List<String> written) throws IOException {
+        chat.open("bubble:b1");
+        Conversations.Thread thread = conversations.thread("bubble:b1");
+        thread.draft.set("");
+        thread.pastes.clear();
+        StringBuilder pasted = new StringBuilder("private void drawComposer(String key, Conversations.Thread thread, float x, float y, float w, float h) {\n");
+        for (int i = 0; i < 410; i++) pasted.append("\tfloat row").append(i).append(" = y + ").append(i).append(" * LINE;\n");
+        pasted.append("}\n");
+        ui.focus("composer");
+        thread.draft.set("this is the composer — ");
+        thread.draft.paste(pasted.toString());
+        ui.mx = -100;
+        ui.my = -100;
+        smokeFrame(39.2);
+        smokeFrame(39.3);
+        if (!thread.draft.value().equals("this is the composer — [#1 pasted 412 lines]"))
+            throw new IllegalStateException("a long paste didn't fold: “" + thread.draft.value() + "”");
+        written.add(capture("out/gpu-smoke-chat-paste.png"));
+
+        thread.draft.insert("\nwhy does row410 overlap the send button?");
+        smokeFrame(39.4);
+        written.add(capture("out/gpu-smoke-chat-paste-typed.png"));
+
+        // Pointing at the chip says what it holds.
+        Ui.Hit chip = ui.hit("chat.paste.1.0");
+        if (chip == null) throw new IllegalStateException("the folded paste has no chip to point at");
+        ui.mx = chip.x() + chip.w() / 2;
+        ui.my = chip.y() + chip.h() / 2;
+        smokeFrame(39.5);
+        smokeFrame(39.6);
+        written.add(capture("out/gpu-smoke-chat-paste-card.png"));
+
+        String out = thread.pastes.expand(thread.draft.value());
+        if (!out.equals("this is the composer — " + pasted + "\nwhy does row410 overlap the send button?"))
+            throw new IllegalStateException("the message wouldn't carry the paste back verbatim");
+        System.out.println("smoke: composer paste OK (412 lines folded to a chip, " + out.length() + " characters would go out verbatim)");
+        ui.mx = -100;
+        ui.my = -100;
+        thread.draft.set("");
+        thread.pastes.clear();
+        smokeFrame(39.7);
+    }
+
     /** The Project menu (the open project ticked, recent ones, found folders) and Manage projects, on throwaway folders. */
     private void smokeProjects(List<String> written) throws Exception {
         Path root = Files.createTempDirectory("pointbridge-smoke-projects-");
@@ -3360,57 +3663,85 @@ final class GpuWorkspace {
     }
 
     /**
-     * Claude mode: the session list where the canvas is, a session's chat with the CLI's permission card, and the
-     * {@code /} menu of that session's own commands. The team is put back afterwards, so the rest of the smoke run is
-     * unchanged.
+     * A CLI's own surfaces in a chat — the permission card it raises and the {@code /} menu of its commands — and then
+     * Claude mode: the session list beside the terminal each session runs in, a closed session, and the settings that
+     * are left when there is no team.
      */
     private void smokeClaude(List<String> written) throws Exception {
         overlays.closeMenu();
         overlays.closeNow();
         List<Team.Agent> team = agents;
         Execution realExecution = execution;
-        claude.setOn(true);
-        claude.add("Pointbridge", "");
-        claude.add("Renderer notes", System.getProperty("user.home", "/home/you") + "/Projects/renderer");
-        showSessions();
-        String session = agents.getFirst().id();
-        center = Center.TEAM;
-        ui.mx = -100; ui.my = -100;
-        smokeFrame(30.0);
-        smokeFrame(30.1);
-        written.add(capture("out/gpu-smoke-claude-sessions.png"));
 
-        // A session's chat: what it loaded, a slash command it ran, and the tool it now wants to use.
-        execution = new SmokeSession(realExecution, session);
-        chat.open(Conversations.agentKey(session));
-        conversations.post(Conversations.agentKey(session), "system", "Claude Code · claude-opus-5 · 4 skills · 8 commands · MCP: gmail (connected) · memory on.", Conversations.Kind.SYSTEM, 0);
-        conversations.post(Conversations.agentKey(session), "user", "Round the panel corners and check it renders.", Conversations.Kind.TEXT, 0);
-        conversations.post(Conversations.agentKey(session), session, "I'll change the radius in Render2D and run the smoke render.", Conversations.Kind.TEXT, 0);
+        // A native agent's chat: what its CLI loaded, and the tool it now wants to use.
+        String agent = agents.getFirst().id();
+        execution = new SmokeSession(realExecution, agent);
+        chat.open(Conversations.agentKey(agent));
+        conversations.post(Conversations.agentKey(agent), "system", "Claude Code · claude-opus-5 · 4 skills · 8 commands · MCP: gmail (connected) · memory on.", Conversations.Kind.SYSTEM, 0);
+        conversations.post(Conversations.agentKey(agent), "user", "Round the panel corners and check it renders.", Conversations.Kind.TEXT, 0);
+        conversations.post(Conversations.agentKey(agent), agent, "I'll change the radius in Render2D and run the smoke render.", Conversations.Kind.TEXT, 0);
         long now = System.currentTimeMillis();
-        askChanged(new RunnerHost.Ask(41, session, layout.bubbles.getFirst().id, "you", null, null,
+        askChanged(new RunnerHost.Ask(41, agent, layout.bubbles.getFirst().id, "you", null, null,
                 "Run ./run.sh --gpu-smoke?\n\n./run.sh --gpu-smoke", "waiting", now, 0, null, "question", "Bash",
                 List.of(new RunnerHost.Ask.Option(HelpDesk.ALLOW, null), new RunnerHost.Ask.Option(HelpDesk.ALWAYS, null),
                         new RunnerHost.Ask.Option(HelpDesk.DENY, null)), false, null, now + 27 * 60_000, null));
+        ui.mx = -100; ui.my = -100;
         smokeFrame(30.2);
         smokeFrame(30.3);
         written.add(capture("out/gpu-smoke-claude-permission.png"));
 
         asks.clear();
-        conversations.thread(Conversations.agentKey(session)).draft.set("/c");
+        conversations.thread(Conversations.agentKey(agent)).draft.set("/c");
         ui.focus("composer");
         smokeFrame(30.4);
         smokeFrame(30.5);
         written.add(capture("out/gpu-smoke-claude-slash.png"));
-
-        conversations.thread(Conversations.agentKey(session)).draft.set("");
+        conversations.thread(Conversations.agentKey(agent)).draft.set("");
         ui.focus(null);
+        execution = realExecution;
+
+        // Claude mode itself: sessions on the right, the selected session's terminal where the canvas was.
+        claude.setOn(true);
+        claude.add("Pointbridge", "");
+        claude.add("Renderer notes", System.getProperty("user.home", "/home/you") + "/Projects/renderer");
+        showSessions();
+        center = Center.TEAM;
+        // A stand-in shell, so the smoke render never starts a real CLI and never touches the user's terminals.
+        terminals.shellOverride = List.of("/bin/sh");
+        for (ClaudeSessions.Session session : claude.sessions())
+            claude.replace(session.running("printf 'claude (stand-in for the smoke render)\\n'"));
+        smokeFrame(30.0);
+        smokeFrame(30.1);
+        written.add(capture("out/gpu-smoke-claude-sessions.png"));
+
+        // Closing keeps a session: it moves to Closed under the open ones, with Reopen and Delete for good.
+        claude.add("Docs", System.getProperty("user.home", "/home/you") + "/Projects/renderer/docs");
+        showSessions();
+        String docs = claude.sessions().getLast().id();
+        closeSession(docs);
+        smokeFrame(30.12);
+        Ui.Hit closedMenu = ui.hit("sessions.closed." + docs + ".menu");
+        if (closedMenu == null) throw new IllegalStateException("smoke: the closed session has no menu button");
+        closedMenu.click().run();
+        smokeFrame(30.14);
+        smokeFrame(30.16);
+        written.add(capture("out/gpu-smoke-claude-closed.png"));
+        overlays.closeMenu();
+        if (deleteSession(docs) != null || !claude.closed().isEmpty()) throw new IllegalStateException("smoke: the closed session wouldn't delete");
+        showSessions();
+        smokeFrame(30.18);
+
         // Settings in Claude mode: the mode switch itself, and none of the rows that only mean something to a team.
         overlays.settings();
         smokeFrame(30.55);
         smokeFrame(30.56);
         written.add(capture("out/gpu-smoke-claude-settings.png"));
         overlays.closeNow();
-        execution = realExecution;
+        for (ClaudeSessions.Session session : claude.sessions()) {
+            Terminals.Session shell = sessionTerminal(session.id(), false);
+            if (shell != null) terminals.close(shell.id);
+        }
+        terminals.shellOverride = null;
         claude.setOn(false);
         agents = team;
         smokeFrame(30.6);

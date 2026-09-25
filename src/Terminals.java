@@ -1,8 +1,9 @@
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.UnixDomainSocketAddress;
+import java.nio.channels.Channels;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,26 +13,40 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 /**
- * Shell sessions in pseudo-terminals (REMOTE.md, Terminal), shared by the desktop's Terminal panel and the phone. Each
- * session is a {@code pty_host.py} helper running the user's shell, a reader thread feeding its output into a
- * {@link TerminalEmulator}, and a change counter that phone streams wait on. The desktop hears about output through one
- * coalesced post per burst, so an idle terminal never wakes the frame loop.
+ * Shell sessions in pseudo-terminals (REMOTE.md, Terminal; NATIVE.md, Terminals), shared by the desktop's Terminal panel
+ * and the phone. Each session is a detached {@code pty_host.py} helper running the user's shell, a unix socket to it, a
+ * reader thread feeding its output into a {@link TerminalEmulator}, and a change counter that phone streams wait on. The
+ * desktop hears about output through one coalesced post per burst, so an idle terminal never wakes the frame loop.
  *
- * <p>Sessions belong to the Pointbridge instance, not to a project, and hang up when Pointbridge quits.
+ * <p>Nothing here ever closes a shell on its own. A session ends when the user closes it ({@link #close}, the panel's ×
+ * or {@code /v1/terminal/close}) or when the program exits: there is no idle timeout, no eviction when
+ * {@link #MAX_SESSIONS} is reached (a ninth is refused instead), and switching project does nothing to a terminal.
+ * Quitting Pointbridge {@link #detachAll() lets go of the sockets} and leaves the shells running; {@link #adopt()} takes
+ * them back at the next start, replaying their screens, and drops registry entries whose helper has gone.
  */
 final class Terminals {
-    static final int MAX_SESSIONS = 8, SCROLLBACK = 5000, MAX_INPUT = 64_000;
+    // Claude mode gives every session a terminal of its own, so the limit has to leave room for a few besides the dock's.
+    static final int MAX_SESSIONS = 16, SCROLLBACK = 5000, MAX_INPUT = 64_000;
     static final String DESKTOP = "desktop", PHONE = "phone";
-    /** Environment the shell doesn't inherit: GPU offload for Pointbridge's own window, and Pointbridge's own settings (the demo token). */
+    /**
+     * Environment the shell doesn't inherit: GPU offload for Pointbridge's own window, Pointbridge's own settings (the
+     * demo token), and — through {@link CliAgent#CLAUDE_SESSION_MARKERS} — the markers another Claude Code session
+     * leaves behind, which would otherwise turn a session's transcript off and keep it out of {@code claude --resume}.
+     */
     private static final Set<String> DROPPED = Set.of("__NV_PRIME_RENDER_OFFLOAD", "__EGL_VENDOR_LIBRARY_FILENAMES", "__GLX_VENDOR_LIBRARY_NAME",
             "__VK_LAYER_NV_optimus", "_JAVA_AWT_WM_NONREPARENTING", "COLUMNS", "LINES");
+    /** How long a helper has to answer: starting one, and saying hello on its socket. */
+    private static final long START_MILLIS = 20_000, HELLO_MILLIS = 3_000;
 
     private final Path helper;
     private final Consumer<Runnable> post;
     private final List<Session> sessions = new CopyOnWriteArrayList<>();
     private final AtomicBoolean wakePending = new AtomicBoolean();
+    /** Where the registry of running shells lives; tests and the smoke run point it somewhere of their own. */
+    private volatile Path stateDir = defaultStateDir();
     private int nextId = 1;
     /** Whether the desktop draws a terminal now; output only wakes its frame loop then. */
     volatile boolean desktopWatching;
@@ -43,6 +58,18 @@ final class Terminals {
         this.helper = helper;
         this.post = post;
     }
+
+    /** {@code $POINTBRIDGE_TERMINAL_STATE}, else {@code $XDG_STATE_HOME/pointbridge/terminals} or {@code ~/.local/state/pointbridge/terminals}. */
+    static Path defaultStateDir() {
+        String own = System.getenv("POINTBRIDGE_TERMINAL_STATE");
+        if (own != null && !own.isBlank()) return Path.of(own);
+        return ScreenShare.stateDir().resolve("terminals");
+    }
+
+    Path stateDir() { return stateDir; }
+
+    /** Points the registry somewhere else (tests and the smoke run keep out of the user's shells). */
+    void stateDir(Path dir) { stateDir = dir; }
 
     List<Session> sessions() { return sessions; }
 
@@ -60,7 +87,8 @@ final class Terminals {
 
     /**
      * Starts a session {@code cols}×{@code rows} in {@code cwd}: the login shell, or {@code command} run by it. The size
-     * belongs to {@code owner}. Throws IOException when the helper can't start (no python3).
+     * belongs to {@code owner}. The helper detaches, so the shell outlives Pointbridge. Throws IOException when it can't
+     * start (no python3, no socket).
      */
     synchronized Session open(String owner, int cols, int rows, Path cwd, String command) throws IOException {
         String refused = refusal();
@@ -81,17 +109,34 @@ final class Terminals {
             program = List.of(shell, "-l");
             name = Path.of(shell).getFileName().toString();
         }
-        List<String> cmd = new ArrayList<>(List.of("python3", helper.toString(), Integer.toString(cols), Integer.toString(rows), cwd.toString(), "--"));
+        Files.createDirectories(stateDir);
+        String id = freshId();
+        Path socket = socketOf(id), registry = registryOf(id);
+        List<String> cmd = new ArrayList<>(List.of("python3", helper.toString(), "--socket", socket.toString(),
+                "--registry", registry.toString(), Integer.toString(cols), Integer.toString(rows), cwd.toString(), "--"));
         cmd.addAll(program);
         ProcessBuilder builder = new ProcessBuilder(cmd).directory(cwd.toFile());
         Map<String, String> env = builder.environment();
-        env.keySet().removeIf(k -> k.startsWith("POINTBRIDGE_") || DROPPED.contains(k));
+        env.keySet().removeIf(k -> k.startsWith("POINTBRIDGE_") || DROPPED.contains(k) || CliAgent.CLAUDE_SESSION_MARKERS.contains(k));
         env.put("TERM", "xterm-256color");
         env.put("COLORTERM", "truecolor");
         env.put("TERM_PROGRAM", "Pointbridge");
         env.put("POINTBRIDGE_TERMINAL", "1");
-        Process process = builder.start();
-        Session s = new Session("t" + nextId++, cwd, name, process, cols, rows, owner);
+        // Kept out of the sweep above: where a detached helper writes its own errors, when the user asked for a log.
+        String log = System.getenv("POINTBRIDGE_TERMINAL_LOG");
+        if (log != null && !log.isBlank()) env.put("POINTBRIDGE_TERMINAL_LOG", log);
+        String trouble = await(builder.start());
+        if (trouble != null) {
+            forget(registry, socket);
+            throw new IOException(trouble);
+        }
+        Session s;
+        try {
+            s = attach(id, socket, registry, owner, name);
+        } catch (IOException e) {
+            forget(registry, socket);
+            throw new IOException("Pointbridge couldn't reach the new terminal: " + e.getMessage());
+        }
         sessions.add(s);
         s.start();
         wakeDesktop();
@@ -99,9 +144,63 @@ final class Terminals {
     }
 
     /**
+     * Takes back the shells an earlier Pointbridge left running: every registry entry whose helper still answers comes
+     * back as a session with its screen replayed, and entries whose helper has gone are dropped. Returns how many came
+     * back. Safe to call once at startup; a second Pointbridge attaching to the same shell takes them over.
+     */
+    synchronized int adopt() {
+        Path dir = stateDir;
+        if (dir == null || !Files.isDirectory(dir)) return 0;
+        List<Path> entries = new ArrayList<>();
+        try (Stream<Path> files = Files.list(dir)) {
+            files.filter(p -> p.getFileName().toString().endsWith(".json")).forEach(entries::add);
+        } catch (IOException | RuntimeException e) {
+            return 0;
+        }
+        entries.sort(Comparator.comparing(p -> p.getFileName().toString()));
+        int back = 0;
+        for (Path entry : entries) {
+            String file = entry.getFileName().toString();
+            String id = file.substring(0, file.length() - ".json".length());
+            if (id.isBlank() || get(id) != null) continue;
+            Path socket = dir.resolve(id + ".sock");
+            try {
+                Map<String, Object> said = Json.object(Files.readString(entry));
+                String where = said == null ? null : Json.str(said, "socket");
+                if (where != null && !where.isBlank()) socket = Path.of(where);
+            } catch (IOException | RuntimeException ignored) {
+                // a half-written entry still has its socket beside it
+            }
+            if (!Files.exists(socket)) {
+                forget(entry, socket);
+                continue;
+            }
+            if (sessions.size() >= MAX_SESSIONS) continue; // leave it running; the user can close one and restart
+            Session s;
+            try {
+                s = attach(id, socket, entry, DESKTOP, null);
+            } catch (IOException e) {
+                forget(entry, socket);
+                continue;
+            }
+            sessions.add(s);
+            s.start();
+            back++;
+        }
+        if (back > 0) wakeDesktop();
+        return back;
+    }
+
+    /**
      * The user's login shell: the password database's, since Pointbridge may have been started from somewhere with a
      * different {@code $SHELL}; then {@code $SHELL}; then bash.
      */
+    /** The shell a session falls back to when its command ends; tests' {@link #shellOverride} stands in for the user's. */
+    String interactiveShell() {
+        List<String> override = shellOverride;
+        return override != null && !override.isEmpty() ? override.getFirst() : loginShell();
+    }
+
     static String loginShell() {
         String user = System.getProperty("user.name");
         try {
@@ -118,7 +217,7 @@ final class Terminals {
         return Files.isExecutable(Path.of("/bin/bash")) ? "/bin/bash" : "/bin/sh";
     }
 
-    /** Hangs up and removes a session. */
+    /** The user closed a terminal: it goes, and its shell is hung up (SIGHUP, then SIGKILL). */
     boolean close(String id) {
         Session s = get(id);
         if (s == null) return false;
@@ -128,12 +227,27 @@ final class Terminals {
         return true;
     }
 
-    /** Pointbridge quits: every shell gets SIGHUP (the helpers see their stdin close). */
+    /** Hangs up every shell and waits for them; only an explicit "close all" and the tests do this. */
     void closeAll() {
-        for (Session s : sessions) s.hangUp();
-        for (Session s : sessions) {
-            try { s.process.waitFor(3, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+        List<Session> all = new ArrayList<>(sessions);
+        sessions.clear();
+        for (Session s : all) s.hangUp();
+        long until = System.currentTimeMillis() + 8_000;
+        for (Session s : all) {
+            while (s.running() && System.currentTimeMillis() < until) {
+                try { Thread.sleep(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            }
         }
+        for (Session s : all) s.closeChannel();
+        wakeDesktop();
+    }
+
+    /**
+     * Pointbridge is quitting: it lets go of every socket and leaves the shells running. The helpers keep the programs
+     * alive, buffer their output, and wait for {@link #adopt()} to connect again.
+     */
+    void detachAll() {
+        for (Session s : sessions) s.detach();
         sessions.clear();
     }
 
@@ -142,76 +256,186 @@ final class Terminals {
         if (desktopWatching && wakePending.compareAndSet(false, true)) post.accept(() -> wakePending.set(false));
     }
 
+    // ── Talking to a helper ───────────────────────────────────────────────
+
+    private Path socketOf(String id) { return stateDir.resolve(id + ".sock"); }
+
+    private Path registryOf(String id) { return stateDir.resolve(id + ".json"); }
+
+    /** An id no running session and no registry entry uses; it also names the socket, so it stays filename-safe. */
+    private String freshId() {
+        while (true) {
+            String id = "t" + Long.toString(System.currentTimeMillis(), 36) + Integer.toString(nextId++, 36);
+            if (get(id) == null && !Files.exists(socketOf(id)) && !Files.exists(registryOf(id))) return id;
+        }
+    }
+
+    /** Waits for the helper's launcher, which exits as soon as the terminal is up; null when it did, else what went wrong. */
+    private static String await(Process process) {
+        byte[] complaint = new byte[0];
+        try {
+            complaint = process.getErrorStream().readAllBytes(); // the detached helper drops stderr, so this ends
+        } catch (IOException ignored) {
+            // nothing to say
+        }
+        try {
+            if (!process.waitFor(START_MILLIS, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                return "Pointbridge's terminal helper didn't start.";
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Interrupted while starting the terminal.";
+        }
+        if (process.exitValue() == 0) return null;
+        String text = new String(complaint, StandardCharsets.UTF_8).strip();
+        if (text.isBlank()) return "Pointbridge's terminal helper failed to start (is python3 installed?).";
+        return text.lines().reduce((first, last) -> last).orElse(text).strip();
+    }
+
+    /** Connects to a helper and reads its hello; {@code preferredName} keeps a session's nicer name over the program's. */
+    private Session attach(String id, Path socket, Path registry, String owner, String preferredName) throws IOException {
+        SocketChannel channel = SocketChannel.open(UnixDomainSocketAddress.of(socket));
+        InputStream in = Channels.newInputStream(channel);
+        Frame hello;
+        AtomicBoolean spoke = new AtomicBoolean();
+        Thread guard = Thread.ofVirtual().name("pointbridge-terminal-hello-" + id).start(() -> {
+            try { Thread.sleep(HELLO_MILLIS); } catch (InterruptedException e) { return; }
+            if (!spoke.get()) try { channel.close(); } catch (IOException ignored) { }
+        });
+        try {
+            hello = readFrame(in);
+        } catch (IOException e) {
+            try { channel.close(); } catch (IOException ignored) { }
+            throw e;
+        } finally {
+            spoke.set(true);
+            guard.interrupt();
+        }
+        if (hello == null || hello.kind != 'i') {
+            try { channel.close(); } catch (IOException ignored) { }
+            throw new IOException("the terminal helper didn't say hello");
+        }
+        Map<String, Object> said = Json.object(new String(hello.payload, StandardCharsets.UTF_8));
+        if (said == null) {
+            try { channel.close(); } catch (IOException ignored) { }
+            throw new IOException("the terminal helper said something unreadable");
+        }
+        String cwd = Json.strOr(said, ".", "cwd");
+        String name = preferredName != null ? preferredName : Json.strOr(said, "shell", "name");
+        int cols = TerminalEmulator.clampCols((int) number(said, "cols", 80)), rows = TerminalEmulator.clampRows((int) number(said, "rows", 24));
+        return new Session(id, Path.of(cwd), name, channel, in, cols, rows, owner,
+                (long) number(said, "created", System.currentTimeMillis()), (long) number(said, "shell", -1), socket, registry);
+    }
+
+    private static double number(Map<String, Object> said, String key, double fallback) {
+        Double value = Json.num(said, key);
+        return value == null ? fallback : value;
+    }
+
+    /** Drops a registry entry and its socket: the helper behind them has gone. */
+    private static void forget(Path registry, Path socket) {
+        for (Path p : new Path[]{registry, socket}) {
+            if (p == null) continue;
+            try { Files.deleteIfExists(p); } catch (IOException | RuntimeException ignored) { }
+        }
+    }
+
+    private record Frame(char kind, byte[] payload) { }
+
+    /** One helper frame, or null at the end of the socket. */
+    private static Frame readFrame(InputStream in) throws IOException {
+        byte[] head = new byte[5];
+        if (!readFully(in, head)) return null;
+        int length = ((head[1] & 0xff) << 24) | ((head[2] & 0xff) << 16) | ((head[3] & 0xff) << 8) | (head[4] & 0xff);
+        if (length < 0 || length > 64 << 20) throw new IOException("a terminal frame made no sense");
+        byte[] payload = new byte[length];
+        if (!readFully(in, payload)) return null;
+        return new Frame((char) (head[0] & 0xff), payload);
+    }
+
+    private static boolean readFully(InputStream in, byte[] into) throws IOException {
+        int done = 0;
+        while (done < into.length) {
+            int n = in.read(into, done, into.length - done);
+            if (n < 0) return false;
+            done += n;
+        }
+        return true;
+    }
+
     // ── A session ─────────────────────────────────────────────────────────
 
     final class Session {
         final String id, name;
         final Path startDir;
-        final long created = System.currentTimeMillis();
+        final long created;
         /** Guarded by itself: the reader feeds it, the panel and the phone streams read it. */
         final TerminalEmulator emu;
-        private final Process process;
+        /** Where its helper lives, so a restart can find it again. */
+        final Path socketPath, registryPath;
+        private final SocketChannel channel;
+        private final InputStream in;
         private final OutputStream control;
         private final Object signal = new Object();
         private long changes;
-        private volatile boolean running = true, hungUp;
+        private volatile boolean running = true, hungUp, detached;
         private volatile Integer exit;
         private volatile String owner;
         private final Map<String, int[]> wanted = new ConcurrentHashMap<>();
-        private long shellPid = -1;
+        private final long shellPid;
         private Thread reader;
 
-        private Session(String id, Path startDir, String name, Process process, int cols, int rows, String owner) {
+        private Session(String id, Path startDir, String name, SocketChannel channel, InputStream in, int cols, int rows,
+                        String owner, long created, long shellPid, Path socketPath, Path registryPath) {
             this.id = id;
             this.startDir = startDir;
             this.name = name;
-            this.process = process;
-            this.control = process.getOutputStream();
+            this.channel = channel;
+            this.in = in;
+            this.control = Channels.newOutputStream(channel);
             this.owner = owner;
+            this.created = created;
+            this.shellPid = shellPid;
+            this.socketPath = socketPath;
+            this.registryPath = registryPath;
             wanted.put(owner, new int[]{cols, rows});
             emu = new TerminalEmulator(cols, rows, SCROLLBACK, this::write);
         }
 
         private void start() {
             reader = Thread.ofPlatform().daemon().name("pointbridge-terminal-" + id).start(this::read);
-            Thread.ofVirtual().name("pointbridge-terminal-exit-" + id).start(this::watchExit);
         }
 
+        /** The helper's frames: output into the emulator, and the program's status when it has gone. */
         private void read() {
-            byte[] buffer = new byte[65536];
-            try (InputStream in = process.getInputStream()) {
-                int n;
-                while ((n = in.read(buffer)) > 0) {
-                    synchronized (emu) { emu.feed(buffer, 0, n); }
-                    changed();
+            try {
+                for (Frame f; (f = readFrame(in)) != null; ) {
+                    switch (f.kind) {
+                        case 'o' -> {
+                            synchronized (emu) { emu.feed(f.payload, 0, f.payload.length); }
+                            changed();
+                        }
+                        case 'x' -> status(new String(f.payload, StandardCharsets.UTF_8));
+                        default -> { } // the hello only comes first, and attach() has read it
+                    }
                 }
             } catch (IOException ignored) {
-                // the helper went away
+                // the socket went away
             }
+            if (!detached && running) {
+                running = false; // the helper died without a word; the shell went with it
+                changed();
+            }
+            if (!detached) closeChannel();
         }
 
-        private void watchExit() {
-            String last = null;
-            try (BufferedReader err = new BufferedReader(new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
-                for (String line; (line = err.readLine()) != null; ) if (line.startsWith("exit:") || line.startsWith("signal:")) last = line;
-            } catch (IOException ignored) {
-                // closed
+        /** "exit:N" or "signal:N" from the helper: the program has gone. */
+        private void status(String line) {
+            if (line.startsWith("exit:")) {
+                try { exit = Integer.valueOf(line.substring(5).strip()); } catch (NumberFormatException ignored) { }
             }
-            try {
-                process.waitFor();
-                if (reader != null) reader.join(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            Integer code = null;
-            if (last != null && last.startsWith("exit:")) {
-                try { code = Integer.parseInt(last.substring(5).strip()); } catch (NumberFormatException ignored) { }
-            } else if (last == null && process.exitValue() != 0) {
-                code = process.exitValue(); // the helper itself failed (usage, python error)
-            }
-            exit = code;
             running = false;
-            try { control.close(); } catch (IOException ignored) { }
             changed();
         }
 
@@ -269,13 +493,10 @@ final class Terminals {
             String reported;
             synchronized (emu) { reported = emu.cwd(); }
             if (reported != null && !reported.isBlank()) return reported;
-            if (running) {
+            if (running && shellPid > 0) {
                 try {
-                    if (shellPid < 0) shellPid = process.toHandle().children().findFirst().map(ProcessHandle::pid).orElse(-1L);
-                    if (shellPid > 0) {
-                        Path link = Path.of("/proc", Long.toString(shellPid), "cwd");
-                        if (Files.exists(link)) return link.toRealPath().toString();
-                    }
+                    Path link = Path.of("/proc", Long.toString(shellPid), "cwd");
+                    if (Files.exists(link)) return link.toRealPath().toString();
                 } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
                     // not Linux, or the shell just exited
                 }
@@ -354,27 +575,52 @@ final class Terminals {
         void signal(int number) { frame('k', new byte[]{(byte) number}); }
 
         private void frame(char kind, byte[] payload) {
-            if (!running || hungUp) return;
-            byte[] header = {(byte) kind, (byte) (payload.length >>> 24), (byte) (payload.length >>> 16), (byte) (payload.length >>> 8), (byte) payload.length};
+            if (!running || hungUp || detached) return;
+            byte[] message = new byte[5 + payload.length];
+            message[0] = (byte) kind;
+            message[1] = (byte) (payload.length >>> 24);
+            message[2] = (byte) (payload.length >>> 16);
+            message[3] = (byte) (payload.length >>> 8);
+            message[4] = (byte) payload.length;
+            System.arraycopy(payload, 0, message, 5, payload.length);
             synchronized (control) {
                 try {
-                    control.write(header);
-                    control.write(payload);
+                    control.write(message);
                     control.flush();
                 } catch (IOException ignored) {
-                    // the helper exited; the exit watcher reports it
+                    // the helper exited; the reader reports it
                 }
             }
         }
 
-        /** Closes the helper's stdin: SIGHUP to the shell, SIGKILL two seconds later if it's still there. */
+        /** The user closed this terminal: SIGHUP to the shell, SIGKILL two seconds later if it ignores it. */
         void hangUp() {
             if (hungUp) return;
+            frame('q', new byte[0]);
             hungUp = true;
-            synchronized (control) {
-                try { control.close(); } catch (IOException ignored) { }
-            }
             changed();
+            Thread.ofVirtual().name("pointbridge-terminal-hangup-" + id).start(() -> {
+                long until = System.currentTimeMillis() + 10_000;
+                while (running && System.currentTimeMillis() < until) {
+                    try { Thread.sleep(25); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                }
+                if (running) { // the helper never answered: nothing more we can do from here
+                    running = false;
+                    changed();
+                }
+                closeChannel();
+            });
+        }
+
+        /** Pointbridge is quitting: let go of the socket and leave the shell running for the next start. */
+        void detach() {
+            if (detached) return;
+            detached = true;
+            closeChannel();
+        }
+
+        private void closeChannel() {
+            try { channel.close(); } catch (IOException ignored) { }
         }
     }
 

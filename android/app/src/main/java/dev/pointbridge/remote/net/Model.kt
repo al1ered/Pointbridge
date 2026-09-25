@@ -313,6 +313,10 @@ data class ClaudeSession(
     val id: String, val name: String, val dir: String, val folder: String,
     val model: String, val effort: String, val args: String, val createdAt: Long,
     val status: String?, val doing: String?,
+    /** What the session runs, as written: `claude --dangerously-skip-permissions` unless the user changed it. */
+    val command: String = "",
+    /** The PC terminal it runs in, once it has been started, and whether that terminal is still alive. */
+    val terminal: String? = null, val running: Boolean = false,
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking"
     val chatKey: String get() = "agent:$id"
@@ -660,6 +664,7 @@ object Parse {
     fun session(o: JSONObject) = ClaudeSession(
         o.s("id"), o.s("name"), o.s("dir"), o.s("folder"), o.s("model"), o.s("effort"), o.s("args"),
         o.optLong("createdAt"), o.str("status"), o.str("doing"),
+        o.s("command"), o.str("terminal")?.takeIf { it.isNotBlank() }, o.optBoolean("running"),
     )
 
     fun folders(o: JSONObject) = FolderList(

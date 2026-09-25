@@ -237,9 +237,11 @@ class TerminalSessionTests {
         encoding();
         java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("pointbridge-terminal-");
         Terminals terminals = new Terminals(Assets.path("terminal", "pty_host.py"), Runnable::run);
+        terminals.stateDir(dir.resolve("state")); // never the user's own registry of running shells
         terminals.shellOverride = SHELL;
         try {
             sessions(terminals, dir);
+            restart(dir);
         } finally {
             terminals.closeAll();
             Attachments.deleteTree(dir);
@@ -263,6 +265,16 @@ class TerminalSessionTests {
             seen = s.awaitChange(seen, 200);
         }
         throw new AssertionError(what + ": no \"" + text + "\" on the screen:\n" + screen(s));
+    }
+
+    /** Waits until the shell has asked for bracketed paste (its prompt does, just after what it last printed). */
+    static void awaitBracketed(Terminals.Session s) throws InterruptedException {
+        long until = System.currentTimeMillis() + 5000, seen = -1;
+        while (System.currentTimeMillis() < until) {
+            synchronized (s.emu) { if (s.emu.bracketedPaste()) return; }
+            seen = s.awaitChange(seen, 100);
+        }
+        throw new AssertionError("the shell never asked for bracketed paste");
     }
 
     static void awaitExit(Terminals.Session s, String what) throws InterruptedException {
@@ -330,7 +342,9 @@ class TerminalSessionTests {
         s.type(Terminals.DESKTOP, "echo AFTER-$((6*7))\r");
         await(s, "AFTER-42", "the shell took input after Ctrl+C");
         check(!screen(s).contains("NOT-1INTERRUPTED"), "Ctrl+C stopped the job");
-        // Bash asks for bracketed paste: the pasted line waits for Enter instead of running.
+        // Bash asks for bracketed paste: the pasted line waits for Enter instead of running. Its prompt turns the mode on,
+        // which can land just after the line the await above matched, so wait for the mode rather than race it.
+        awaitBracketed(s);
         s.paste(Terminals.DESKTOP, "echo PASTED-$((1+1))\n");
         await(s, "$ echo PASTED-$((1+1))", "the paste arrived");
         check(!screen(s).contains("PASTED-2"), "a bracketed paste doesn't run by itself");
@@ -366,6 +380,63 @@ class TerminalSessionTests {
         try { terminals.open(Terminals.DESKTOP, 80, 24, dir, null); } catch (java.io.IOException e) { refused = true; }
         check(refused, "the ninth is refused");
         for (Terminals.Session m : new ArrayList<>(terminals.sessions())) terminals.close(m.id);
+    }
+
+    /**
+     * A shell outlives Pointbridge: the helper is detached, the registry keeps it, and the next start takes it back with
+     * its screen. Nothing here closes a session but an explicit close.
+     */
+    static void restart(java.nio.file.Path parent) throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createDirectories(parent.resolve("restart"));
+        java.nio.file.Path state = dir.resolve("state");
+        Terminals before = new Terminals(Assets.path("terminal", "pty_host.py"), Runnable::run);
+        before.stateDir(state);
+        before.shellOverride = SHELL;
+        Terminals after = new Terminals(Assets.path("terminal", "pty_host.py"), Runnable::run);
+        after.stateDir(state);
+        after.shellOverride = SHELL;
+        try {
+            Terminals.Session s = before.open(Terminals.DESKTOP, 80, 24, dir, null);
+            s.type(Terminals.DESKTOP, "echo BEFORE-RESTART-$((6*7))\r");
+            await(s, "BEFORE-RESTART-42", "the shell ran before the restart");
+            check(java.nio.file.Files.exists(state.resolve(s.id + ".json")) && java.nio.file.Files.exists(state.resolve(s.id + ".sock")),
+                    "the session is in the registry: " + java.nio.file.Files.list(state).toList());
+
+            // Nothing closes a terminal on its own: no idle timeout, no eviction.
+            Thread.sleep(1200);
+            check(s.running() && before.get(s.id) != null && !s.closed(), "an idle terminal is left alone");
+
+            before.detachAll(); // Pointbridge quits
+            check(before.sessions().isEmpty(), "quitting lets go of every session");
+            Thread.sleep(300);
+            check(s.running() && !s.closed(), "without hanging up the shell");
+            check(java.nio.file.Files.exists(state.resolve(s.id + ".json")), "and leaves the registry entry for the next start");
+
+            // An entry whose helper has gone is dropped instead of shown.
+            java.nio.file.Files.writeString(state.resolve("t-gone.json"),
+                    "{\"id\":\"t-gone\",\"socket\":\"" + state.resolve("t-gone.sock") + "\"}");
+
+            check(after.adopt() == 1, "the next start takes the shell back: " + after.sessions());
+            Terminals.Session back = after.get(s.id);
+            check(back != null && back.running(), "as a running session");
+            check(!java.nio.file.Files.exists(state.resolve("t-gone.json")), "and drops the entry whose helper has gone");
+            await(back, "BEFORE-RESTART-42", "the replay redraws what was on the screen"); // the replay arrives on the reader thread
+            back.type(Terminals.DESKTOP, "echo AFTER-RESTART-$((6*8))\r");
+            await(back, "AFTER-RESTART-48", "and typing still reaches the shell");
+            check(after.adopt() == 0, "adopting again doesn't double it");
+
+            // Only an explicit close ends it, and then the registry is cleaned up.
+            check(after.close(back.id), "the user closes it");
+            awaitExit(back, "closing hangs the shell up");
+            long until = System.currentTimeMillis() + 3000;
+            while (java.nio.file.Files.exists(state.resolve(s.id + ".json")) && System.currentTimeMillis() < until) Thread.sleep(50);
+            check(!java.nio.file.Files.exists(state.resolve(s.id + ".json")) && !java.nio.file.Files.exists(state.resolve(s.id + ".sock")),
+                    "and its registry entry and socket go with it");
+            check(after.adopt() == 0, "so the next start finds nothing");
+        } finally {
+            before.closeAll();
+            after.closeAll();
+        }
     }
 
     // ── HTTP ──────────────────────────────────────────────────────────────

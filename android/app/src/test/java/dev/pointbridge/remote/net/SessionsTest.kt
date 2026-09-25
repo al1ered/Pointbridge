@@ -96,10 +96,10 @@ class SessionsTest {
     }
 
     @Test
-    fun ordersWorkingSessionsFirst() {
-        val idle = { id: String, at: Long -> ClaudeSession(id, id, "", "/p", "", "", "", at, null, null) }
-        val busy = ClaudeSession("b", "b", "", "/p", "", "", "", 1, "Working", null)
-        val order = Sessions.ordered(listOf(idle("old", 1), idle("new", 9), busy))
+    fun ordersRunningSessionsFirst() {
+        val stopped = { id: String, at: Long -> ClaudeSession(id, id, "", "/p", "", "", "", at, null, null) }
+        val running = ClaudeSession("b", "b", "", "/p", "", "", "", 1, null, null, terminal = "3", running = true)
+        val order = Sessions.ordered(listOf(stopped("old", 1), stopped("new", 9), running))
         assertEquals(listOf("b", "new", "old"), order.map { it.id })
     }
 
@@ -189,17 +189,18 @@ class SessionsTest {
         assertEquals(Sessions.CLI_DEFAULT, Sessions.modelLabel(follows.model))
         assertEquals("opus", Sessions.modelLabel(" opus "))
         assertEquals("~/pointbridge", Sessions.folderLabel(follows, "/home/me"))
-        assertEquals("CLI default   follows the project", Sessions.detail(follows))
-        assertEquals("~/pointbridge   CLI default   follows the project", Sessions.subtitle(follows, "/home/me"))
+        // A session with no command of its own runs Claude Code itself; the row says so rather than naming a model.
+        assertEquals("${Sessions.DEFAULT_COMMAND}   follows the project", Sessions.detail(follows))
+        assertEquals("~/pointbridge   ${Sessions.DEFAULT_COMMAND}   follows the project", Sessions.subtitle(follows, "/home/me"))
         val deep = follows.copy(dir = "/home/me/Projects/pointbridge/pointbridge/android", folder = "/home/me/Projects/pointbridge/pointbridge/android")
         assertEquals("~/…/pointbridge/android", Sessions.folderLabel(deep, "/home/me"))
-        assertEquals("CLI default", Sessions.detail(deep))
-        val picked = ClaudeSession("s2", "Docs", "/home/me/notes", "/home/me/notes", "opus", "", "", 1, "Working", "Reading")
+        assertEquals(Sessions.DEFAULT_COMMAND, Sessions.detail(deep))
+        val picked = ClaudeSession("s2", "Docs", "/home/me/notes", "/home/me/notes", "opus", "", "", 1, null, null,
+            command = "claude --resume 3f9c", terminal = "4", running = true)
         assertEquals("~/notes", Sessions.folderLabel(picked, "/home/me"))
-        assertEquals("opus", Sessions.detail(picked))
-        assertEquals("~/notes   opus", Sessions.subtitle(picked, "/home/me"))
-        assertEquals("Reading", Sessions.busyLine(picked))
-        assertEquals("Working", Sessions.busyLine(picked.copy(doing = " ")))
-        assertEquals("Working", Sessions.busyLine(picked.copy(status = null, doing = null)))
+        assertEquals("claude --resume 3f9c", Sessions.detail(picked))
+        assertEquals("~/notes   claude --resume 3f9c", Sessions.subtitle(picked, "/home/me"))
+        assertEquals("running", Sessions.stateLine(picked))
+        assertEquals("not running", Sessions.stateLine(picked.copy(running = false)))
     }
 }

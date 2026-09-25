@@ -681,6 +681,18 @@ class Remote(private val context: Context) {
         Parse.attachment(result.data ?: throw java.io.IOException("The PC didn't answer with the file"))
     }
 
+    /** Uploads a pasted chunk of text as a file beside the message. */
+    suspend fun uploadText(text: String, name: String, progress: (Long, Long) -> Unit): Attachment = withContext(Dispatchers.IO) {
+        val bytes = text.toByteArray()
+        if (bytes.size > MAX_UPLOAD) throw java.io.IOException("That paste is over the PC's 64 MB limit.")
+        val json = java.io.ByteArrayInputStream(bytes).use {
+            requireHttp().upload("/v1/attachments", it, bytes.size.toLong(), "text/plain; charset=utf-8", name) { sent -> progress(sent, bytes.size.toLong()) }
+        }
+        val result = Parse.result(json)
+        if (!result.ok) throw java.io.IOException(result.error ?: "The PC didn't take the paste")
+        Parse.attachment(result.data ?: throw java.io.IOException("The PC didn't answer with the file"))
+    }
+
     /** An attachment's JPEG thumbnail, its longer side at most [size] pixels. */
     suspend fun thumbnail(id: String, size: Int): ByteArray = withContext(Dispatchers.IO) {
         requireHttp().bytes("/v1/attachment/thumb?id=" + Http.q(id) + "&size=" + size)

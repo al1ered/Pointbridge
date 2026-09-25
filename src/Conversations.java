@@ -32,8 +32,18 @@ final class Conversations {
     static final class Thread {
         final String key;
         final List<Message> messages = new ArrayList<>();
-        /** Unsent composer text for this thread. */
-        final TextInput draft = new TextInput("", 20000, true);
+        /** Long pastes folded to a placeholder in the draft; the text goes back in when the message is sent. */
+        final Pastes pastes = new Pastes();
+        /**
+         * Unsent composer text for this thread. Room for a large message: a folded paste only costs its placeholder
+         * here, but one unfolded by hand, or a long one typed out, has to fit.
+         */
+        final TextInput draft = new TextInput("", 200_000, true);
+
+        {
+            draft.atoms = value -> pastes.spans(value);
+            draft.onPaste = clipboard -> pastes.take(clipboard);
+        }
         /** Files waiting in the composer to go with the next message. */
         final List<Attachments.Attachment> pending = new ArrayList<>();
         /** Agents currently writing in this thread (for typing indicators). */
@@ -53,7 +63,14 @@ final class Conversations {
     final List<String> open = new ArrayList<>();
     String active;
 
-    Thread thread(String key) { return threads.computeIfAbsent(key, Thread::new); }
+    /** Where a paste too large to travel inside a message is stored instead; set by the workspace. */
+    Pastes.Filer filer;
+
+    Thread thread(String key) {
+        Thread thread = threads.computeIfAbsent(key, Thread::new);
+        thread.pastes.filer = filer;
+        return thread;
+    }
 
     /** Forgets every thread and tab (before another project's chats load). */
     void clear() {
@@ -88,6 +105,12 @@ final class Conversations {
         int index = open.indexOf(key);
         open.remove(key);
         if (key.equals(active)) active = open.isEmpty() ? null : open.get(Math.max(0, Math.min(open.size() - 1, index)));
+    }
+
+    /** Drops one thread and its tab for good (a session deleted for good); its file goes at the next save. */
+    void forget(String key) {
+        close(key);
+        threads.remove(key);
     }
 
     /** Drops threads and tabs whose agent or bubble no longer exists. */

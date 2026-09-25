@@ -370,7 +370,10 @@ final class MenuBar {
             case "complete", "duplicate", "delete-lines", "move-up", "move-down" -> !file ? noFile : readOnly;
             case "comment" -> !file ? noFile : readOnly != null ? readOnly : code.canComment() ? null : "This kind of file has no line comments";
             case "undo", "redo" -> {
-                if (field || !codeShown) yield "Undo and redo work in the code editor";
+                // Text fields undo too now (a folded paste comes back in one press), so a focused one answers for itself.
+                TextInput typed = field ? app.ui.input(app.ui.focus) : null;
+                if (typed != null) yield (id.equals("undo") ? typed.canUndo() : typed.canRedo()) ? null : id.equals("undo") ? "Nothing to undo" : "Nothing to redo";
+                if (!codeShown) yield "Undo and redo work in the code editor";
                 yield readOnly != null ? readOnly : (id.equals("undo") ? code.canUndo() : code.canRedo()) ? null : id.equals("undo") ? "Nothing to undo" : "Nothing to redo";
             }
             case "cut", "paste" -> field || app.center == GpuWorkspace.Center.TEAM ? null : !codeShown ? noFile : readOnly;
@@ -522,8 +525,17 @@ final class MenuBar {
         if (app.busy) pending.add("a team run working");
         if (app.builds.busy()) pending.add("a build running");
         Runnable quit = () -> glfwSetWindowShouldClose(app.window, true);
-        if (pending.isEmpty()) { quit.run(); return; }
+        int shells = app.terminals.sessions().size();
+        // Terminals are never ended by quitting, so they aren't a reason to stop: they're a reassurance to say out loud.
+        String kept = shells == 0 ? "" : (shells == 1 ? "Your terminal keeps running" : "Your " + shells + " terminals keep running")
+                + " — they come back when you start Pointbridge again.";
+        if (pending.isEmpty()) {
+            if (shells == 0) { quit.run(); return; }
+            app.overlays.confirm("Quit Pointbridge?", kept, "Quit", quit);
+            return;
+        }
         String list = pending.size() == 1 ? pending.getFirst() : String.join(", ", pending.subList(0, pending.size() - 1)) + " and " + pending.getLast();
-        app.overlays.confirm("Quit Pointbridge?", "There are " + list + ". Quitting stops them and drops what isn't saved.", "Quit", quit);
+        app.overlays.confirm("Quit Pointbridge?", "There are " + list + ". Quitting stops them and drops what isn't saved."
+                + (kept.isEmpty() ? "" : " " + kept), "Quit", quit);
     }
 }

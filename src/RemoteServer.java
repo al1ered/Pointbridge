@@ -25,6 +25,8 @@ final class RemoteServer {
     static final int PROTOCOL = 1, DEFAULT_PORT = 47821;
     private static final long TICK_NANOS = 250_000_000L;
     private static final int UI_TIMEOUT_MS = 5000, MAX_BODY = 256_000, QUEUE = 2048;
+    /** A chat message can carry a pasted chunk of reference code, so it is allowed far more than an ordinary field. */
+    static final int MESSAGE_CHARS = 1_000_000;
     private static final int CHAT_LIMIT = 200, CHAT_MAX = 500, ACTIVITY_LIMIT = 300, OUTPUT_LIMIT = 400, OUTPUT_LINE = 2000, PROCESS_STEPS_PER_EVENT = 40;
     private static final int FILE_LINES = 20_000, FILE_BYTES = 2_000_000, BINARY_PROBE = 8192, RAW_MAX = 8_000_000, DIFF_MAX = 400_000;
     /** Files larger than this get no {@code hash} in /v1/file (they can't be saved from the phone anyway). */
@@ -54,7 +56,7 @@ final class RemoteServer {
      * What this desktop understands beyond 0.9.9, for phones that talk to both. Only what is actually implemented belongs
      * here: a phone gates its new screens on these.
      */
-    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode");
+    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode", "claudeTerminals");
 
     private static final class Refused extends RuntimeException {
         Refused(String message) { super(message); }
@@ -751,7 +753,7 @@ final class RemoteServer {
                 return;
             }
             String body = switch (path) {
-                case "/v1/hello", "/v1/state", "/v1/chat", "/v1/chat/process", "/v1/activity", "/v1/output", "/v1/files", "/v1/folders", "/v1/file", "/v1/diff", "/v1/changes", "/v1/build/output", "/v1/build/problems" -> {
+                case "/v1/hello", "/v1/state", "/v1/chat", "/v1/chat/process", "/v1/activity", "/v1/output", "/v1/files", "/v1/folders", "/v1/file", "/v1/diff", "/v1/changes", "/v1/build/output", "/v1/build/problems", "/v1/session/conversations" -> {
                     requireMethod(method, "GET");
                     yield read(path, query);
                 }
@@ -779,6 +781,11 @@ final class RemoteServer {
                     // Escaped JSON can be several times the file it carries.
                     Map<String, Object> request = body(ex, 4 * FileEdits.MAX_BYTES + 64_000);
                     yield path.equals("/v1/file/save") ? saveFile(request) : createFile(request);
+                }
+                case "/v1/chat/send" -> {
+                    requireMethod(method, "POST");
+                    // Escaped JSON can be several times the message it carries.
+                    yield command(path, body(ex, 4 * MESSAGE_CHARS + 64_000));
                 }
                 case "/v1/complete" -> {
                     requireMethod(method, "POST");
@@ -1317,6 +1324,7 @@ final class RemoteServer {
             case "/v1/file" -> file(query.get("path"));
             case "/v1/diff" -> diff(query.get("path"));
             case "/v1/build/output" -> buildOutput(query);
+            case "/v1/session/conversations" -> claudeConversations(query);
             case "/v1/build/problems" -> onUi(() -> {
                 JsonOut out = new JsonOut().begin().key("problems").beginArray();
                 for (Builds.Problem p : app.builds.problems())
@@ -1577,11 +1585,27 @@ final class RemoteServer {
         out.key("mode").value(app.claudeMode() ? "claude" : "team");
         out.key("sessions").beginArray();
         for (ClaudeSessions.Session session : app.sessions()) {
+            // A session is a terminal running its command: the phone opens that terminal, it doesn't send it messages.
+            Terminals.Session shell = app.sessionTerminal(session.id(), false);
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
+                    .key("command").value(session.command())
+                    .key("terminal").value(shell == null ? null : shell.id).key("running").value(shell != null && shell.running())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
-                    .key("createdAt").value(session.created())
+                    .key("createdAt").value(session.created()).key("cli").value(app.cliSessionOf(session.id()))
                     .key("status").value(app.statuses.get(session.id())).key("doing").value(app.doing.get(session.id())).end();
+        }
+        out.endArray();
+        // Closed sessions are kept, not deleted: the phone lists them and can reopen or delete one (REMOTE.md, Claude mode).
+        out.key("closedSessions").beginArray();
+        for (ClaudeSessions.Closed was : app.closedSessions()) {
+            ClaudeSessions.Session session = was.session();
+            out.begin().key("id").value(session.id()).key("name").value(session.name())
+                    .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
+                    .key("command").value(session.command())
+                    .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
+                    .key("createdAt").value(session.created()).key("closedAt").value(was.closedAt())
+                    .key("cli").value(app.cliSessionOf(session.id())).end();
         }
         out.endArray();
 
@@ -1833,6 +1857,27 @@ final class RemoteServer {
     }
 
     private Path projectRoot() { return onUi(() -> Path.of(app.repo)); }
+
+    /**
+     * The conversations Claude Code already has for a session's folder (REMOTE.md, Claude mode), newest first, so the
+     * phone can offer "continue an existing one". Read-only: it reads the CLI's own store and never writes there. The
+     * store is read on this request's thread, not the UI's, because a long conversation is a big file.
+     */
+    private String claudeConversations(Map<String, String> query) {
+        String id = query.getOrDefault("id", "");
+        Object[] about = onUi(() -> new Object[]{app.sessionFolder(id), app.cliSessionOf(id), app.claudeStoreRoot});
+        if (about[0] == null) throw new HttpError(404, "There's no such session.");
+        Path folder = (Path) about[0], root = (Path) about[2];
+        String current = (String) about[1];
+        JsonOut out = new JsonOut().begin().key("id").value(id).key("folder").value(folder.toString()).key("cli").value(current)
+                .key("store").value(ClaudeStore.folderFor(root, folder).toString()).key("conversations").beginArray();
+        for (ClaudeStore.Conversation c : ClaudeStore.list(root, folder, 50)) {
+            out.begin().key("id").value(c.id()).key("first").value(c.first()).key("startedAt").value(c.started())
+                    .key("when").value(c.when()).key("messages").value(c.messages()).key("more").value(c.more())
+                    .key("bytes").value(c.size()).key("current").value(c.id().equals(current)).end();
+        }
+        return out.endArray().end().toString();
+    }
 
     private static String relative(Path root, Path path) throws IOException {
         return root.toRealPath().relativize(path).toString().replace(File.separatorChar, '/');
@@ -2493,7 +2538,7 @@ final class RemoteServer {
         if (path.startsWith("/v1/template/")) return templateCommand(path, body);
         if (path.equals("/v1/feedback")) return feedback(body);
         if (path.equals("/v1/chat/send")) {
-            String key = text(body, "key", 200), message = optionalText(body, "text", 20_000);
+            String key = text(body, "key", 200), message = optionalText(body, "text", MESSAGE_CHARS);
             List<Attachments.Attachment> files = attachmentList(body);
             if ((message == null || message.isBlank()) && files.isEmpty()) throw new HttpError(400, "text is empty");
             String text = message == null ? "" : message.strip();
@@ -2502,6 +2547,10 @@ final class RemoteServer {
             // Never refused because something runs: a message goes into the turn working in that chat (delivered "running"),
             // or waits for the busy agent's next turn ("queued").
             return actThen(() -> {
+                // Claude mode sessions are terminals: a message here would start a wrapped turn beside the CLI the user
+                // is talking to, which is exactly what the mode exists to avoid. An old phone is told what to do instead.
+                if (app.claudeMode() && app.session(Conversations.targetId(key)) != null)
+                    throw new Refused("This session is a terminal now — open it from the Sessions list (update Pointbridge on the phone).");
                 queued[0] = sendChat(key, text, files);
                 delivered[0] = app.execution == null ? null : app.execution.lastDelivery(key);
                 if ("running".equals(delivered[0])) queued[0] = false;
@@ -2537,6 +2586,7 @@ final class RemoteServer {
                 String model = body.containsKey("model") ? optionalText(body, "model", 120) : null;
                 String effort = body.containsKey("effort") ? optionalText(body, "effort", 20) : null;
                 String args = body.containsKey("args") ? args(body, "") : null;
+                String command = body.containsKey("command") ? optionalText(body, "command", 4000) : null;
                 yield () -> {
                     ClaudeSessions.Session session = app.session(id);
                     if (session == null) throw new Refused("There's no such session.");
@@ -2549,12 +2599,43 @@ final class RemoteServer {
                         refuseWith(app.setSessionOptions(id, model != null ? model : now.model(),
                                 effort != null ? effort : now.effort(), args != null ? args : now.args()));
                     }
+                    if (command != null) refuseWith(app.setSessionCommand(id, command));
                     return null;
                 };
             }
             case "/v1/session/close" -> {
                 String id = text(body, "id", 200);
                 yield () -> { refuseWith(app.closeSession(id)); return null; };
+            }
+            case "/v1/session/reopen" -> {
+                String id = text(body, "id", 200);
+                yield () -> { refuseWith(app.reopenSession(id)); return null; };
+            }
+            case "/v1/session/delete" -> {
+                String id = text(body, "id", 200);
+                yield () -> { refuseWith(app.deleteSession(id)); return null; };
+            }
+            case "/v1/session/terminal" -> {
+                String id = text(body, "id", 200);
+                yield () -> {
+                    if (app.session(id) == null) throw new Refused("There's no such session.");
+                    Terminals.Session shell = app.sessionTerminal(id, true);
+                    if (shell == null) throw new Refused("Couldn't start that session.");
+                    return shell.id;
+                };
+            }
+            case "/v1/session/restart" -> {
+                String id = text(body, "id", 200), cli = optionalText(body, "cli", 200);
+                yield () -> {
+                    refuseWith(cli == null || cli.isBlank() ? app.restartSessionTerminal(id) : app.continueConversation(id, cli));
+                    ClaudeSessions.Session session = app.session(id);
+                    Terminals.Session shell = session == null ? null : app.sessionTerminal(id, false);
+                    return shell == null ? null : shell.id;
+                };
+            }
+            case "/v1/session/attach" -> {
+                String id = text(body, "id", 200), cli = text(body, "cli", 200);
+                yield () -> { refuseWith(app.attachSession(id, cli)); return null; };
             }
             case "/v1/agent/add" -> {
                 String bubble = optionalText(body, "bubble", 200), name = text(body, "name", 80), provider = provider(body);

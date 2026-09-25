@@ -634,6 +634,19 @@ public class RemoteTests {
         check(Boolean.TRUE.equals(send.get("ok")) && rig.sent.contains("bubble:b1=Ship it"), "chat send reaches the runner: " + rig.sent);
         check(Boolean.FALSE.equals(rig.json(rig.post("/v1/chat/send", "{\"key\":\"agent:ghost\",\"text\":\"hi\"}")).get("ok")), "missing chat refused");
 
+        // A pasted chunk of reference code: it used to be refused over 20,000 characters, and must arrive whole.
+        StringBuilder pasted = new StringBuilder("Have a look at this:\n");
+        for (int i = 0; pasted.length() < 500_000; i++) pasted.append("\tfloat row").append(i).append(" = y + ").append(i).append(" * LINE;\n");
+        String huge = pasted.toString();
+        var big = rig.json(rig.post("/v1/chat/send", Json.write(Map.of("key", "bubble:b1", "text", huge))));
+        check(Boolean.TRUE.equals(big.get("ok")) && rig.sent.contains("bubble:b1=" + huge.strip()),
+                "a " + huge.length() + "-character paste reaches the runner byte for byte: " + big);
+        // Past the ceiling it is refused, never cut.
+        int over = RemoteServer.MESSAGE_CHARS + 1;
+        var refused = rig.post("/v1/chat/send", Json.write(Map.of("key", "bubble:b1", "text", "x".repeat(over))));
+        check(refused.statusCode() == 400, "over the ceiling: 400, not a quiet truncation (" + refused.statusCode() + ")");
+        check(rig.sent.stream().noneMatch(m -> m.length() > over), "and nothing half of it was sent");
+
         // While agents work: team edits and sending go on; only a working agent can't be changed, and a message to it waits.
         rig.ui(() -> { rig.app.busy = true; rig.busyAgents.add("ui"); return null; });
         var renamed = rig.json(rig.post("/v1/bubble/rename", "{\"id\":\"b1\",\"name\":\"Still Management\"}"));

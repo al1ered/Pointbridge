@@ -24,13 +24,20 @@ public class ClaudeModeTests {
             permissions(project);
             modeSwitch(project);
             chatKeys(project);
+            closedSessions(project);
+            reopenResumes(project);
+            lostResume(project);
+            attaching(project);
+            terminals(project);
             remote(project);
         } finally {
             Attachments.deleteTree(project);
         }
-        System.out.println("PASS: Claude mode — sessions as native agents, the plain claude command line, the mode and sessions "
+        System.out.println("PASS: Claude mode — a session is a terminal running its command, sessions as native agents, the plain claude command line, the mode and sessions "
                 + "across a restart, no coordination turn, per-session folders, permission and plan cards, switching modes "
-                + "without touching the team, both modes' chats kept, and the phone's mode, session and folder endpoints");
+                + "without touching the team, both modes' chats kept, closing that keeps the session and its chat, reopening "
+                + "that resumes the CLI conversation, a lost one starting fresh with a note, deleting for good, continuing a "
+                + "conversation the CLI already has, and the phone's mode, session and folder endpoints");
     }
 
     // ── Sessions are native Claude agents ─────────────────────────────────
@@ -276,6 +283,68 @@ public class ClaudeModeTests {
         check(onDisk.stream().anyMatch(a -> a.id().equals(tester)), "and the saved team is still the team: " + onDisk);
     }
 
+    // ── A session is a terminal running its command ──────────────────────
+
+    /**
+     * What Claude mode actually does now: start the session's command in a terminal, in its folder, and nothing else.
+     * The command is the user's to edit, the shell stays after it ends, and the terminal is remembered across a restart.
+     */
+    static void terminals(Path parent) throws Exception {
+        ProjectStore store = new ProjectStore(Files.createTempDirectory("pointbridge-claude-term-"));
+        Path project = Files.createDirectories(parent.resolve("terminals"));
+        GpuWorkspace app = ProjectsTests.workspace(store, project);
+        check(app.setClaudeMode(true) == null, "the project switches to Claude mode");
+        ClaudeSessions.Session session = app.sessions().getFirst();
+        check(session.command().equals(ClaudeSessions.DEFAULT_COMMAND), "a session runs claude itself: " + session.command());
+        check(ClaudeSessions.DEFAULT_COMMAND.equals("claude --dangerously-skip-permissions"), "which is the command a terminal would run");
+
+        // The command of a project written before terminals: what the old fields put on the command line.
+        check(ClaudeSessions.commandOf("opus", "ultracode", "--add-dir /tmp").equals("claude --model opus --effort ultracode --add-dir /tmp"),
+                "an older session keeps the command line it had: " + ClaudeSessions.commandOf("opus", "ultracode", "--add-dir /tmp"));
+        check(ClaudeSessions.commandOf("", "", "").equals(ClaudeSessions.DEFAULT_COMMAND), "and one with nothing set runs plain claude");
+
+        app.terminals.shellOverride = List.of("/bin/sh");
+        try {
+            check(app.setSessionCommand(session.id(), "printf pointbridge-ready") == null, "the command is the user's to change");
+            check(app.sessionTerminal(session.id(), false) == null, "nothing starts until the session is opened");
+            Terminals.Session shell = app.sessionTerminal(session.id(), true);
+            check(shell != null, "opening the session starts its terminal");
+            check(shell.startDir.equals(project), "in the session's folder: " + shell.startDir);
+            check(app.session(session.id()).terminal().equals(shell.id), "and the session remembers which terminal it is");
+            check(app.sessionTerminal(session.id(), true) == shell, "opening it again finds the one it has");
+
+            String screen = awaitText(shell, "pointbridge-ready");
+            check(screen != null, "the command runs in it: " + screen);
+            check(shell.running(), "and the shell stays after it ends, so the conversation is still there");
+
+            String was = shell.id;
+            check(app.restartSessionTerminal(session.id()) == null, "the command can be run again");
+            Terminals.Session next = app.sessionTerminal(session.id(), false);
+            check(next != null && !next.id.equals(was), "in a new terminal: " + (next == null ? "none" : next.id));
+            check(app.terminals.get(was) == null, "and the old one is gone");
+
+            // A restart finds the terminal again, because the binding is saved with the session.
+            app.save();
+            GpuWorkspace again = ProjectsTests.workspace(store, project);
+            check(again.claudeMode(), "the project opens in Claude mode");
+            check(again.session(session.id()).command().equals("printf pointbridge-ready"), "with the command it was given");
+            check(again.session(session.id()).terminal().equals(next.id), "and the terminal it was bound to: " + again.session(session.id()).terminal());
+        } finally {
+            app.terminals.closeAll();
+            app.terminals.shellOverride = null;
+        }
+    }
+
+    /** The session's screen, once {@code wanted} shows on it (or null after a moment). */
+    private static String awaitText(Terminals.Session shell, String wanted) throws InterruptedException {
+        for (int i = 0; i < 100; i++) {
+            String text = TerminalSessionTests.screen(shell);
+            if (text.contains(wanted)) return text;
+            shell.awaitChange(-1, 100);
+        }
+        return null;
+    }
+
     // ── What the phone talks to (REMOTE.md, Claude mode) ─────────────────
 
     static void remote(Path project) throws Exception {
@@ -312,10 +381,203 @@ public class ClaudeModeTests {
             check(Json.str(folders, "parent") != null && Json.str(folders, "home") != null, "and says where up and home are");
 
             check(Json.bool(rig.json(rig.post("/v1/session/close", "{\"id\":\"" + id + "\"}")), "ok"), "a session can be closed");
-            check(Json.list(rig.json(rig.get("/v1/state")), "sessions").size() == 1, "and is gone from the snapshot");
+            state = rig.json(rig.get("/v1/state"));
+            check(Json.list(state, "sessions").size() == 1, "and leaves the open list");
+            List<Object> closed = Json.list(state, "closedSessions");
+            check(closed.size() == 1 && id.equals(Json.strOr(closed.getFirst(), null, "id")), "but the phone still sees it in Closed: " + closed);
+            check("Notes".equals(Json.strOr(closed.getFirst(), null, "name")) && Json.num(closed.getFirst(), "closedAt") > 0,
+                    "with its name and when it was closed: " + closed.getFirst());
+
+            // The conversations Claude Code already has for that folder (read-only), so the phone can offer to continue one.
+            Map<String, Object> offers = rig.json(rig.get("/v1/session/conversations?id=" + id));
+            check(Json.str(offers, "folder") != null && Json.at(offers, "conversations") != null, "the phone can list them: " + offers);
+            check(rig.get("/v1/session/conversations?id=nobody").statusCode() == 404, "an unknown session has none");
+
+            check(Json.bool(rig.json(rig.post("/v1/session/reopen", "{\"id\":\"" + id + "\"}")), "ok"), "a closed session can be reopened");
+            state = rig.json(rig.get("/v1/state"));
+            check(Json.list(state, "sessions").size() == 2 && Json.list(state, "closedSessions").isEmpty(), "and is open again: " + state.get("sessions"));
+            check(!Json.bool(rig.json(rig.post("/v1/session/delete", "{\"id\":\"" + id + "\"}")), "ok"), "an open session can't be deleted");
+            check(Json.bool(rig.json(rig.post("/v1/session/close", "{\"id\":\"" + id + "\"}")), "ok"), "closing it again");
+            check(Json.bool(rig.json(rig.post("/v1/session/delete", "{\"id\":\"" + id + "\"}")), "ok"), "then deleting it for good");
+            state = rig.json(rig.get("/v1/state"));
+            check(Json.list(state, "sessions").size() == 1 && Json.list(state, "closedSessions").isEmpty(), "leaves nothing: " + state.get("closedSessions"));
             check(first != null && Json.bool(rig.json(rig.post("/v1/mode", "{\"mode\":\"team\"}")), "ok"), "and the phone can switch back");
             check("team".equals(Json.str(rig.json(rig.get("/v1/state")), "mode")), "to the team it had");
         }
+    }
+
+    // ── Closing keeps the session; only Delete for good removes it ───────
+
+    static void closedSessions(Path parent) throws Exception {
+        ClaudeSessions sessions = new ClaudeSessions();
+        sessions.setOn(true);
+        ClaudeSessions.Session keep = sessions.add("Main", "");
+        ClaudeSessions.Session going = sessions.add("Docs", "");
+        check(sessions.close(going.id()), "a session closes");
+        check(sessions.sessions().size() == 1 && sessions.byId(going.id()) == null, "and leaves the open list");
+        check(sessions.closed().size() == 1, "but is kept: " + sessions.closed());
+        ClaudeSessions.Closed was = sessions.closed().getFirst();
+        check(was.session().name().equals("Docs") && was.closedAt() > 0, "with its name and when it was closed: " + was);
+        check(sessions.add("Docs", "").name().equals("Docs 2"), "a closed name isn't handed out again");
+
+        Path file = parent.resolve("workspace").resolve("closed.properties");
+        sessions.save(file);
+        ClaudeSessions back = new ClaudeSessions();
+        back.load(file);
+        check(back.closed().size() == 1 && back.closedById(going.id()) != null, "the closed list survives a restart: " + back.closed());
+        check(back.closedById(going.id()).closedAt() == was.closedAt(), "with when it was closed");
+        check(back.sessions().size() == 2 && back.byId(keep.id()) != null, "beside the open ones");
+
+        ClaudeSessions.Session reopened = back.reopen(going.id());
+        check(reopened != null && reopened.id().equals(going.id()), "reopening keeps the id, so the chat and the CLI session come back");
+        check(back.closed().isEmpty() && back.byId(going.id()) != null, "and it is open again");
+        check(back.reopen("nobody") == null && !back.forget("nobody"), "neither works on a session that isn't there");
+        check(back.close(going.id()) && back.forget(going.id()), "and a closed session can be deleted for good");
+        check(back.closed().isEmpty() && back.byId(going.id()) == null, "after which nothing is left of it");
+
+        // Through the workspace: the chat is kept on close, comes back on reopen, and goes only on delete.
+        ProjectStore store = new ProjectStore(Files.createTempDirectory("pointbridge-claude-closed-"));
+        Path project = Files.createDirectories(parent.resolve("closing"));
+        GpuWorkspace app = ProjectsTests.workspace(store, project);
+        check(app.setClaudeMode(true) == null, "into Claude mode");
+        String id = app.sessions().getFirst().id();
+        String key = Conversations.agentKey(id);
+        app.postMessage(key, "user", "the thing we were doing", Conversations.Kind.TEXT);
+        check(app.closeSession(id) == null, "the session closes");
+        check(app.sessions().stream().noneMatch(x -> x.id().equals(id)), "it leaves the list");
+        check(app.closedSessions().stream().anyMatch(c -> c.session().id().equals(id)), "and joins Closed: " + app.closedSessions());
+        check(app.conversations.thread(key).messages.size() == 1, "its chat is still here");
+        app.save();
+        app.saveChats();
+        GpuWorkspace again = ProjectsTests.workspace(store, project);
+        check(again.closedSessions().size() == 1, "a restart finds the closed session: " + again.closedSessions());
+        check(again.conversations.thread(key).messages.size() == 1, "with its conversation, not deleted: " + again.conversations.thread(key).messages);
+        check(again.reopenSession(id) == null, "it reopens");
+        check(again.sessions().stream().anyMatch(x -> x.id().equals(id)) && again.closedSessions().isEmpty(), "back in the list");
+        check(again.conversations.thread(key).messages.getFirst().text().equals("the thing we were doing"), "with the chat it had");
+
+        check(again.deleteSession(id) != null, "an open session can't be deleted for good");
+        check(again.closeSession(id) == null && again.deleteSession(id) == null, "a closed one can");
+        check(again.closedSessions().isEmpty() && again.conversations.thread(key).messages.isEmpty(), "and then nothing is left");
+        again.save();
+        again.saveChats();
+        GpuWorkspace third = ProjectsTests.workspace(store, project);
+        check(third.closedSessions().isEmpty() && third.conversations.thread(key).messages.isEmpty(), "not after a restart either");
+    }
+
+    // ── Reopening continues the CLI conversation ─────────────────────────
+
+    /** The runner records the CLI session per chat; closing and reopening keeps the id, so the next message resumes. */
+    static void reopenResumes(Path parent) throws Exception {
+        Path project = Files.createDirectories(parent.resolve("resume"));
+        Path storage = Files.createDirectories(project.resolve(".pointbridge"));
+        ClaudeSessions sessions = new ClaudeSessions();
+        sessions.setOn(true);
+        ClaudeSessions.Session session = sessions.first();
+        RunnerTests.FakeHost host = new RunnerTests.FakeHost();
+        List<RunnerHost.Bubble> bubbles = List.of(new RunnerHost.Bubble("b1", session.name(), List.of(session.id()), List.of(), List.of()));
+        host.snapshot = new RunnerHost.Snapshot(sessions.agents(), bubbles, "b1", project, storage, false, 0, List.of());
+        RunnerTests.AskBackend backend = new RunnerTests.AskBackend((t, l, c) -> {
+            l.session("cli-conversation-1");
+            return "done";
+        });
+        TeamRunner team = new TeamRunner(host, backend, 4, 3);
+        try {
+            team.sendToAgent(session.id(), "first message");
+            check(team.awaitIdle(30_000), "the session answered");
+            String chatKey = Conversations.agentKey(session.id());
+            check("cli-conversation-1".equals(team.chatSession(storage, chatKey, session.id())), "the CLI conversation is remembered");
+
+            check(sessions.close(session.id()) && sessions.reopen(session.id()) != null, "closed and reopened");
+            host.snapshot = new RunnerHost.Snapshot(sessions.agents(), bubbles, "b1", project, storage, false, 0, List.of());
+            backend.turns.clear();
+            team.sendToAgent(session.id(), "carry on");
+            check(team.awaitIdle(30_000), "the reopened session answered");
+            check("cli-conversation-1".equals(backend.turns.getFirst().resume()),
+                    "and the CLI was told to continue the same conversation: " + backend.turns.getFirst().resume());
+
+            // Deleting for good is what forgets it.
+            team.setChatSession(storage, chatKey, session.id(), null);
+            check(team.chatSession(storage, chatKey, session.id()) == null, "a deleted session's conversation is forgotten");
+        } finally {
+            team.close();
+        }
+    }
+
+    // ── A conversation the CLI has lost: fresh, and said out loud ────────
+
+    static void lostResume(Path parent) throws Exception {
+        Path dir = Files.createDirectories(parent.resolve("lost-session"));
+        Path log = dir.resolve("log.txt");
+        Files.writeString(log, "");
+        Path sh = StopTests.launcher(dir, "claude", StopTests.FAKE_LOST, Map.of("FAKE_LOG", log.toString()));
+        CliAgent agent = new CliAgent(Map.of("claude", sh.toString()));
+        Team.Agent session = new ClaudeSessions().first().agent();
+        int before = CliAgent.resumeRetries.get();
+        StopTests.Heard heard = new StopTests.Heard();
+        AgentBackend.Turn turn = new AgentBackend.Turn(session, AgentBackend.Purpose.CHAT, null, "carry on", dir, true, null, List.of(),
+                "cli-gone", "carry on");
+        String reply = agent.run(turn, heard, new AgentBackend.Cancel());
+        check(reply.startsWith("fresh answer"), "a reopened session whose CLI conversation is gone still answers: " + reply);
+        check(CliAgent.resumeRetries.get() == before + 1, "it started one fresh conversation instead of failing");
+        check(heard.notes.size() == 1 && heard.notes.getFirst().contains("couldn't be continued"), "and the chat says so: " + heard.notes);
+        agent.close();
+    }
+
+    // ── Continuing a conversation the CLI already has ────────────────────
+
+    /** The CLI's store is read, never written: a stand-in root with two conversations, one of them a plain terminal's. */
+    static void attaching(Path parent) throws Exception {
+        Path root = Files.createDirectories(parent.resolve("claude-store"));
+        Path project = Files.createDirectories(parent.resolve("attaching"));
+        Path folder = Files.createDirectories(ClaudeStore.folderFor(root, project));
+        long now = System.currentTimeMillis();
+        String older = "11111111-2222-3333-4444-555555555555", newer = "66666666-7777-8888-9999-000000000000";
+        Files.writeString(folder.resolve(older + ".jsonl"), String.join("\n",
+                "{\"type\":\"mode\",\"sessionId\":\"" + older + "\"}",
+                "{\"type\":\"user\",\"cwd\":\"" + project + "\",\"timestamp\":\"2026-09-20T10:00:00.000Z\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"fix the snow shader\"}]}}",
+                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}") + "\n");
+        Files.writeString(folder.resolve(newer + ".jsonl"), String.join("\n",
+                "{\"type\":\"user\",\"cwd\":\"" + project + "\",\"isMeta\":true,\"message\":{\"content\":\"caveat: this is a meta line\"}}",
+                "{\"type\":\"user\",\"cwd\":\"" + project + "\",\"timestamp\":\"2026-09-24T09:00:00.000Z\",\"message\":{\"content\":\"started in a plain terminal\"}}",
+                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}",
+                "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"no text here\"}]}}") + "\n");
+        Files.setLastModifiedTime(folder.resolve(older + ".jsonl"), java.nio.file.attribute.FileTime.fromMillis(now - 200_000));
+        Files.setLastModifiedTime(folder.resolve(newer + ".jsonl"), java.nio.file.attribute.FileTime.fromMillis(now - 1_000));
+
+        List<ClaudeStore.Conversation> found = ClaudeStore.list(root, project, 50);
+        check(found.size() == 2, "both conversations are offered: " + found);
+        check(found.getFirst().id().equals(newer), "the most recent first: " + found);
+        check(found.getFirst().first().equals("started in a plain terminal"), "with the user's opening message, not the CLI's own lines: " + found.getFirst());
+        check(found.getFirst().messages() == 4 && !found.getFirst().more(), "and how much was said: " + found.getFirst());
+        check(found.get(1).first().equals("fix the snow shader") && found.get(1).started() > 0, "the older one too: " + found.get(1));
+        check(ClaudeStore.list(root, parent.resolve("nothing-here"), 50).isEmpty(), "a folder the CLI never ran in offers nothing");
+        check(ClaudeStore.slug(Path.of("/home/u/Projects/nil.mod")).equals("-home-u-Projects-nil-mod"), "the CLI's name for a folder: " + ClaudeStore.slug(Path.of("/home/u/Projects/nil.mod")));
+
+        // Through the workspace: the picker lists them and attaching makes the next message continue that conversation.
+        ProjectStore store = new ProjectStore(Files.createTempDirectory("pointbridge-claude-attach-"));
+        GpuWorkspace app = ProjectsTests.workspace(store, project);
+        app.claudeStoreRoot = root;
+        app.execution = new TeamRunner(app); // the runner holds which CLI conversation each chat continues
+        check(app.setClaudeMode(true) == null, "into Claude mode");
+        String id = app.sessions().getFirst().id();
+        check(app.attachable(id).size() == 2, "the session can pick from what the CLI has: " + app.attachable(id));
+        check(app.attachSession(id, newer) == null, "it takes one");
+        check(newer.equals(app.cliSessionOf(id)), "and continues it from the next message: " + app.cliSessionOf(id));
+        check(app.conversations.thread(Conversations.agentKey(id)).messages.stream()
+                .anyMatch(m -> m.text().contains("Continuing Claude Code conversation " + newer)), "the chat says what it is continuing");
+        check(app.attachSession(id, "  ") != null && app.attachSession("nobody", newer) != null, "a blank id or an unknown session is refused");
+        app.save();
+        GpuWorkspace again = ProjectsTests.workspace(store, project);
+        again.claudeStoreRoot = root;
+        again.execution = new TeamRunner(again);
+        check(newer.equals(again.cliSessionOf(id)), "and a restart still continues it: " + again.cliSessionOf(id));
+        ((TeamRunner) app.execution).close();
+        ((TeamRunner) again.execution).close();
+
+        Set<String> afterwards = new java.util.TreeSet<>();
+        try (var files = Files.list(folder)) { files.forEach(f -> afterwards.add(f.getFileName().toString())); }
+        check(afterwards.equals(new java.util.TreeSet<>(Set.of(older + ".jsonl", newer + ".jsonl"))), "nothing was written into the CLI's store: " + afterwards);
     }
 
     // ── Both modes keep their chats ───────────────────────────────────────

@@ -16,27 +16,50 @@ import java.util.UUID;
  * running in a folder the user picked — Pointbridge only carries the conversation, so nothing it knows about teams,
  * routing, plans, reports or testers is ever built into a prompt or costs a token.
  *
+ * <p>Closing a session doesn't throw it away: it moves to {@link #closed()}, keeping its name, folder, model and its
+ * chat, so it can be reopened later and carry on the CLI conversation it had. Only "Delete for good" removes it.
+ *
  * <p>Each session becomes a {@link Team.Agent} in native mode, alone in its own bubble: the runner's chat path (which
  * already sends a native agent the user's text and nothing else) drives it, while every coordination path needs a bubble
  * with members or children and so can never fire. Sessions live beside the team in the workspace, so switching modes
  * keeps both.
  */
 final class ClaudeSessions {
-    /** A session: a name, the folder it runs in, and the CLI settings the user chose ("" leaves the CLI's own). */
-    record Session(String id, String name, String dir, String model, String effort, String args, long created) {
+    /** What a session runs when nothing else was asked for: Claude Code itself, exactly as a terminal would run it. */
+    static final String DEFAULT_COMMAND = "claude --dangerously-skip-permissions";
+
+    /**
+     * A session: a name, the folder it runs in, the command it runs (Claude Code itself) and the terminal it runs in.
+     * {@code model}, {@code effort} and {@code args} are what older Pointbridges put on the command line; they are kept
+     * so an old project still reads, and {@link #load} folds them into the command instead of passing them itself.
+     */
+    record Session(String id, String name, String dir, String model, String effort, String args, long created, String command, String terminal) {
         Session {
             name = name == null || name.isBlank() ? "Claude" : name;
             dir = dir == null ? "" : dir;
             model = model == null ? "" : model;
             effort = effort == null ? "" : effort;
             args = args == null ? "" : args;
+            command = command == null || command.isBlank() ? DEFAULT_COMMAND : command.strip();
+            terminal = terminal == null ? "" : terminal.strip();
         }
 
-        Session renamed(String newName) { return new Session(id, newName, dir, model, effort, args, created); }
+        /** A session as older code wrote one: the default command, no terminal yet. */
+        Session(String id, String name, String dir, String model, String effort, String args, long created) {
+            this(id, name, dir, model, effort, args, created, "", "");
+        }
 
-        Session in(String folder) { return new Session(id, name, folder, model, effort, args, created); }
+        Session renamed(String newName) { return new Session(id, newName, dir, model, effort, args, created, command, terminal); }
 
-        Session with(String newModel, String newEffort, String newArgs) { return new Session(id, name, dir, newModel, newEffort, newArgs, created); }
+        Session in(String folder) { return new Session(id, name, folder, model, effort, args, created, command, terminal); }
+
+        Session with(String newModel, String newEffort, String newArgs) { return new Session(id, name, dir, newModel, newEffort, newArgs, created, command, terminal); }
+
+        /** The same session running {@code newCommand} ("" puts {@link #DEFAULT_COMMAND} back). */
+        Session running(String newCommand) { return new Session(id, name, dir, model, effort, args, created, newCommand, terminal); }
+
+        /** The same session bound to terminal {@code id} ("" when it has none). */
+        Session inTerminal(String terminalId) { return new Session(id, name, dir, model, effort, args, created, command, terminalId); }
 
         /** The folder the session runs in, or {@code project} when it follows the project. */
         Path folder(Path project) { return dir.isBlank() ? project : Path.of(dir); }
@@ -47,8 +70,13 @@ final class ClaudeSessions {
         }
     }
 
+    /** A session the user closed: the record it had, and when it was closed. Its chat and CLI conversation are kept. */
+    record Closed(Session session, long closedAt) { }
+
     /** Sessions in the order they show, oldest first. */
     private final List<Session> sessions = new ArrayList<>();
+    /** Closed sessions, most recently closed first. */
+    private final List<Closed> closed = new ArrayList<>();
     /** Whether this project opens in Claude mode; the team is untouched either way. */
     private boolean on;
 
@@ -57,6 +85,14 @@ final class ClaudeSessions {
     void setOn(boolean claudeMode) { on = claudeMode; }
 
     List<Session> sessions() { return List.copyOf(sessions); }
+
+    /** Closed sessions, most recently closed first. */
+    List<Closed> closed() { return List.copyOf(closed); }
+
+    Closed closedById(String id) {
+        for (Closed c : closed) if (c.session().id().equals(id)) return c;
+        return null;
+    }
 
     boolean isEmpty() { return sessions.isEmpty(); }
 
@@ -94,6 +130,7 @@ final class ClaudeSessions {
 
     private boolean taken(String name) {
         for (Session s : sessions) if (s.name().equalsIgnoreCase(name)) return true;
+        for (Closed c : closed) if (c.session().name().equalsIgnoreCase(name)) return true;
         return false;
     }
 
@@ -115,16 +152,58 @@ final class ClaudeSessions {
         return renamed;
     }
 
-    /** Closes a session; its chat is deleted with it. False when there is no such session. */
+    /**
+     * Closes a session: it leaves the list and joins {@link #closed()}, keeping everything about it. Its chat and the CLI
+     * conversation it was having are untouched, so {@link #reopen} carries on where it left off. False when there is no
+     * such session.
+     */
     boolean close(String id) {
-        return sessions.removeIf(s -> s.id().equals(id));
+        Session session = byId(id);
+        if (session == null) return false;
+        sessions.remove(session);
+        closed.removeIf(c -> c.session().id().equals(id));
+        closed.addFirst(new Closed(session, Instant.now().toEpochMilli()));
+        while (closed.size() > MAX_CLOSED) closed.removeLast();
+        return true;
+    }
+
+    /** Puts a closed session back at the end of the list, keeping its id (so its chat and CLI session come back with it). */
+    Session reopen(String id) {
+        Closed was = closedById(id);
+        if (was == null) return null;
+        closed.remove(was);
+        Session session = was.session();
+        if (taken(session.name())) session = session.renamed(unique(session.name()));
+        sessions.add(session);
+        return session;
+    }
+
+    /** Forgets a closed session for good. False when there is no such closed session. */
+    boolean forget(String id) {
+        return closed.removeIf(c -> c.session().id().equals(id));
+    }
+
+    /**
+     * The command a session written by an older Pointbridge runs: what it would have put on the command line, so a project
+     * saved before terminals keeps the model, effort and arguments it was given — as text the user can now see and edit.
+     */
+    static String commandOf(String model, String effort, String args) {
+        StringBuilder out = new StringBuilder("claude");
+        if (model != null && !model.isBlank()) out.append(" --model ").append(model.strip());
+        if (effort != null && !effort.isBlank()) out.append(" --effort ").append(effort.strip());
+        if (args != null && !args.isBlank()) out.append(' ').append(args.strip());
+        return out.length() == "claude".length() ? DEFAULT_COMMAND : out.toString();
     }
 
     // ── Persistence ───────────────────────────────────────────────────────
 
+    /** How many closed sessions a project keeps; the oldest drop off (their chats go at the next save). */
+    static final int MAX_CLOSED = 50;
+
     /** Reads the project's sessions and mode; a missing file means no sessions and Team mode. */
     void load(Path file) {
         sessions.clear();
+        closed.clear();
         on = false;
         if (!Files.isReadable(file)) return;
         Properties p = new Properties();
@@ -149,8 +228,33 @@ final class ClaudeSessions {
             } catch (NumberFormatException ignored) {
                 // an unreadable timestamp only costs the ordering hint
             }
-            sessions.add(new Session(id, p.getProperty(i + ".name", ""), p.getProperty(i + ".dir", ""),
-                    p.getProperty(i + ".model", ""), p.getProperty(i + ".effort", ""), p.getProperty(i + ".args", ""), created));
+            String model = p.getProperty(i + ".model", ""), effort = p.getProperty(i + ".effort", ""), args = p.getProperty(i + ".args", "");
+            sessions.add(new Session(id, p.getProperty(i + ".name", ""), p.getProperty(i + ".dir", ""), model, effort, args, created,
+                    p.getProperty(i + ".command", commandOf(model, effort, args)), p.getProperty(i + ".terminal", "")));
+        }
+        int closedCount;
+        try {
+            closedCount = Integer.parseInt(p.getProperty("closed.count", "0"));
+        } catch (NumberFormatException e) {
+            closedCount = 0;
+        }
+        for (int i = 0; i < Math.min(closedCount, MAX_CLOSED); i++) {
+            String id = p.getProperty("closed." + i + ".id", "");
+            if (id.isBlank() || byId(id) != null || closedById(id) != null) continue;
+            String model = p.getProperty("closed." + i + ".model", ""), effort = p.getProperty("closed." + i + ".effort", ""),
+                    args = p.getProperty("closed." + i + ".args", "");
+            closed.add(new Closed(new Session(id, p.getProperty("closed." + i + ".name", ""), p.getProperty("closed." + i + ".dir", ""),
+                    model, effort, args, number(p, "closed." + i + ".created"),
+                    p.getProperty("closed." + i + ".command", commandOf(model, effort, args)), ""),
+                    number(p, "closed." + i + ".closed")));
+        }
+    }
+
+    private static long number(Properties p, String key) {
+        try {
+            return Long.parseLong(p.getProperty(key, "0"));
+        } catch (NumberFormatException e) {
+            return 0; // an unreadable timestamp only costs the ordering hint
         }
     }
 
@@ -167,6 +271,22 @@ final class ClaudeSessions {
             p.setProperty(i + ".effort", s.effort());
             p.setProperty(i + ".args", s.args());
             p.setProperty(i + ".created", Long.toString(s.created()));
+            p.setProperty(i + ".command", s.command());
+            p.setProperty(i + ".terminal", s.terminal());
+        }
+        p.setProperty("closed.count", Integer.toString(closed.size()));
+        for (int i = 0; i < closed.size(); i++) {
+            Closed c = closed.get(i);
+            Session s = c.session();
+            p.setProperty("closed." + i + ".id", s.id());
+            p.setProperty("closed." + i + ".name", s.name());
+            p.setProperty("closed." + i + ".dir", s.dir());
+            p.setProperty("closed." + i + ".model", s.model());
+            p.setProperty("closed." + i + ".effort", s.effort());
+            p.setProperty("closed." + i + ".args", s.args());
+            p.setProperty("closed." + i + ".created", Long.toString(s.created()));
+            p.setProperty("closed." + i + ".command", s.command());
+            p.setProperty("closed." + i + ".closed", Long.toString(c.closedAt()));
         }
         Files.createDirectories(file.getParent());
         Path temp = Files.createTempFile(file.getParent(), "claude-", ".tmp");

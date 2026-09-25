@@ -437,10 +437,21 @@ final class CliAgent implements AgentBackend {
     }
 
     /** Environment changes for a turn: variables to set (null values are removed). */
+    /**
+     * What another Claude Code session leaves in the environment of everything it starts. A CLI that inherits these
+     * believes it is a child of that session: {@code CLAUDE_CODE_CHILD_SESSION} turns its transcript off, so the
+     * conversation never reaches {@code ~/.claude/projects} and {@code claude --resume} can't list it. Pointbridge
+     * clears them from every CLI and terminal it starts, so a session behaves exactly as one started by hand does.
+     * Nothing else of the user's environment is touched — an API key, OAuth token or config folder is theirs.
+     */
+    static final List<String> CLAUDE_SESSION_MARKERS = List.of("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED",
+            "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_EXECPATH", "CLAUDE_PID", "CLAUDE_EFFORT");
+
     static Map<String, String> environment(Turn turn) {
         Map<String, String> env = new HashMap<>();
-        env.put("CLAUDECODE", null);
-        env.put("CLAUDE_CODE_ENTRYPOINT", null);
+        for (String marker : CLAUDE_SESSION_MARKERS) env.put(marker, null);
         // A one-shot Claude Code waits for its workflows before it exits; after this long with the model quiet it stops them
         // (a live CLI only reads it once its input ends, and is ended 3 s later anyway).
         if ("claude".equals(turn.agent().provider())) env.put("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", BG_WAIT_CEILING_MS);

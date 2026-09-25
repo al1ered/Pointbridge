@@ -131,7 +131,9 @@ The snapshot, the same object the `state` event carries:
   which is the most reassuring possible wrong answer. A window past its cap reads `100`. Amber from 75%, red from 90%.
 - `caps` lists what this desktop understands beyond 0.9.9, so one phone can talk to both: `stopModes` (`/v1/run/stop`
   never kills unless asked, and answers `message`/`acted`), `limits`, `questions` (`asks` carry the fields above and
-  `/v1/ask/answer` exists). An older desktop sends no `caps` at all: treat it as `[]`.
+  `/v1/ask/answer` exists), `claudeMode` (the project can be a list of Claude Code sessions) and `claudeTerminals` (a
+  session **is** a terminal: open it with `/v1/session/terminal` instead of chatting to it — see
+  [Claude mode](#claude-mode)). An older desktop sends no `caps` at all: treat it as `[]`.
 - `icon` is the provider icon name from `Icons.provider(provider, model)` without the `providers/`
   prefix: claude, openai, gemini, qwen, mistral, grok, deepseek, opencode.
 - `x`/`y` are world units (rounded to 0.5) as the desktop's physics has them right now. Bubble `x`/`y` is
@@ -232,7 +234,7 @@ and reloads `/v1/state` on reconnect.
 
 | path | body | does |
 |---|---|---|
-| `/v1/chat/send` | `{"key","text","attachments"?:["id",…]}` | as the desktop composer: a bubble key requests that team; an agent key is a direct chat, or a request to its team when the row has `team` (a one-member bubble's key does the same as its agent's key). `text` may be empty when there are attachments (at most 10, ids from `/v1/attachments`). Never refused because something is running (see [Jobs](#jobs)); answers `data: {"queued","delivered"}`: `delivered` is `"running"` when the message went into a turn working in that chat right now (`queued` is then false), `"queued"` when it waits for a busy agent's next turn, `null` when it started a turn of its own; `queued` is true in the second case, for older phones |
+| `/v1/chat/send` | `{"key","text","attachments"?:["id",…]}` | as the desktop composer: a bubble key requests that team; an agent key is a direct chat, or a request to its team when the row has `team` (a one-member bubble's key does the same as its agent's key). `text` may be empty when there are attachments (at most 10, ids from `/v1/attachments`), and holds up to 1,000,000 characters (20,000 before 0.11.2), so a pasted chunk of reference code goes through whole; a longer one is refused with 400 rather than cut, and the request body may be up to 4 MB. Never refused because something is running (see [Jobs](#jobs)); answers `data: {"queued","delivered"}`: `delivered` is `"running"` when the message went into a turn working in that chat right now (`queued` is then false), `"queued"` when it waits for a busy agent's next turn, `null` when it started a turn of its own; `queued` is true in the second case, for older phones |
 | `/v1/attachments` | the file's raw bytes | uploads a file for a later send (not JSON: see [Attachments](#attachments)). Answers `data:` the attachment |
 | `/v1/feedback` | `{"key","attachment","marks":[{"x","y","w","h","note"}],"text"?}` | *Send feedback*: draws the numbered marks onto a copy of the image, stores it as a new attachment and sends it to `key` like `/v1/chat/send`, with the notes written out under `text`. Marks are in the image's pixels; at least one, at most 50. Answers `data:` the new attachment |
 | `/v1/capture` | `{"url","width"?,"height"?,"full"?}` | screenshots a web page on the PC with headless Chrome (`width`×`height` CSS pixels, default 1440×900; `full` captures the whole page height) into a new attachment. Only http and https pages (an address without a scheme gets `https://`, or `http://` for localhost and IP addresses). Answers `data:` the attachment, or `ok:false` when the address isn't one, no Chrome is installed or the page fails to load |
@@ -607,10 +609,21 @@ the phone. Pointbridge runs the terminal emulator on the PC; clients get the ren
 - **Sessions.** Each session is the user's login shell (the one in the password database, else `$SHELL`, else
   `/bin/bash`, started with `-l`) in a
   pseudo-terminal, started in the current project folder unless `cwd` says otherwise, with
-  `TERM=xterm-256color`, `COLORTERM=truecolor` and `POINTBRIDGE_TERMINAL=1`. Sessions belong to the
-  Pointbridge instance, not to a project: switching projects keeps them. A session ends when its shell
-  exits (it then stays listed with `running:false` and `exit` until closed) or when Pointbridge quits
-  (the shell gets `SIGHUP`). At most 8 sessions; 5000 lines of scrollback each.
+  `TERM=xterm-256color`, `COLORTERM=truecolor` and `POINTBRIDGE_TERMINAL=1`. Sessions belong to the PC, not
+  to a project and not to the running Pointbridge: switching projects keeps them, and **nothing closes one
+  automatically** — there is no idle timeout and no eviction. A session ends only when its shell exits (it
+  then stays listed with `running:false` and `exit` until closed) or when someone closes it
+  (`/v1/terminal/close`, or the desktop's ×). At most 8 sessions; 5000 lines of scrollback each.
+- **Across a desktop restart.** Quitting Pointbridge no longer hangs shells up: each one runs in a detached
+  helper, and the next start reattaches and replays enough output to redraw. **What this means for the
+  phone:** session ids now outlive a desktop restart, and after one the snapshot may already list sessions
+  the phone never opened — a phone that assumed a restart clears the list, or that an id is only valid for
+  one desktop run, must stop assuming both. `created` is when the *shell* started, not when the desktop
+  attached, so it can predate the desktop's own start. While the desktop is down the endpoints are simply
+  unreachable (the server is part of the desktop); when it comes back, `GET /v1/terminal/stream?id=<id>`
+  with an id from before the restart works again and opens with a fresh `screen` event. Ids are unique per
+  shell (`t<base36>`), never reused, so a stale id gives `404` rather than someone else's shell. A shell
+  whose desktop never came back keeps running; it reappears whenever a Pointbridge starts on that machine.
 - **Emulation.** An xterm subset: UTF-8, C0 controls, CSI cursor movement and erase, insert/delete
   line and character, scroll regions, SGR (bold, dim, italic, underline, inverse, strikethrough; 16, 256
   and 24-bit colours), the alternate screen (`?1049`, `?47`, `?1047`), application cursor keys (`?1`),
@@ -662,7 +675,7 @@ most 500 (default 200).
 | `/v1/terminal/open` | `{"cols","rows","cwd"?,"command"?}` | starts a session `cols`×`rows` (clamped to 10–500 × 4–200). `cwd` is a folder under the home folder (absolute, or relative to the project); default the project folder. `command`, when given, runs as `$SHELL -lc <command>` instead of an interactive shell. Answers `data: {"id"}`. Refused at 8 sessions |
 | `/v1/terminal/input` | `{"id","text"?,"key"?,"mods"?,"paste"?}` | `text`: UTF-8 sent to the shell as typed (control characters included). With `paste:true` it is wrapped in bracketed-paste markers when the program asked for them, and newlines become `\r`. `key`: one of `enter`, `tab`, `backspace`, `escape`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`, `f1`–`f12`, or a single character, encoded the way xterm would for the session's modes with `mods` (`ctrl`, `alt`, `shift`); e.g. `{"key":"c","mods":["ctrl"]}` sends `0x03`, `up` sends `ESC [ A` or `ESC O A` in application cursor mode. Makes this client the size owner. At most 64 KB of `text` |
 | `/v1/terminal/resize` | `{"id","cols","rows"}` | resizes the session (same clamps) and makes this client the size owner |
-| `/v1/terminal/close` | `{"id"}` | hangs up the shell (`SIGHUP`, then `SIGKILL` after 2 s) and removes the session |
+| `/v1/terminal/close` | `{"id"}` | hangs up the shell (`SIGHUP`, then `SIGKILL` after 2 s) and removes the session. This and the shell exiting are the only things that end a session: quitting the desktop does not |
 
 ## Templates
 
@@ -929,40 +942,63 @@ back with nothing done.
 A project is in one of two modes, and the snapshot says which:
 
 ```json
-{"mode": "claude", "caps": ["stopModes", "limits", "questions", "claudeMode"]}
+{"mode": "claude", "caps": ["stopModes", "limits", "questions", "claudeMode", "claudeTerminals"]}
 ```
 
 - **`"team"`** — everything above: agents, bubbles, jobs, plans, reports, consults.
-- **`"claude"`** — no coworking. The project is a list of **Claude Code sessions**; each is exactly `claude` running in a
-  folder, wrapped in nothing. There is no canvas, no routing, no planning and no job with several agents in it: a message
-  is one turn of one session, and Pointbridge sends the text through as written. A client that doesn't know the mode still
-  works — the sessions appear in `team.agents` as ordinary native Claude agents, each alone in its own bubble — but it
-  should hide the team surfaces (bubbles, connections, jobs, templates, *Apply to project*) when `mode` is `"claude"`,
-  since nothing there can happen.
+- **`"claude"`** — no coworking, and no chat of ours. The project is a list of **Claude Code sessions**, and a session is
+  a **terminal** running `claude --dangerously-skip-permissions` in a folder. The phone opens that terminal (below) and
+  shows the CLI's own interface through the terminal endpoints; it does not send it chat messages. There is no canvas, no
+  routing, no planning and no job with several agents in it.
 
-Everything in [Native Claude mode](#native-claude-mode) — the unwrapped command, the `session` object with the model,
-memory, skills, MCP servers and slash commands, permission and plan cards through `asks`/`/v1/ask/answer`, the
-interrupt-and-continue meaning of Stop — applies to every session, because a session *is* a native agent. Claude mode only
-removes the rest.
+A desktop that says `claudeTerminals` in `caps` runs sessions this way. On one that doesn't, a session is a wrapped chat
+at `agent:<id>` as it was in 0.11 — see [Native Claude mode](#native-claude-mode) — so a phone should check the
+capability before it opens a terminal instead of a chat. Sessions still appear in `team.agents` (each alone in its own
+bubble) so an older client keeps working, but a client that knows the mode should hide the team surfaces (bubbles,
+connections, jobs, templates, *Apply to project*) when `mode` is `"claude"`.
+
+Because a session is the CLI itself, nothing of Pointbridge's reaches it: no system prompt, no skills, no `--model` or
+`--effort`, no permission mode. Permission prompts, plan mode, `/` commands, `/compact`, `/resume`, hooks, MCP and memory
+all happen inside the terminal, so `asks`, `run` and the usage meter say nothing about these sessions.
 
 ### Sessions in the snapshot
 
 ```json
 {"sessions": [
   {"id": "0b1e…", "name": "Claude", "dir": "", "folder": "/home/me/pointbridge",
-   "model": "", "effort": "", "args": "", "createdAt": 1758700000000,
-   "status": "Working", "doing": "Reading src/Team.java"}]}
+   "command": "claude --dangerously-skip-permissions", "terminal": "3", "running": true,
+   "model": "", "effort": "", "args": "", "createdAt": 1758700000000, "cli": "3f9c2b7e-…",
+   "status": null, "doing": null}],
+ "closedSessions": [
+  {"id": "7ac4…", "name": "Docs", "dir": "/home/me/Projects/renderer/docs",
+   "folder": "/home/me/Projects/renderer/docs", "command": "claude --dangerously-skip-permissions",
+   "model": "haiku", "effort": "", "args": "",
+   "createdAt": 1758600000000, "closedAt": 1758790000000, "cli": "9b21d4a0-…"}]}
 ```
 
 - `id` is also the agent id, so the chat key is `agent:<id>`, `/v1/chat?key=agent:<id>` reads it, `/v1/chat/send` writes
   to it, and the session's `session` object (slash commands included) is on that agent in `team.agents`.
 - `dir` is what the user chose: `""` means *follow the project*. `folder` is the absolute folder the session actually runs
   in, resolved for display.
-- `model`, `effort` and `args` are `""` when the session takes the CLI's own — Pointbridge never fills them in. `model` is
-  passed as `--model`, `args` are extra command-line arguments, split shell-style.
-- `status`/`doing` are the same two fields agents have, or `null` when the session is idle.
+- `command` is what the session runs, as written — `claude --dangerously-skip-permissions` unless the user changed it.
+  It is run by a login shell in `folder`, with nothing added.
+- `terminal` is the id of the terminal it runs in (use it with the terminal endpoints), or `null` when it isn't running;
+  `running` says whether that terminal's shell is alive. Open a session with `/v1/session/terminal`, which starts it if
+  it has to and answers the id.
+- `model`, `effort` and `args` are what older Pointbridges put on the command line; they are still sent so an old client
+  reads, but the command is what runs. A project saved before terminals has them folded into `command`.
+- `status`/`doing` are the fields agents have. In Claude mode they stay `null`: the CLI's work happens in the terminal,
+  where Pointbridge doesn't read it.
+- `cli` is the Claude Code conversation the session's **next** message continues (`claude --resume <cli>`), or `null` when
+  it will start a fresh one. It changes by itself as turns run; treat it as a label, not something to act on.
 - The list is present in both modes (a project keeps its sessions while it is in Team mode, and its team while it is in
   Claude mode); it is empty until the project has been in Claude mode once.
+- **`closedSessions`** are sessions the user closed. Closing keeps everything — the record, the chat at `agent:<id>` and
+  the `cli` conversation — so a closed session can be reopened and carry on. Same fields as `sessions` plus `closedAt`
+  (epoch millis), without `status`/`doing`; most recently closed first, at most 50, saved with the project. An older
+  desktop doesn't send the field at all: treat a **missing** `closedSessions` as "this desktop can't close and keep",
+  and a missing `cli` on a session as "unknown", not as `null`. The closed list is not in `team.agents`, so a client that
+  only reads agents sees a closed session disappear, which is what it did before.
 
 ### Commands (`POST`)
 
@@ -970,12 +1006,41 @@ removes the rest.
 |---|---|---|
 | `/v1/mode` | `{"mode":"claude"\|"team"}` | switches the project's mode. The mode being left is saved first and the other is re-read from disk, so the team and the sessions can never overwrite each other. `ok:false` with `Something is running. Stop it or wait for it to finish before switching modes.` while a turn is running; `400` for any other `mode` |
 | `/v1/session/new` | `{"name"?,"dir"?}` | a new session. `dir` is a folder on the PC (absolute; `""` or absent follows the project) and must exist and be readable, else `ok:false` with `“…” isn't a folder.` / `“…” can't be read.`. A repeated name gets a number. Answers `data: "<id>"` |
-| `/v1/session/update` | `{"id","name"?,"dir"?,"model"?,"effort"?,"args"?}` | changes only the fields given. A `dir` that isn't a readable folder is refused before anything is applied; it is also refused while that session is working (`… is working. Stop it first.`), and `args` must split shell-style, else `400`. `model`/`effort`/`args` of `""` hand the choice back to the CLI |
-| `/v1/session/close` | `{"id"}` | closes a session and deletes its chat. Refused while it is working |
+| `/v1/session/update` | `{"id","name"?,"dir"?,"command"?,"model"?,"effort"?,"args"?}` | changes only the fields given. A `dir` that isn't a readable folder is refused before anything is applied; it is also refused while that session is working (`… is working. Stop it first.`), and `args` must split shell-style, else `400`. `command` of `""` puts `claude --dangerously-skip-permissions` back; it applies the next time the session starts |
+| `/v1/session/terminal` | `{"id"}` | the terminal the session runs in, started in its folder if it isn't running. Answers `data: {"id": "<terminal id>"}` for the terminal endpoints (`/v1/terminal/stream`, `/v1/terminal/input`, …). `ok:false` when the folder is gone or the terminal limit is reached |
+| `/v1/session/restart` | `{"id","cli"?}` | runs the session's command again in a new terminal: the old one is closed and the new id comes back in `data`. With `cli` (a conversation id from `/v1/session/conversations`) it starts as `<command> --resume <cli>`, which is what a terminal would type |
+| `/v1/session/close` | `{"id"}` | closes a session and *keeps* it. It leaves `sessions`, joins `closedSessions` with `closedAt`, and its chat at `agent:<id>` and its `cli` conversation are kept, not deleted — nothing is lost and `/v1/session/reopen` brings it all back. **Its terminal keeps running**, so reopening finds the conversation where it was. Refused while it is working (`… is working. Stop it first.`) |
+| `/v1/session/reopen` | `{"id"}` | puts a closed session back in `sessions` with the same `id`, so its chat returns and the next message continues its `cli` conversation. `ok:false` with `There's no such closed session.` when the id isn't in `closedSessions` (an open id included) |
+| `/v1/session/delete` | `{"id"}` | deletes a **closed** session for good: the record, the chat at `agent:<id>`, the remembered `cli` conversation, and its terminal. Claude Code's own record of that conversation is untouched. Not undoable — ask first. `ok:false` with `There's no such closed session.` for an open or unknown id, so an open session must be closed before it can be deleted |
+| `/v1/session/attach` | `{"id","cli"}` | *(chat sessions; on a `claudeTerminals` desktop use `/v1/session/restart` with `cli`)* makes an **open** session continue the conversation `cli` (an id from `/v1/session/conversations`) from its next message, and posts a system line in its chat saying so. Refused while it is working; `ok:false` with `That isn't a conversation id.` for a blank `cli`, `There's no such session.` for an unknown one. Pointbridge doesn't check that the conversation exists — if the CLI can't resume it, the turn says so in the chat and starts a fresh one |
 
 `/v1/session/new` is refused with `This project isn't in Claude mode.` outside Claude mode; the others work in both, so a
 phone can tidy sessions without switching — a session edited while the desktop shows the team changes only the session
 list, never the team on the canvas.
+
+### `GET /v1/session/conversations?id=<session id>`
+
+The conversations Claude Code already has for that session's folder — ones started in Pointbridge and ones started in a
+plain terminal — so the user can pick one for `/v1/session/attach`. Works for an open or a closed session. Read-only:
+Pointbridge reads the CLI's own store (`~/.claude/projects/<folder>/<conversation id>.jsonl`) and never writes there.
+
+```json
+{"id": "0b1e…", "folder": "/home/me/pointbridge", "cli": "3f9c2b7e-…",
+ "store": "/home/me/.claude/projects/-home-me-pointbridge",
+ "conversations": [
+   {"id": "9b21d4a0-…", "first": "fix the snow shader", "startedAt": 1758600000000, "when": 1758790000000,
+    "messages": 217, "more": false, "bytes": 1802341, "current": false}]}
+```
+
+- Newest first (by when the file last changed), at most 50.
+- `first` is the user's opening message, flattened to one line and cut at 400 characters (`""` when the conversation has
+  no user message yet; a slash command appears as `/effort ultracode`). `startedAt` is its timestamp, falling back to
+  `when`.
+- `messages` counts user and assistant lines; `more` is `true` when the file was longer than 16 MB and only its start was
+  read, so the count is "at least" and should be shown as `217+`.
+- `current` marks the one this session already continues (the same as the session's `cli`).
+- `404` with `There's no such session.` for an unknown id; an empty `conversations` list just means the CLI has never run
+  there. The read can take a moment on a big store — it is done off the UI thread, so nothing else blocks.
 
 ### `GET /v1/folders?path=<absolute path>`
 The folder picker for `dir`: the readable subfolders of `path` (the home folder when absent), so a phone can walk the PC's
@@ -994,12 +1059,21 @@ path isn't a folder, `403` when it can't be read.
 1. Read `mode` from the snapshot and show the session list instead of the canvas when it is `"claude"`.
 2. Session list from `sessions`: name, `folder`, `model` (or “CLI default”), and `status`/`doing` while it works. Tapping
    one opens the chat at `agent:<id>`.
-3. New session (name + `/v1/folders` picker), rename, change folder, model/effort/extra arguments, close — the four
-   commands above.
-4. The chat itself is the existing chat surface: `/v1/chat/send` with the text **verbatim** (never prefixed, never
+3. New session (name + `/v1/folders` picker), rename, change folder, model/effort/extra arguments, close — the commands
+   above.
+4. A **Closed** list under the open sessions, from `closedSessions`: name, `folder`, `model`, `closedAt` and whether it
+   has a `cli` to carry on. *Reopen* (`/v1/session/reopen`) puts it back and opens its chat, which still holds what was
+   said. *Delete for good* (`/v1/session/delete`) behind a confirm that says the chat goes with it — it is the only
+   destructive action here, and closing must never look like one. Hide the whole list when the desktop doesn't send
+   `closedSessions`.
+5. Optionally, *Continue an existing conversation…* on an open session: `/v1/session/conversations` for the list (first
+   message, `when`, `messages`) and `/v1/session/attach` for the chosen one. The chat then shows a system line naming the
+   conversation; its earlier turns are in the CLI, not in `/v1/chat`.
+6. The chat itself is the existing chat surface: `/v1/chat/send` with the text **verbatim** (never prefixed, never
    reworded, `/`-commands sent as typed), the `session.commands` list as a `/` menu, permission and plan cards through
    `asks` and `/v1/ask/answer`, Stop through `/v1/run/stop` with `{"key":"agent:<id>","mode":"interrupt"}` (`"kill"` force
    stops).
-5. A mode switch in the project's own settings, through `/v1/mode`.
+7. A mode switch in the project's own settings, through `/v1/mode`.
 
-Nothing else in this document changes: the same events, the same chat, the same attachments, the same terminal.
+Nothing else in this document changes: the same events, the same chat, the same attachments, the same terminal — except
+that terminals now outlive a desktop restart (see *Terminal*, **Across a desktop restart**).

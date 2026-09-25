@@ -60,16 +60,19 @@ Every project is its own workspace: its team, bubbles, chats, attachments, open 
 
 ### Terminal
 
-- **Opening:** the terminal icon at the right of the Live panel's header, *View → Terminal* or Alt F12 swaps the Live panel for the Terminal panel and back (its header has the same way back). The first time it opens a session starts in the project folder. Sessions are tabs in the header (the program's title, else the folder and the shell); **+** opens another, a tab's **×** hangs it up. At most eight, and they belong to this Pointbridge, not to a project: switching projects keeps them, quitting hangs them up.
+- **Opening:** the terminal icon at the right of the Live panel's header, *View → Terminal* or Alt F12 swaps the Live panel for the Terminal panel and back (its header has the same way back). The first time it opens a session starts in the project folder. Sessions are tabs in the header (the program's title, else the folder and the shell); **+** opens another, a tab's **×** hangs it up. At most eight (a ninth is refused, never one evicted), and they belong to the machine, not to a project or to this Pointbridge: **nothing closes a shell but the user or the shell itself** — no idle timeout, no eviction, no close on a project switch, and quitting leaves them running. The quit dialog says so, and the empty panel says it too.
 - **Shells:** each session is the user's login shell (from the password database, so the one the user chose, not whatever `$SHELL` Pointbridge inherited) started with `-l` in a pseudo-terminal, with `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=Pointbridge` and `POINTBRIDGE_TERMINAL=1`. Pointbridge's own environment (`POINTBRIDGE_*`, the NVIDIA offload variables) isn't passed on. When the shell exits the grid stays, with the status and **Restart** (or Enter) and **Close**.
 - **Keys:** clicking the grid gives it the keyboard; then every key goes to the shell (Ctrl C, Ctrl D, Tab, Esc, arrows, F-keys, Alt combinations as ESC prefixes, modified arrows as xterm sends them) except Ctrl Shift C and Ctrl Shift V (copy and paste), Alt F12 and the zoom keys. Drag to select (a double click selects a word), right click for Copy, Paste, Clear, New and Close, middle click pastes. Pasting uses bracketed paste when the program asks for it, so a pasted command waits for Enter. The wheel scrolls back through 5000 lines (Shift Page Up/Down by pages); over a full-screen program it sends the wheel as mouse reports when the program wants them, else arrow keys; typing jumps back to the prompt.
 - **Drawing:** the grid uses the editor's JetBrains Mono atlas at the code font size on whole framebuffer pixels, with each theme's own terminal palette for the 16 colours (derived from its accents for a theme without one), the xterm 256-colour cube and 24-bit colour, bold as the bright colour, dim, underline, strikethrough and inverse. Box drawing and DEC line graphics come from the atlas. The grid resizes to the panel once a window drag settles. Output wakes the frame loop once per burst and only while the panel is showing; the cursor blinks for ten seconds after something happens, then stays solid, so an idle terminal draws nothing.
-- **How it works:** `assets/terminal/pty_host.py` (plain Python, no modules beyond the standard library) opens a pty sized before the shell starts, forks with the pty as the controlling terminal, and copies output to stdout. Its stdin carries frames: a type byte, a 32-bit big-endian length and the payload: `d` bytes typed, `r` a resize (two 16-bit numbers: `TIOCSWINSZ`, so the shell gets `SIGWINCH`), `k` a signal for the foreground process group. Closing stdin hangs up: `SIGHUP` to the shell's process group, `SIGKILL` two seconds later if it's still there. Its last stderr line is `exit:N` or `signal:N`. `Terminals` runs a reader thread per session feeding `TerminalEmulator`: a VT500-style parser (so unknown sequences are swallowed whole) over UTF-8 decoded across reads, with the xterm subset REMOTE.md lists (cursor movement and erase, insert and delete, scroll regions, SGR, the alternate screen, application cursor keys, bracketed paste, mouse modes for the wheel, OSC 0/2 titles and OSC 7 folders, device status replies, wide characters from a compact table). Every row carries a generation, bumped when it changes, so the desktop and each phone stream find changed rows without comparing cells. Resizing follows xterm: rows cut off above the cursor go to the scrollback and come back when it grows, no reflow.
+- **How it works:** `assets/terminal/pty_host.py` (plain Python, no modules beyond the standard library) binds a unix socket, forks into its own session (`setsid`, standard streams on `/dev/null`), opens a pty sized before the shell starts and runs the shell there with the pty as its controlling terminal; the foreground process exits 0 as soon as that is up, so **the shell is not a child of Pointbridge and doesn't die with it**. The socket carries frames both ways: a type byte, a 32-bit big-endian length and the payload. In: `d` bytes typed, `r` a resize (two 16-bit numbers: `TIOCSWINSZ`, so the shell gets `SIGWINCH`), `k` a signal for the foreground process group, `q` hang up. Out: `i` a hello (`shell` pid, `cwd`, `name`, `program`, `cols`, `rows`, `created`, `replay`), `o` output, `x` the status (`exit:N` or `signal:N`) once the program has gone. Only a `q` hangs up (`SIGHUP` to the shell's process group, `SIGKILL` two seconds later); losing the socket does not — the helper ignores `SIGHUP` itself, keeps the program running and keeps filling a 256 KB replay buffer. One client at a time: a new connection replaces the old, which is how a restarted Pointbridge takes a session back, and it is sent the replay first so the screen redraws. When the program exits the helper waits up to five seconds for a client to hear the status, then deletes its socket and registry entry and exits.
+- **Surviving a restart:** each helper writes `~/.local/state/pointbridge/terminals/<id>.json` (`id`, `pid`, `shell`, `socket`, `cwd`, `name`, `program`, `cols`, `rows`, `created`) beside its `<id>.sock` — `$XDG_STATE_HOME` and `$POINTBRIDGE_TERMINAL_STATE` override the folder, and smoke renders, demos and tests are given one of their own so they never touch the user's shells. Quitting calls `Terminals.detachAll()`: the sockets close, the shells run on. The next start calls `Terminals.adopt()`, which reads every entry, connects, takes the hello and feeds the replay into a fresh `TerminalEmulator`, so the sessions come back with their screens and their ids; entries whose helper no longer answers are deleted, and entries past the eight-session cap are left in the registry (their shells keep running, unattached, until a session is closed and Pointbridge restarted). Two Pointbridges on one machine share the registry: the second to connect takes a session over. `POINTBRIDGE_TERMINAL_LOG=<file>` collects a detached helper's own errors, which otherwise go to `/dev/null`.
+- **The emulator:** `Terminals` runs a reader thread per session feeding `TerminalEmulator`: a VT500-style parser (so unknown sequences are swallowed whole) over UTF-8 decoded across reads, with the xterm subset REMOTE.md lists (cursor movement and erase, insert and delete, scroll regions, SGR, the alternate screen, application cursor keys, bracketed paste, mouse modes for the wheel, OSC 0/2 titles and OSC 7 folders, device status replies, wide characters from a compact table). Every row carries a generation, bumped when it changes, so the desktop and each phone stream find changed rows without comparing cells. Resizing follows xterm: rows cut off above the cursor go to the scrollback and come back when it grows, no reflow.
 - **Phone:** *Connect phone*'s *Let the phone use terminals on this laptop* switch (off by default, saved as `terminal=true`) lets the phone list, open, watch and type into the same sessions; turning it off ends phone streams while the sessions keep running. A session takes the size of whichever side opened, resized or typed into it last. Protocol in REMOTE.md, *Terminal*.
 
 ### Attachments and feedback
 
 - **Attaching:** the paperclip in the composer offers *File…* (zenity, several at once), *Screenshot of the screen* (grim) and *Capture a web page…* or *a whole web page…* (the address you type, localhost included, loaded in headless Chrome at 1440 × 900). Files dropped on the window go to the open chat, and Ctrl V in the composer with a picture on the clipboard (and no text) attaches the picture. Waiting files sit above the message as tiles and chips with a remove button; a message can carry ten files of up to 64 MB each, and can be files alone.
+- **Pasting something long:** a paste of 6 lines or 600 characters or more folds into a chip in the composer — `[#1 pasted 412 lines]` (characters instead, for one long line) — and you carry on typing before and after it. The chip is one character to the caret: arrows step over it, Backspace or Delete at either edge takes all of it, a selection that clips it covers it, and Ctrl Z puts it back in one press. Point at it for a card with its size and first lines; click it for *Show it in the message* (under 20,000 characters), *Copy it* and *Remove*. Several pastes each get their own chip. What is sent is the text again, byte for byte, where the chip sat: tabs, blank lines and indentation reach the agent as they were copied, with nothing added around them. Past 400,000 characters the paste is stored as a file (`paste-1.txt`) that rides along with the message instead, and the chip says so. Nothing is ever quietly cut: the composer holds 200,000 characters and `/v1/chat/send` takes 1,000,000.
 - **In chats:** pictures and videos show inline (one at its own shape, several in a grid), a video with a play button that opens the system player, other files as a row with their size that opens in their app. Clicking a picture opens the viewer; the chat list previews a message's files as "Photo", "2 photos" or the file name.
 - **Agents' files:** agents are given every attached file's path, type and size (for isolated runs too: Claude gets `--add-dir` for the store, Qwen `--include-directories`, opencode permission to read it, and Codex and opencode receive the pictures on the command line). An agent shares files by writing a line `ATTACH: <path>` in its reply, report or a job it hands out: Pointbridge takes the line out and attaches the file, or notes why it couldn't. Files are stored in the project's workspace under `attachments/<id>/`; ones no message uses are deleted after a day.
 - **Feedback markup:** in the viewer, **Mark up** turns the picture into a feedback sheet: drag to box each thing that should change, write a note per numbered box in the side panel, add an optional message and **Send feedback** (Ctrl Enter). The chat gets a copy of the picture with the numbered boxes drawn in, and a message listing each box's region as `x,y widthxheight` in the picture's pixels with its note, so the agent can act on exact coordinates. Capture a page, mark it up, send: the loop for web design work. The phone does the same through `/v1/feedback`.
@@ -191,35 +194,65 @@ rules and the job are tokens a terminal session never sends.
 ### Claude mode
 
 A **project** is in one of two modes: *Team* (everything above) or *Claude*. Claude mode removes the coworking entirely —
-no canvas, no bubbles, no routing, no plans, meetings, reports, consults or testers, in the UI and on the runner path
-alike — and leaves a list of **Claude Code sessions**. A session is `claude` running in a folder you picked, and
-Pointbridge is only the wrapper around it: your text goes through as typed, everything the CLI produces comes back, and
-nothing it knows about teams is ever built into a prompt.
+no canvas, no bubbles, no routing, no plans, meetings, reports, consults or testers, and no chat of ours — and leaves a
+list of **Claude Code sessions**. A session is a terminal running `claude --dangerously-skip-permissions` in a folder you
+picked. Not a wrapper around the CLI: the CLI itself, its own text user interface, drawn by Pointbridge's terminal
+(`TerminalEmulator`) on the PC and on the phone.
+
+That is the whole of the mode, and it is deliberate. Pointbridge starts a shell, runs your command in it and shows it.
+It adds no system prompt, no role, no skills, no `--model`, no `--effort`, no `--permission-mode`, no tool lists, and it
+reads nothing from the conversation. `/compact`, `/resume`, `/model`, plan mode, permission prompts, hooks, MCP servers,
+memory, output styles, subagents and workflows are the CLI's own, exactly as in any terminal, because it *is* a terminal.
+Sessions are written to Claude Code's own store, so `claude --resume` in that folder lists them like any other.
 
 Switch it per project in Settings → *This project works as*, from the chip beside the Sessions/Code switch, or from the
 phone (`/v1/mode`). Both modes keep their own files, so switching back finds the team where you left it.
 
-- **Sessions, not agents** (`ClaudeSessions`, saved as `claude.properties` in the project's workspace). Each has a name,
-  a working folder (the project's, or any folder you can read — the ⚙ menu on its row picks one), and optionally a model,
-  an effort and extra arguments; blank means *the CLI's own*, and Pointbridge never fills them in. New, rename, change
-  folder, close; they come back after a restart, with their conversations.
-- **A session is a native Claude agent** (above) alone in its own bubble, so the runner's chat path drives it and every
-  coordination path — which needs a bubble with members or children — cannot fire. Its chat is the CLI: permission and
-  plan cards, `/` commands from the session's own list, thinking, tool calls, subagents, workflows, todos, compaction,
-  Stop that interrupts and keeps the session, Force stop that kills it.
-- **Nothing is swapped underneath you.** Budget mode leaves native sessions alone; the router never runs; a turn is one
-  CLI process (a live session) per message.
-- **What it costs** — the acceptance test for the mode. Three-turn task, haiku, throwaway project, the CLI's own numbers:
+- **The layout.** The centre is the selected session's terminal, full height; the sessions are a list down the right
+  where the chat is in Team mode. One list, one terminal, nothing else. *Code* still switches the centre to the editor.
+- **Sessions** (`ClaudeSessions`, saved as `claude.properties` in the project's workspace). Each has a name, a working
+  folder (the project's, or any folder you can read), the **command** it runs — `claude --dangerously-skip-permissions`
+  unless you change it — and the terminal it is running in. The ⚙ menu on a row renames it, picks the folder, edits the
+  command, runs it again, continues a conversation the CLI already has, or closes the session. A session written by an
+  older Pointbridge keeps what it had: its model, effort and extra arguments become the command line they were
+  (`claude --model opus --effort ultracode …`), as text you can now see and edit.
+- **The shell outlives the command.** A session runs `<command>; exec <your login shell> -l`, so leaving Claude Code
+  (`/exit`, Ctrl D) leaves you in a shell in that folder with the conversation still on screen — nothing closes, nothing
+  is lost, and you can start it again by hand. Terminals are never shut down on their own; they survive Pointbridge
+  quitting and are picked up again at the next start (`Terminals.adopt`), so a session comes back where it was.
+- **Closing keeps the session.** *Close session* moves it to a quiet **Closed** list under the open ones (name, folder,
+  command, when it was closed) and leaves its terminal running. **Reopen** puts it back with the same id. **Delete for
+  good…** — the only destructive action, behind a confirm — drops the record and ends its terminal; Claude Code's own
+  record of its conversations, the folder and anything it wrote are left alone.
+- **Continuing a conversation the CLI already has.** The ⚙ menu's *Continue a conversation…* lists what Claude Code has
+  for that session's folder — conversations started here, and ones started in a plain terminal — with the first message,
+  when it last changed and how much was said; picking one starts the session again as `<command> --resume <id>`, which is
+  what you would type. `ClaudeStore` reads `~/.claude/projects/<folder>/<session-id>.jsonl` (`$CLAUDE_CONFIG_DIR`
+  honoured), where `<folder>` is the working folder with everything but letters and digits turned into `-`; when that
+  guess doesn't exist it finds the folder whose conversations say they ran there. It is **read-only** — nothing is
+  created, written or deleted in the CLI's store — and it reads at most 16 MB from the front of a file, so a count past
+  that is shown as "at least".
+- **The environment is a terminal's.** A session inherits your shell's environment through a login shell, minus the
+  markers another Claude Code session leaves behind (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`
+  and the rest — `CliAgent.CLAUDE_SESSION_MARKERS`). That matters: a CLI that inherits `CLAUDE_CODE_CHILD_SESSION`
+  believes it is a child of that session and **turns its transcript off**, so its conversation never reaches
+  `~/.claude/projects` and `claude --resume` cannot list it. Pointbridge clears them from every CLI and terminal it
+  starts, in both modes. Nothing else of yours is touched: an API key, an OAuth token, `CLAUDE_CONFIG_DIR` or anything
+  your profile exports is passed through.
+- **What it costs.** The cost of the mode is the cost of the CLI, to the token, because it is the same process you would
+  run by hand. What Pointbridge cannot do here either is show a usage meter or a budget for those sessions: there is no
+  stream to read, so Budget mode and the usage figures apply to Team mode only. `/cost` and `/context` in the session
+  answer for it. The measurement that led here, from the wrapped days (three-turn task, haiku, throwaway project, the
+  CLI's own numbers):
 
   | run | sessions | cache write | cache read | output | cost |
   |---|---|---|---|---|---|
   | `claude` in a terminal | 1 | 10,816 | 227,392 | 1,281 | $0.0518 |
-  | Claude mode | 1 | 10,945 | 230,618 | 1,399 | $0.0530 |
+  | Claude mode, wrapped in our chat (0.11) | 1 | 10,945 | 230,618 | 1,399 | $0.0530 |
   | the same task to a wrapped two-agent team | 6 | 67,950 | 321,278 | 4,163 | $0.1999 |
 
-  Claude mode is within 2.3% of the terminal (1.2% more cache written, 1.4% more read — the same prefix, so the cache is
-  reused turn after turn). The wrapped team costs 3.9× as much for the same work, because it is six sessions that each
-  read the project again, not one that remembers it.
+  The wrapped team costs 3.9× as much for the same work, because it is six sessions that each read the project again,
+  not one that remembers it. A terminal session costs what the first row costs, since it is that row.
 
 ### Jobs and routing
 

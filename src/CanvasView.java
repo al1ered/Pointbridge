@@ -969,7 +969,11 @@ final class CanvasView {
         return true;
     }
 
-    /** Bubble names show only while a bubble is in play: hovered (or one of its agents), selected, or a drop or link target. */
+    /**
+     * Under each bubble: its name while it is in play (hovered, selected, a drop or link target), and — whenever its
+     * agents are working — who is working and what they are doing, a workflow's phase and progress included. An idle
+     * bubble stays as it was: a name on hover and nothing else.
+     */
     private void drawLabels() {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
@@ -977,14 +981,51 @@ final class CanvasView {
             boolean show = b.bubble != menuBubble && (b.bubble == hoverBubble || (hoverAgent != null && b.ids.contains(hoverAgent))
                     || (b.bubble == orbBubble && ui.hoverPrefix(ORB)) || bubbleSelected(b) || b.bubble == dropTarget
                     || (mode == Mode.LINK && b.bubble == linkSource));
+            List<String[]> working = b.bubble == menuBubble ? List.of() : workingIn(b);
             float t = ui.ease("label." + b.bubble.id, show);
-            if (t < .01f) continue;
-            String text = gpu.ellipsize(b.bubble.name, Math.max(120, (b.maxX - b.minX) * zoom + 80), 11, GpuContext.MEDIUM);
-            float tw = gpu.textWidth(text, 11, GpuContext.MEDIUM);
-            gpu.pushOpacity(t);
-            gpu.textMid(text, sx(b.cx()) - tw / 2, sy(b.maxY) + 14 - (1 - t) * 3, 11, Ui.TEXT, GpuContext.MEDIUM);
+            float workT = ui.ease("label.work." + b.bubble.id, !working.isEmpty());
+            if (t < .01f && workT < .01f) continue;
+            float width = Math.max(160, (b.maxX - b.minX) * zoom + 110);
+            float cx = sx(b.cx()), ty = sy(b.maxY) + 14;
+            if (t > .01f) {
+                String text = gpu.ellipsize(b.bubble.name, width, 11, GpuContext.MEDIUM);
+                gpu.pushOpacity(t);
+                gpu.textMid(text, cx - gpu.textWidth(text, 11, GpuContext.MEDIUM) / 2, ty - (1 - t) * 3, 11, Ui.TEXT, GpuContext.MEDIUM);
+                gpu.popOpacity();
+            }
+            if (workT < .01f || working.isEmpty()) continue;
+            gpu.pushOpacity(workT);
+            float ly = ty + (t > .01f ? 15 : 0);
+            for (String[] line : working) {
+                String who = gpu.ellipsize(line[0], width * .5f, 10.5f, GpuContext.MEDIUM);
+                String what = gpu.ellipsize(line[1], width - gpu.textWidth(who, 10.5f, GpuContext.MEDIUM) - 8, 10.5f, GpuContext.REGULAR);
+                float whoW = gpu.textWidth(who, 10.5f, GpuContext.MEDIUM), whatW = what.isEmpty() ? 0 : gpu.textWidth(what, 10.5f, GpuContext.REGULAR);
+                float lx = cx - (whoW + (whatW > 0 ? 8 + whatW : 0)) / 2;
+                gpu.textMid(who, lx, ly, 10.5f, Ui.TEXT_2, GpuContext.MEDIUM);
+                if (whatW > 0) gpu.textMid(what, lx + whoW + 8, ly, 10.5f, Ui.TEXT_3, GpuContext.REGULAR);
+                ly += 14;
+            }
             gpu.popOpacity();
         }
+    }
+
+    /** How many working agents a bubble shows under it before the rest become a count. */
+    private static final int WORKING_LINES = 3;
+
+    /** The bubble's agents that are working: their name and what they are doing (a workflow says its phase). */
+    private List<String[]> workingIn(Blob b) {
+        List<String[]> out = new ArrayList<>();
+        int more = 0;
+        for (String id : b.ids) {
+            String status = app.statuses.get(id);
+            if (!activeStatus(status)) continue;
+            if (out.size() == WORKING_LINES) { more++; continue; }
+            Team.Agent a = app.agent(id);
+            String doing = app.doing(id);
+            out.add(new String[]{a == null ? "Agent" : a.name(), doing == null || doing.isBlank() ? status.toLowerCase(Locale.ROOT) : doing});
+        }
+        if (more > 0) out.add(new String[]{"and " + more + " more", ""});
+        return out;
     }
 
     private static boolean activeStatus(String status) {

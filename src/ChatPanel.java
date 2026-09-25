@@ -1,3 +1,5 @@
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -72,6 +74,18 @@ final class ChatPanel {
     ChatPanel(GpuWorkspace app) {
         this.app = app;
         sel = new ChatText((text, size, face) -> app.gpu.textWidth(text, size, face));
+        app.conversations.filer = this::storePaste;
+    }
+
+    /** A paste too large to travel inside a message: it goes to the attachment store and rides along as a file. */
+    private Attachments.Attachment storePaste(String text, String name) {
+        Attachments store = app.attachments;
+        if (store == null) return null;
+        try {
+            return store.save(text.getBytes(StandardCharsets.UTF_8), name);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     /** Another project's chats loaded: back to the list, with no scroll positions or layouts kept from the old ones. */
@@ -155,10 +169,10 @@ final class ChatPanel {
         if (draft.isBlank() && thread.pending.isEmpty() || app.execution == null) return;
         sel.clear();
         // Never refused while something runs: a busy agent gets the message as soon as its current turn ends.
-        String text = draft.value().strip();
+        String text = thread.pastes.expand(draft.value().strip());
         // A free-text question waiting here takes the message as its answer, rather than starting another turn.
         RunnerHost.Ask question = openQuestion(key);
-        if (question != null && question.options().isEmpty() && !text.isEmpty() && thread.pending.isEmpty()) {
+        if (question != null && question.options().isEmpty() && !text.isEmpty() && thread.pending.isEmpty() && thread.pastes.files(draft.value()).isEmpty()) {
             // Answer first, clear second: a question that closed while the message was being typed must not eat the text.
             String refused = app.execution.answerQuestion(question.id(), List.of(), text);
             if (refused != null) {
@@ -166,10 +180,14 @@ final class ChatPanel {
                 return;
             }
             draft.set("");
+            thread.pastes.clear();
             return;
         }
-        List<Attachments.Attachment> files = List.copyOf(thread.pending);
+        // A paste stored as a file rides along, but only while its chip is still in the draft.
+        List<Attachments.Attachment> files = new ArrayList<>(thread.pending);
+        for (Attachments.Attachment a : thread.pastes.files(draft.value())) if (!files.contains(a)) files.add(a);
         draft.set("");
+        thread.pastes.clear();
         thread.pending.clear();
         view(key).follow = true;
         app.sendChat(key, text, files);
@@ -1711,6 +1729,89 @@ final class ChatPanel {
         }
     }
 
+    /**
+     * Hover and click targets over the folded pastes in the composer. The field draws the plates; these sit on top of it,
+     * so pointing at one shows what it holds and clicking opens what can be done with it.
+     */
+    private void pasteChips(Conversations.Thread thread) {
+        Ui ui = app.ui;
+        String value = thread.draft.value();
+        for (Pastes.Chunk chunk : thread.pastes.in(value)) {
+            int[] span = thread.pastes.span(value, chunk.id());
+            if (span == null) continue;
+            List<float[]> rows = ui.rects("composer", span[0], span[1]);
+            for (int i = 0; i < rows.size(); i++) {
+                float[] r = rows.get(i);
+                String id = "chat.paste." + chunk.id() + "." + i;
+                ui.region(id, r[0] - 3, r[1], r[2] + 6, r[3], Ui.CURSOR_HAND, () -> pasteMenu(thread, chunk, r[0] - 3, r[1] + r[3] + 4));
+                ui.tooltip(id, () -> pasteCard(chunk));
+            }
+        }
+    }
+
+    /** What can be done with a folded paste: show it in the message, copy it back out, or drop it. */
+    private void pasteMenu(Conversations.Thread thread, Pastes.Chunk chunk, float x, float y) {
+        List<Overlays.Item> items = new ArrayList<>();
+        TextInput draft = thread.draft;
+        if (!chunk.attached() && chunk.chars() <= Pastes.UNFOLD_CHARS)
+            items.add(Overlays.Item.of("maximize", "Show it in the message", () -> {
+                int[] span = thread.pastes.span(draft.value(), chunk.id());
+                if (span == null) return;
+                draft.replace(span[0], span[1], chunk.text());
+                app.ui.focus("composer");
+            }));
+        items.add(Overlays.Item.of("copy", "Copy it", () -> {
+            if (app.window != 0) glfwSetClipboardString(app.window, chunk.text());
+        }));
+        items.add(Overlays.Item.of("trash-2", "Remove", () -> {
+            int[] span = thread.pastes.span(draft.value(), chunk.id());
+            if (span != null) draft.replace(span[0], span[1], "");
+            app.ui.focus("composer");
+        }));
+        app.overlays.menu(x, y, items);
+    }
+
+    /** The hover card for a folded paste: how big it is and how it starts. */
+    private void pasteCard(Pastes.Chunk chunk) {
+        Ui ui = app.ui;
+        GpuContext gpu = app.gpu;
+        float a = ui.tooltipAlpha();
+        if (a <= 0) return;
+        List<String> lines = Pastes.preview(chunk);
+        String title = chunk.attached() ? "Pasted — sent as " + chunk.file().name() : "Pasted text";
+        String meta = Pastes.meta(chunk);
+        int rest = chunk.lines() - lines.size();
+        String hint = rest > 0 ? String.format("%,d more lines — click the chip for what to do with it", rest) : "Click the chip for what to do with it";
+        float pad = 11, maxW = Math.min(640, ui.w - 24), body = 11, lineH = 16;
+        float width = Math.max(gpu.textWidth(title, 12, GpuContext.MEDIUM), gpu.textWidth(meta, 11, GpuContext.REGULAR));
+        for (String l : lines) width = Math.max(width, gpu.textWidth(l, body, GpuContext.MONO));
+        width = Ui.clamp(Math.max(width, gpu.textWidth(hint, 10.5f, GpuContext.REGULAR)) + pad * 2, 220, maxW);
+        float height = pad + 16 + 16 + (lines.isEmpty() ? 0 : 8 + lines.size() * lineH) + 22 + pad - 2;
+        float cx = Ui.clamp(ui.mx + 10, 8, ui.w - width - 8), cy = ui.my - height - 14;
+        if (cy < 8) cy = Math.min(ui.my + 20, ui.h - height - 8);
+        gpu.pushOpacity(a);
+        gpu.pushTransform();
+        gpu.translate(0, (1 - a) * 4);
+        ui.shadow(cx, cy, width, height, 8, 14, .35f);
+        Render2D.fillRound(gpu, cx, cy, width, height, 8, 0xff212121);
+        float ty = cy + pad;
+        gpu.textMid(gpu.ellipsize(title, width - pad * 2, 12, GpuContext.MEDIUM), cx + pad, ty + 8, 12, Ui.TEXT, GpuContext.MEDIUM);
+        ty += 16;
+        gpu.textMid(gpu.ellipsize(meta, width - pad * 2, 11, GpuContext.REGULAR), cx + pad, ty + 8, 11, Ui.TEXT_3, GpuContext.REGULAR);
+        ty += 16;
+        if (!lines.isEmpty()) {
+            ty += 8;
+            for (String l : lines) {
+                gpu.textMid(gpu.ellipsize(l, width - pad * 2, body, GpuContext.MONO), cx + pad, ty + lineH / 2, body, Ui.TEXT_2, GpuContext.MONO);
+                ty += lineH;
+            }
+        }
+        ui.hairline(cx + pad, ty + 6, cx + width - pad, 0xff2a2a2a);
+        gpu.textMid(hint, cx + pad, ty + 15, 10.5f, Ui.TEXT_3, GpuContext.REGULAR);
+        gpu.popTransform();
+        gpu.popOpacity();
+    }
+
     private void attachMenu(String key, float x, float y) {
         List<Overlays.Item> items = List.of(
                 Overlays.Item.of("file", "File…", () -> pickFiles(key)),
@@ -2082,6 +2183,7 @@ final class ChatPanel {
         var root = app.layout.root();
         String placeholder = group && root != null && root.id.equals(id) ? "Do something (hopefully)..." : "Message " + title(key) + "…";
         ui.textField("composer", thread.draft, x, y + chips, w, h - 32 - chips, placeholder, SIZE, 13, 12, false);
+        pasteChips(thread);
 
         float bs = 28, bx = x + w - bs - 8, by = y + h - bs - 8;
         ui.iconButton("chat.attach", "paperclip", x + 6, by, bs, 16, "Attach a file, a screenshot or a web page", () -> attachMenu(key, x + 6, by));

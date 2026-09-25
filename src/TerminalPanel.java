@@ -15,11 +15,24 @@ import static org.lwjgl.glfw.GLFW.*;
  */
 final class TerminalPanel {
     static final String FOCUS = "terminal";
+    /** The focus and size owner of a panel pinned to one session (Claude mode), so it never fights the docked one. */
+    static final String CLAUDE_FOCUS = "claude.terminal", CLAUDE_OWNER = "claude";
     private static final float FONT = 12.5f, LINE = 17, PAD_X = 12, PAD_Y = 6, HEADER = Ui.HEADER, EXITED = 38;
     private static final int BG = 0xff131313;
     private static final double BLINK_FOR = 10, RESIZE_SETTLE = .15;
 
     private final GpuWorkspace app;
+    /** Which region takes the keys for this panel, and whose size the shell follows. */
+    final String focus;
+    private final String owner;
+    /**
+     * The one terminal this panel shows, when it is pinned to a Claude mode session: no tabs, no + and nothing of the
+     * panel's own started or closed — {@link GpuWorkspace} opens and ends it with the session.
+     */
+    private String pinned;
+    /** What the header calls the pinned terminal (the session's name), and what runs its command again. */
+    private String pinnedTitle = "";
+    private Runnable pinnedRestart;
     private MonoAtlas atlas;
     private String activeId;
     private boolean autoStarted;
@@ -44,11 +57,33 @@ final class TerminalPanel {
     private long seenChanges = -1;
     private double activityAt;
 
-    TerminalPanel(GpuWorkspace app) { this.app = app; }
+    TerminalPanel(GpuWorkspace app) { this(app, FOCUS, Terminals.DESKTOP); }
+
+    TerminalPanel(GpuWorkspace app, String focus, String owner) {
+        this.app = app;
+        this.focus = focus;
+        this.owner = owner;
+    }
+
+    /** Shows terminal {@code terminalId} alone, under {@code title}; {@code restart} runs the session's command again. */
+    void pin(String terminalId, String title, Runnable restart) {
+        if (!java.util.Objects.equals(pinned, terminalId)) {
+            clearSelection();
+            scrollOffset = 0;
+        }
+        pinned = terminalId;
+        pinnedTitle = title == null ? "" : title;
+        pinnedRestart = restart;
+        activeId = terminalId;
+    }
+
+    /** The terminal this panel is pinned to, or null when it isn't pinned. */
+    String pinnedTo() { return pinned; }
 
     // ── Sessions ──────────────────────────────────────────────────────────
 
     Terminals.Session active() {
+        if (pinned != null) return app.terminals.get(pinned);
         Terminals.Session s = activeId == null ? null : app.terminals.get(activeId);
         if (s == null) {
             List<Terminals.Session> all = app.terminals.sessions();
@@ -63,7 +98,7 @@ final class TerminalPanel {
     /** A new session in the project folder at the panel's size; it becomes the active tab and takes the keys. */
     void openNew() {
         try {
-            Terminals.Session s = app.terminals.open(Terminals.DESKTOP, wantCols > 0 ? wantCols : 100, wantRows > 0 ? wantRows : 24, app.projectPath(), null);
+            Terminals.Session s = app.terminals.open(owner, wantCols > 0 ? wantCols : 100, wantRows > 0 ? wantRows : 24, app.projectPath(), null);
             select(s.id);
         } catch (IOException e) {
             app.overlays.toast("Couldn't start a terminal: " + e.getMessage(), Overlays.ERROR);
@@ -77,7 +112,7 @@ final class TerminalPanel {
         }
         activeId = id;
         activityAt = app.ui == null ? 0 : app.ui.time;
-        if (app.ui != null) app.ui.focus(FOCUS);
+        if (app.ui != null) app.ui.focus(focus);
     }
 
     private void close(Terminals.Session s) {
@@ -88,7 +123,7 @@ final class TerminalPanel {
     /** Replaces an exited session with a new one in the same folder. */
     private void restart(Terminals.Session s) {
         try {
-            Terminals.Session next = app.terminals.open(Terminals.DESKTOP, s.cols(), s.rows(), s.startDir, null);
+            Terminals.Session next = app.terminals.open(owner, s.cols(), s.rows(), s.startDir, null);
             app.terminals.close(s.id);
             select(next.id);
         } catch (IOException e) {
@@ -102,8 +137,8 @@ final class TerminalPanel {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         ui.panel(x, y, w, h, BG);
-        ui.region("terminal.panel", x, y, w, h, Ui.CURSOR_ARROW, null);
-        if (!autoStarted) {
+        ui.region(focus + ".panel", x, y, w, h, Ui.CURSOR_ARROW, null);
+        if (!autoStarted && pinned == null) {
             autoStarted = true;
             if (app.terminals.sessions().isEmpty() && app.terminals.refusal() == null) {
                 measure(w, h);
@@ -127,7 +162,7 @@ final class TerminalPanel {
         float gridH = bodyH - PAD_Y * 2 - (s.running() ? 0 : EXITED);
         gridX = x + PAD_X;
         gridY = bodyY + PAD_Y;
-        ui.region(FOCUS, x, bodyY, w, Math.max(0, gridH + PAD_Y), Ui.CURSOR_TEXT, null);
+        ui.region(focus, x, bodyY, w, Math.max(0, gridH + PAD_Y), Ui.CURSOR_TEXT, null);
         drawGrid(s, x, bodyY, w, gridH + PAD_Y * 2);
         if (!s.running()) drawExited(s, x, y + h - EXITED, w);
     }
@@ -156,8 +191,13 @@ final class TerminalPanel {
         if (sizeChangedAt < 0) return;
         if (!ui.instant && ui.time - sizeChangedAt < RESIZE_SETTLE) { ui.wake(sizeChangedAt + RESIZE_SETTLE); return; }
         sizeChangedAt = -1;
+        if (pinned != null) {
+            Terminals.Session s = app.terminals.get(pinned);
+            if (s != null) s.want(owner, wantCols, wantRows);
+            return;
+        }
         // Every session hears the desktop's size; it applies to those the desktop owns.
-        for (Terminals.Session s : app.terminals.sessions()) s.want(Terminals.DESKTOP, wantCols, wantRows);
+        for (Terminals.Session s : app.terminals.sessions()) s.want(owner, wantCols, wantRows);
     }
 
     // ── Header ────────────────────────────────────────────────────────────
@@ -165,6 +205,12 @@ final class TerminalPanel {
     private float drawActions(float x, float y, float w) {
         Ui ui = app.ui;
         float right = x + w - 10, cy = y + HEADER / 2;
+        if (pinned != null) {
+            // A pinned panel has one terminal and no tabs: the only action is running the session's command again.
+            right -= 24;
+            ui.iconButton(focus + ".restart", "refresh-cw", right, cy - 12, 24, 14, "Run the command again", pinnedRestart);
+            return right - 8;
+        }
         right -= 24;
         ui.iconButton("terminal.live", "activity", right, cy - 12, 24, 14, "Back to Live\tAlt+F12", app::toggleTerminal);
         right -= 28;
@@ -177,6 +223,18 @@ final class TerminalPanel {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         float cy = y + HEADER / 2;
+        if (pinned != null) {
+            // Room on the left for the view switch and the mode button that sit over this header in Claude mode.
+            float tx = x + 238;
+            String name = gpu.ellipsize(pinnedTitle, Math.max(40, right - tx), Ui.TITLE_SIZE, GpuContext.MEDIUM);
+            gpu.textMid(name, tx, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);
+            Terminals.Session s = app.terminals.get(pinned);
+            if (s == null) return;
+            float sx = tx + gpu.textWidth(name, Ui.TITLE_SIZE, GpuContext.MEDIUM) + 10;
+            String where = s.cwd() + (s.running() ? "" : " · stopped");
+            gpu.textMid(gpu.ellipsize(where, Math.max(0, right - sx), 11, GpuContext.REGULAR), sx, cy, 11, Ui.TEXT_3, GpuContext.REGULAR);
+            return;
+        }
         gpu.textMid("Terminal", x + 14, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);
         List<Terminals.Session> sessions = app.terminals.sessions();
         if (sessions.isEmpty()) return;
@@ -239,7 +297,7 @@ final class TerminalPanel {
         int[] ansi = Palette.terminal(theme);
         int defaultFg = GpuContext.themed(Ui.TEXT) & 0xffffff, defaultBg = GpuContext.themed(BG) & 0xffffff;
         int selection = GpuContext.themed(0xff2f4a6e) & 0xffffff;
-        boolean focused = FOCUS.equals(ui.focus) && app.pacer.focused && !app.overlays.blocking();
+        boolean focused = focus.equals(ui.focus) && app.pacer.focused && !app.overlays.blocking();
 
         int advPx = atlas.advance, linePx = Math.max(1, Math.round(LINE * scale));
         float originX = Math.round(gpu.deviceX(gridX, 0)), originY = Math.round(gpu.deviceY(0, gridY));
@@ -375,7 +433,7 @@ final class TerminalPanel {
         String label = "Back to the prompt";
         float pw = gpu.textWidth(label, 11, GpuContext.MEDIUM) + 24, ph = 24, px = x + (w - pw) / 2, py = y + h - ph - 8;
         String id = "terminal.jump";
-        ui.region(id, px, py, pw, ph, Ui.CURSOR_HAND, () -> { scrollOffset = 0; ui.focus(FOCUS); });
+        ui.region(id, px, py, pw, ph, Ui.CURSOR_HAND, () -> { scrollOffset = 0; ui.focus(focus); });
         float hoverT = ui.ease("hover." + id, ui.hover(id));
         Render2D.fillRound(gpu, px, py, pw, ph, 6, Ui.mix(0xff2e2e2e, 0xff383838, hoverT));
         gpu.textMid(label, px + 12, py + ph / 2, 11, Ui.TEXT, GpuContext.MEDIUM);
@@ -385,6 +443,17 @@ final class TerminalPanel {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         String refusal = app.terminals.refusal();
+        if (pinned != null || pinnedRestart != null) {
+            String note = refusal != null ? refusal : "This session isn't running";
+            float ny = y + Math.max(24, h / 2 - 18);
+            String line = gpu.ellipsize(note, w - 48, 12, GpuContext.REGULAR);
+            gpu.textMid(line, x + (w - gpu.textWidth(line, 12, GpuContext.REGULAR)) / 2, ny, 12, Ui.TEXT_3, GpuContext.REGULAR);
+            if (refusal == null && pinnedRestart != null) {
+                float bw = gpu.textWidth("Start Claude", 12, GpuContext.MEDIUM) + 28;
+                ui.button(focus + ".empty.start", "Start Claude", x + (w - bw) / 2, ny + 18, bw, 30, false, true, pinnedRestart);
+            }
+            return;
+        }
         String text = refusal != null ? refusal : "No terminals open";
         float cy = y + Math.max(24, h / 2 - 18);
         String shown = gpu.ellipsize(text, w - 48, 12, GpuContext.REGULAR);
@@ -392,6 +461,9 @@ final class TerminalPanel {
         if (refusal == null) {
             float bw = gpu.textWidth("New terminal", 12, GpuContext.MEDIUM) + 28;
             ui.button("terminal.empty.new", "New terminal", x + (w - bw) / 2, cy + 18, bw, 30, false, true, this::openNew);
+            String note = "Terminals keep running when Pointbridge quits, and come back next time.";
+            String line = gpu.ellipsize(note, w - 48, 11, GpuContext.REGULAR);
+            gpu.textMid(line, x + (w - gpu.textWidth(line, 11, GpuContext.REGULAR)) / 2, cy + 18 + 30 + 18, 11, Ui.TEXT_4, GpuContext.REGULAR);
         }
     }
 
@@ -403,10 +475,14 @@ final class TerminalPanel {
         float cy = y + EXITED / 2;
         gpu.fill(x, y, x + w, y + EXITED, 0xff181818);
         float closeW = gpu.textWidth("Close", 12, GpuContext.MEDIUM) + 24, restartW = gpu.textWidth("Restart", 12, GpuContext.MEDIUM) + 24;
-        float bx = x + w - 12 - closeW;
-        ui.button("terminal.exited.close", "Close", bx, cy - 13, closeW, 26, false, true, () -> close(s));
-        bx -= 6 + restartW;
-        ui.button("terminal.exited.restart", "Restart", bx, cy - 13, restartW, 26, true, true, () -> restart(s));
+        float bx = x + w - 12 - restartW;
+        if (pinned == null) {
+            bx = x + w - 12 - closeW;
+            ui.button("terminal.exited.close", "Close", bx, cy - 13, closeW, 26, false, true, () -> close(s));
+            bx -= 6 + restartW;
+        }
+        ui.button(focus + ".exited.restart", "Restart", bx, cy - 13, restartW, 26, true, true,
+                pinned != null ? pinnedRestart : () -> restart(s));
         gpu.textMid(gpu.ellipsize(text, bx - x - 24, 12, GpuContext.REGULAR), x + 14, cy, 12, code != null && code == 0 ? Ui.TEXT_2 : Ui.mix(Ui.AMBER, Ui.TEXT, .35f), GpuContext.REGULAR);
     }
 
@@ -449,7 +525,7 @@ final class TerminalPanel {
         };
         if (name != null) {
             typed();
-            s.key(Terminals.DESKTOP, name, ctrl, alt, shift);
+            s.key(owner, name, ctrl, alt, shift);
             return true;
         }
         if (ctrl || alt) {
@@ -457,7 +533,7 @@ final class TerminalPanel {
             String ch = printable(key);
             if (ch != null) {
                 typed();
-                s.key(Terminals.DESKTOP, ch, ctrl, alt, shift);
+                s.key(owner, ch, ctrl, alt, shift);
             }
         }
         return true;
@@ -488,7 +564,7 @@ final class TerminalPanel {
         Terminals.Session s = active();
         if (s == null || !s.running()) return;
         typed();
-        s.type(Terminals.DESKTOP, new String(Character.toChars(codepoint)));
+        s.type(owner, new String(Character.toChars(codepoint)));
     }
 
     private void typed() {
@@ -518,7 +594,7 @@ final class TerminalPanel {
             }
         } else if (alt && s.running()) {
             // Without mouse reporting, the wheel over a full-screen program moves its cursor, as xterm's alternateScroll does.
-            for (int i = 0; i < Math.abs(steps) * 3; i++) s.key(Terminals.DESKTOP, steps > 0 ? "up" : "down", false, false, false);
+            for (int i = 0; i < Math.abs(steps) * 3; i++) s.key(owner, steps > 0 ? "up" : "down", false, false, false);
         } else {
             scrollOffset = Math.max(0, scrollOffset + steps * 3);
         }
@@ -539,7 +615,7 @@ final class TerminalPanel {
     /** A left press on the grid: focus, and start a selection (a double click selects a word). */
     void press(int mods) {
         Terminals.Session s = active();
-        app.ui.focus(FOCUS);
+        app.ui.focus(focus);
         if (s == null) return;
         int[] cell = cellAt(app.ui.mx, app.ui.my, s);
         long line = absoluteRow(s, cell[1]);
@@ -631,21 +707,21 @@ final class TerminalPanel {
         String text = glfwGetClipboardString(app.ui.window);
         if (text == null || text.isEmpty()) return;
         typed();
-        s.paste(Terminals.DESKTOP, text.length() > Terminals.MAX_INPUT ? text.substring(0, Terminals.MAX_INPUT) : text);
+        s.paste(owner, text.length() > Terminals.MAX_INPUT ? text.substring(0, Terminals.MAX_INPUT) : text);
     }
 
     /** Right click on the grid. */
     void contextMenu() {
         Terminals.Session s = active();
         if (s == null) return;
-        app.ui.focus(FOCUS);
+        app.ui.focus(focus);
         List<Overlays.Item> items = new ArrayList<>();
         items.add(Overlays.Item.of("copy", "Copy\tCtrl+Shift+C", this::copy).disabledWhen(selected ? null : "Select text first"));
         items.add(Overlays.Item.of("clipboard-paste", "Paste\tCtrl+Shift+V", this::paste).disabledWhen(s.running() ? null : "The shell has exited"));
         items.add(Overlays.Item.of("eraser", "Clear", () -> clear(s)));
         items.add(Overlays.Item.divider());
         items.add(Overlays.Item.of("plus", "New terminal", this::openNew).disabledWhen(app.terminals.refusal()));
-        items.add(Overlays.Item.danger("x", "Close terminal", () -> close(s)));
+        items.add(Overlays.Item.danger("x", s.running() ? "Close terminal and end this shell" : "Close terminal", () -> close(s)));
         app.overlays.menu(app.ui.mx, app.ui.my, items);
     }
 
@@ -654,7 +730,7 @@ final class TerminalPanel {
         synchronized (s.emu) { s.emu.feed("\u001b[H\u001b[2J\u001b[3J"); }
         clearSelection();
         scrollOffset = 0;
-        if (s.running()) s.key(Terminals.DESKTOP, "l", true, false, false);
+        if (s.running()) s.key(owner, "l", true, false, false);
     }
 
     // ── Smoke renders ─────────────────────────────────────────────────────

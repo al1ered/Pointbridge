@@ -645,6 +645,28 @@ final class TeamRunner implements Execution {
     private static String sessionKey(String chatKey, String agentId) { return chatKey + "|" + agentId; }
 
     /**
+     * The CLI conversation this chat continues, or null. Read by Claude mode's Closed list and by the picker that offers
+     * conversations the CLI already has.
+     */
+    synchronized String chatSession(Path storage, String chatKey, String agentId) {
+        loadSessions(storage);
+        return chatSessions.get(sessionKey(chatKey, agentId));
+    }
+
+    /**
+     * Makes this chat continue {@code cli} from its next message (attaching a conversation the CLI already has), or
+     * forgets the one it had when {@code cli} is null. Written through to the project so a restart keeps it.
+     */
+    synchronized void setChatSession(Path storage, String chatKey, String agentId, String cli) {
+        loadSessions(storage);
+        String slot = sessionKey(chatKey, agentId);
+        interruptedChats.remove(slot);
+        if (cli == null || cli.isBlank()) chatSessions.remove(slot);
+        else chatSessions.put(slot, cli.strip());
+        saveSessions();
+    }
+
+    /**
      * Hands a message sent to {@code key} to a turn working there right now (a direct chat's, or a routed request's shown in
      * the chat it came from), like typing into a CLI while it works; returns the agent that got it, or null. UI thread.
      */

@@ -682,17 +682,13 @@ private fun SessionEditor(nav: Nav, id: String?) {
     val snap = snapshot ?: return
     val session = snap.session(id)
     val home = remember(snap.project.path) { Regex("^/home/[^/]+").find(snap.project.path)?.value }
-    val providers = snap.providers.takeIf { it.isNotEmpty() } ?: FALLBACK_PROVIDERS
-    val claude = providers.firstOrNull { it.id == "claude" } ?: FALLBACK_PROVIDERS.first()
     var name by remember { mutableStateOf(session?.name ?: "Claude") }
     var dir by remember { mutableStateOf(session?.dir ?: "") }
-    var model by remember { mutableStateOf(session?.model ?: "") }
-    var effort by remember { mutableStateOf(session?.effort ?: "") }
-    var args by remember { mutableStateOf(session?.args ?: "") }
+    var command by remember { mutableStateOf(session?.command?.trim().orEmpty()) }
     var saving by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
-    val problem = argsProblem(args)
+    val problem = argsProblem(command)
     // The PC refuses a change to a session that is mid-turn; its own status says so in both modes.
     val working = session?.busy == true
 
@@ -716,22 +712,25 @@ private fun SessionEditor(nav: Nav, id: String?) {
             val trimmed = JSONObject().put("name", name.trim()).put("dir", dir.trim())
             if (id == null) {
                 nav.run("/v1/session/new", trimmed, quiet = true) { made ->
-                    val newId = made.text
+                    val newId = made.text ?: made.data?.optString("id")?.takeIf { it.isNotBlank() }
                     if (!made.ok || newId == null) { saving = false; return@run }
-                    val extras = JSONObject().put("id", newId).put("model", model.trim()).put("effort", effort).put("args", args.trim())
-                    // The new session takes its name and folder; model, effort and arguments follow in one update.
-                    if (model.isBlank() && effort.isBlank() && args.isBlank()) {
+                    // The name and folder make the session; the command follows in one update, then its terminal opens.
+                    fun open() {
                         saving = false
                         if (nav.dialog is Dialog.EditSession) nav.dialog = null
-                        nav.openChat("agent:$newId")
-                    } else nav.run("/v1/session/update", extras, quiet = true) {
-                        saving = false
-                        if (nav.dialog is Dialog.EditSession) nav.dialog = null
-                        nav.openChat("agent:$newId")
+                        nav.run("/v1/session/terminal", JSONObject().put("id", newId), quiet = true) { started ->
+                            val terminal = started.text ?: started.data?.optString("id")?.takeIf { it.isNotBlank() }
+                            if (started.ok && terminal != null) {
+                                nav.terminalId = terminal
+                                nav.terminalOpen = true
+                            }
+                        }
                     }
+                    if (command.isBlank()) open()
+                    else nav.run("/v1/session/update", JSONObject().put("id", newId).put("command", command.trim()), quiet = true) { open() }
                 }
             } else {
-                val body = trimmed.put("id", id).put("model", model.trim()).put("effort", effort).put("args", args.trim())
+                val body = trimmed.put("id", id).put("command", command.trim())
                 nav.run("/v1/session/update", body) { result ->
                     saving = false
                     if (result.ok && nav.dialog is Dialog.EditSession) nav.dialog = null
@@ -778,25 +777,31 @@ private fun SessionEditor(nav: Nav, id: String?) {
         }
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Label("Model", Modifier.weight(1f))
-            Txt("Blank uses the CLI default", Size.tiny, pal.text4, modifier = Modifier.padding(bottom = 8.dp))
+            Txt("Command", Size.small, if (problem != null) pal.amber else pal.text2, FontWeight.Medium, Modifier.weight(1f).padding(bottom = 8.dp))
+            Txt(problem ?: "Run as written, in that folder", Size.tiny, if (problem != null) pal.amber else pal.text4, modifier = Modifier.padding(bottom = 8.dp))
         }
-        Field(model, { model = it }, placeholder = claude.modelHint)
-        if (claude.models.size > 1) {
-            Spacer(Modifier.height(10.dp))
-            Chips(claude.models, model.trim()) { model = it }
+        Field(command, { command = it }, placeholder = dev.pointbridge.remote.net.Sessions.DEFAULT_COMMAND, mono = true)
+        Spacer(Modifier.height(6.dp))
+        Txt("Pointbridge starts this in a terminal and shows it. It adds no prompt, no skills, no model and no effort of its own.",
+            Size.tiny, pal.text4, maxLines = 3)
+        if (id != null) {
+            Spacer(Modifier.height(18.dp))
+            Txt(
+                "Run it again", Size.secondary, pal.text2, FontWeight.Medium,
+                Modifier.rowPress {
+                    nav.run("/v1/session/restart", JSONObject().put("id", id)) { result ->
+                        val terminal = result.text ?: result.data?.optString("id")?.takeIf { it.isNotBlank() }
+                        if (result.ok) {
+                            if (nav.dialog is Dialog.EditSession) nav.dialog = null
+                            if (terminal != null) {
+                                nav.terminalId = terminal
+                                nav.terminalOpen = true
+                            }
+                        }
+                    }
+                }.padding(vertical = 6.dp),
+            )
         }
-        if (claude.efforts.size > 1) {
-            Spacer(Modifier.height(16.dp))
-            Label("Effort")
-            Chips(claude.efforts, effort) { effort = it }
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Txt("Extra arguments", Size.small, if (problem != null) pal.amber else pal.text2, FontWeight.Medium, Modifier.weight(1f).padding(bottom = 8.dp))
-            Txt(problem ?: "Added to the claude command", Size.tiny, if (problem != null) pal.amber else pal.text4, modifier = Modifier.padding(bottom = 8.dp))
-        }
-        Field(args, { args = it }, placeholder = "--dangerously-skip-permissions", mono = true)
         if (id != null) {
             Spacer(Modifier.height(18.dp))
             Hairline(color = pal.hairline)
@@ -806,7 +811,7 @@ private fun SessionEditor(nav: Nav, id: String?) {
                 Modifier.rowPress {
                     if (!working) nav.dialog = Dialog.Confirm(
                         "Close ${session?.name ?: "this session"}?",
-                        "The session ends and its chat is deleted. The folder and everything in it stay as they are.",
+                        "It moves to Closed and can be reopened. Its terminal keeps running, and the folder stays as it is.",
                         "Close session", danger = true,
                     ) { nav.run("/v1/session/close", JSONObject().put("id", id)) }
                 }.padding(vertical = 6.dp),

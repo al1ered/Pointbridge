@@ -157,7 +157,8 @@ private fun Main(nav: Nav) {
                         // Claude mode has no canvas: the first tab is the project's list of Claude sessions.
                         Tab.NODES -> if (snapshot?.claudeMode == true) dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else NodesScreen(nav)
                         Tab.EXPLORER -> ExplorerScreen(nav)
-                        Tab.CHATS -> ChatsScreen(nav)
+                        // …and no chats of ours, so a tab left on Chats lands on the sessions.
+                        Tab.CHATS -> if (snapshot?.claudeMode == true) dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else ChatsScreen(nav)
                         Tab.SETTINGS -> SettingsScreen(nav)
                     }
                 }
@@ -267,6 +268,11 @@ private fun BottomBar(nav: Nav) {
                     val color = lerp(p.text3, p.text, on)
                     Column(
                         Modifier.width(item).height(62.dp).clickable(remember { MutableInteractionSource() }, null) {
+                            // Claude mode has no chats of ours: that tab opens the terminal the sessions run in.
+                            if (claudeMode && tab == Tab.CHATS) {
+                                nav.terminalOpen = true
+                                return@clickable
+                            }
                             if (nav.tab == tab) {
                                 // A second tap goes back to the tab's start.
                                 when (tab) {
@@ -280,12 +286,17 @@ private fun BottomBar(nav: Nav) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Box(Modifier.padding(top = 12.dp).size(22.dp)) {
-                            Icon(if (tab == Tab.NODES && claudeMode) R.drawable.ic_layers else TAB_ICONS[i], color, 21.dp, Modifier.align(Alignment.Center))
-                            if (tab == Tab.CHATS && unread == 0 && asking) {
+                            val icon = when {
+                                tab == Tab.NODES && claudeMode -> R.drawable.ic_layers
+                                tab == Tab.CHATS && claudeMode -> R.drawable.ic_square_terminal
+                                else -> TAB_ICONS[i]
+                            }
+                            Icon(icon, color, 21.dp, Modifier.align(Alignment.Center))
+                            if (!claudeMode && tab == Tab.CHATS && unread == 0 && asking) {
                                 Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-3).dp).size(9.dp)
                                     .clip(RoundedCornerShape(5.dp)).background(p.amber))
                             }
-                            if (tab == Tab.CHATS && unread > 0) {
+                            if (!claudeMode && tab == Tab.CHATS && unread > 0) {
                                 val count = if (unread > 99) "99+" else unread.toString()
                                 Box(Modifier.align(Alignment.TopEnd).offset(x = 12.dp, y = (-5).dp).height(17.dp).widthIn(min = 17.dp)
                                     .clip(RoundedCornerShape(9.dp)).background(p.blue).padding(horizontal = 5.dp), contentAlignment = Alignment.Center) {
@@ -294,7 +305,12 @@ private fun BottomBar(nav: Nav) {
                             }
                         }
                         Spacer(Modifier.height(8.dp))
-                        Txt(if (tab == Tab.NODES && claudeMode) "Sessions" else tab.label, Size.tiny, color, FontWeight.Medium)
+                        val label = when {
+                            tab == Tab.NODES && claudeMode -> "Sessions"
+                            tab == Tab.CHATS && claudeMode -> "Terminal"
+                            else -> tab.label
+                        }
+                        Txt(label, Size.tiny, color, FontWeight.Medium)
                     }
                 }
             }

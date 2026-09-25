@@ -648,7 +648,13 @@ private fun Composer(
     val source = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(14.dp)
     val pending = nav.pending[key]
-    // A slash at the start of the draft searches what this agent's CLI actually has; the / button opens the whole list.
+    val pastes = nav.pastes(key)
+    val chips = pastes.spans(draft)
+    // A paste whose chip is gone from the draft doesn't leave its uploaded file behind to be sent on its own.
+    androidx.compose.runtime.LaunchedEffect(draft) {
+        for (local in pastes.orphans(draft)) nav.removePending(key, local)
+    }
+    // A slash at the start of the draft searches what this agent's CLI actually has, as typing / does in a terminal.
     val typed = dev.pointbridge.remote.net.Native.typing(draft)
     val matches = when {
         typed != null -> dev.pointbridge.remote.net.Native.matches(commands, typed)
@@ -671,9 +677,18 @@ private fun Composer(
                 }
             }
         }
+        PasteStrip(nav, key)
         PendingStrip(nav, key)
         BasicTextField(
-            value = draft, onValueChange = { drafts[key] = it }, interactionSource = source,
+            value = draft,
+            // A long paste folds into a chip here rather than filling the field (and the character limit) with itself.
+            onValueChange = { typed ->
+                val next = pastes.edit(draft, typed)
+                drafts[key] = next
+                pastes.claimUpload()?.let { nav.attachPaste(key, it) }
+            },
+            visualTransformation = PasteChips(p.c(0xff26344a), p.c(0xffbed4f2), chips),
+            interactionSource = source,
             textStyle = style(Size.body).copy(color = p.text, lineHeight = 21.sp), cursorBrush = SolidColor(p.text),
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 180.dp).padding(start = 14.dp, end = 14.dp, top = 13.dp),
             decorationBox = { inner ->
@@ -700,15 +715,6 @@ private fun Composer(
                 Spacer(Modifier.width(2.dp))
             }
             IconButton(R.drawable.ic_paperclip, tint = p.text3, size = 38.dp, iconSize = 19.dp) { nav.dialog = Dialog.Attach(key) }
-            // Its CLI's own commands, one tap away: typing / does the same, this is for finding one you don't know.
-            if (commands.isNotEmpty()) {
-                val showing = typed != null
-                Box(
-                    Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(if (showing) p.c(0xff262626) else androidx.compose.ui.graphics.Color.Transparent)
-                        .pressable(pressedScale = .92f) { drafts[key] = if (showing) "" else "/" },
-                    contentAlignment = Alignment.Center,
-                ) { Txt("/", Size.body, if (showing) p.text else p.text3, FontWeight.Medium, family = Mono) }
-            }
             Spacer(Modifier.weight(1f))
             val size = 36.dp
             // Stop sits beside Send while something works here; sending stays possible (follow-ups wait their turn).
@@ -734,8 +740,10 @@ private fun Composer(
             val enabled = (draft.isNotBlank() || ready.isNotEmpty()) && !uploading && (concurrent || !busy)
             val fill by animateColorAsState(if (enabled) p.c(0xffe6e6e6) else p.c(0xff222222), label = "send")
             Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(fill).pressable(enabled, .92f) {
-                val text = draft.trim()
+                // The folded pastes go back in, exactly as they were pasted, where their chips sit.
+                val text = pastes.expand(draft.trim())
                 val sent = pending?.toList().orEmpty()
+                val folded = draft
                 drafts[key] = ""
                 pending?.clear()
                 val body = JSONObject().put("key", key).put("text", text)
@@ -743,9 +751,11 @@ private fun Composer(
                 val planning = nav.planFirst[key] == true
                 if (planning) body.put("plan", true)
                 nav.run("/v1/chat/send", body, quiet = true) { result ->
+                    // Only once it is away: a send that failed puts the draft back with its chips intact.
+                    if (result.ok) pastes.sent(folded)
                     if (result.ok && planning) nav.planFirst[key] = false
                     if (!result.ok) {
-                        if (drafts[key].isNullOrEmpty()) drafts[key] = text
+                        if (drafts[key].isNullOrEmpty()) drafts[key] = folded
                         nav.pendingFor(key).addAll(0, sent.filter { it.attachment != null })
                     } else if (result.data?.optBoolean("queued") == true) {
                         nav.queuedSends[key] = dev.pointbridge.remote.net.QueuedSend(newest, System.currentTimeMillis())

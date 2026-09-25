@@ -261,7 +261,12 @@ public class ProjectsTests {
         List<Path> changed = new ArrayList<>();
         app.projectListeners.add(changed::add);
 
+        // Terminals belong to Pointbridge, not to a project: nothing about switching may close one.
+        app.terminals.shellOverride = TerminalSessionTests.SHELL;
+        Terminals.Session shell = app.terminals.open(Terminals.DESKTOP, 80, 24, a, "sleep 100");
+
         check(app.openProject(b) == null, "switching to B works");
+        check(app.terminals.get(shell.id) != null && shell.running(), "the terminal is still open in B");
         check(app.projectPath().equals(b) && app.storage.equals(store.workspace(b)), "B's workspace is in use");
         check(changed.equals(List.of(b)), "project listeners hear about the switch");
         check(app.agent(tester) == null && app.agents.equals(Team.defaults()), "A's team isn't in B");
@@ -277,6 +282,9 @@ public class ProjectsTests {
         check(app.activity.size() == 1 && app.activity.getFirst().detail().equals("Edited A.java"), "A's Live activity is restored for the session");
         check(app.openProject(a) == null && app.projectPath().equals(a), "opening the open project is a no-op");
         check(app.openProject(a.resolve("missing")) != null, "a missing folder is refused");
+        check(app.terminals.get(shell.id) != null && shell.running(), "and the terminal survived every switch");
+        app.terminals.closeAll();
+        check(!shell.running(), "closing a terminal is the only thing that ends its shell");
 
         // A fresh start on the same data folder reads each project's own saved state.
         GpuWorkspace again = workspace(store, b);

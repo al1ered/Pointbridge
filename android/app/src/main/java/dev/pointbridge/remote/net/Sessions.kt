@@ -11,7 +11,7 @@ object Sessions {
 
     /** Sessions as the list shows them: the ones working first, then newest first. */
     fun ordered(sessions: List<ClaudeSession>): List<ClaudeSession> =
-        sessions.sortedWith(compareByDescending<ClaudeSession> { it.busy }.thenByDescending { it.createdAt })
+        sessions.sortedWith(compareByDescending<ClaudeSession> { it.running }.thenByDescending { it.createdAt })
 
     /** A folder as a phone writes it: the home folder becomes `~`, so long paths still end in the part that matters. */
     fun short(path: String, home: String? = null): String {
@@ -136,9 +136,15 @@ object Sessions {
 
     /** The quieter line under that: the model the CLI runs, and whether the folder is the project's own. */
     fun detail(session: ClaudeSession): String {
-        val model = modelLabel(session.model)
-        return if (session.followsProject) "$model   follows the project" else model
+        val command = session.command.trim().ifEmpty { DEFAULT_COMMAND }
+        return if (session.followsProject) "$command   follows the project" else command
     }
+
+    /** What a session runs when nothing else was asked for — the same line the PC uses. */
+    const val DEFAULT_COMMAND = "claude --dangerously-skip-permissions"
+
+    /** Whether the session's terminal is up: the only state a session has, because nothing else is wrapped around it. */
+    fun stateLine(session: ClaudeSession): String = if (session.running) "running" else "not running"
 
     /** Both lines as one, for anywhere with a single line to spend. */
     fun subtitle(session: ClaudeSession, home: String? = null): String = folderLabel(session, home) + "   " + detail(session)
