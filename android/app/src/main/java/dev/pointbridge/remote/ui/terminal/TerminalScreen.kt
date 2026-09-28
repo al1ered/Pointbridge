@@ -531,7 +531,9 @@ private fun androidx.compose.foundation.layout.ColumnScope.Session(
         // or types a command into the session below — there is no second channel, so what happens is
         // Claude Code's own command doing its own thing.
         val snap by nav.remote.snapshot.collectAsState()
-        val claude = snap?.takeIf { "claudeTerminals" in it.caps }?.sessions?.firstOrNull { it.terminal == session.id }
+        val claude = snap?.takeIf { "claudeTerminals" in it.caps }
+            ?.takeIf { it.settings.sessionChrome != false }      // Settings → Session terminal → Plain
+            ?.sessions?.firstOrNull { it.terminal == session.id }
         if (claude != null) {
             var commands by remember { mutableStateOf(false) }
             ClaudeBar(

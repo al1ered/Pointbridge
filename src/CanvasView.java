@@ -328,7 +328,10 @@ final class CanvasView {
             int members = home == null ? 1 : home.members.size();
             massBuffer[n * 3] = p.x;
             massBuffer[n * 3 + 1] = p.y;
-            massBuffer[n * 3 + 2] = members > 1 ? 1 + .12f * Math.min(members - 1, 6) : .75f;
+            // A Claude session is a bubble in its own right, so it pulls on the grid like one rather than
+            // like a stray agent — otherwise a workspace of sessions leaves the backdrop almost flat and
+            // the gravity look of the canvas disappears the moment you switch modes.
+            massBuffer[n * 3 + 2] = members > 1 ? 1 + .12f * Math.min(members - 1, 6) : app.claudeMode() ? 1.1f : .75f;
             n++;
         }
         return n;
@@ -433,9 +436,20 @@ final class CanvasView {
         if (ghost.count == 0) ghost = null;
     }
 
-    /** Glass shows only for groups: it fades in at two members (including a merge preview) and out at one. */
+    /**
+     * Glass shows for groups: it fades in at two members (including a merge preview) and out at one — a
+     * lone agent in Team mode is one logo on the backdrop, not a bubble.
+     *
+     * <p>CLAUDE MODE IS THE EXCEPTION, and it is not a special case so much as the same rule read
+     * properly: there every session is a bubble of its own and always will be, so "alone" is the only
+     * state it has. Left on the Team rule the workspace came out as bare logos on a flat grid — none of
+     * the glass, none of the refraction — which is not what the canvas looks like anywhere else.
+     */
+    private boolean glassAlways() { return app.claudeMode(); }
+
     private void easeGlass() {
-        for (Blob b : blobs) b.glass = app.ui.ease("bubble.glass." + b.bubble.id, b.solid() >= 2 ? 1 : 0, 14);
+        boolean lone = glassAlways();
+        for (Blob b : blobs) b.glass = app.ui.ease("bubble.glass." + b.bubble.id, b.solid() >= (lone ? 1 : 2) ? 1 : 0, 14);
         if (ghost != null) ghost.glass = app.ui.ease("bubble.glass." + GHOST.id, ghost.solid() >= 2 ? 1 : 0, 14);
     }
 

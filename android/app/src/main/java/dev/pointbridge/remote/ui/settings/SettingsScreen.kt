@@ -83,7 +83,7 @@ fun SettingsScreen(nav: Nav) {
         val current = mapOf("theme" to settings.theme, "backdrop" to settings.backdrop, "sounds" to settings.sounds,
             "reducedMotion" to settings.reducedMotion, "isolateRuns" to settings.isolateRuns, "discussionRounds" to settings.discussionRounds,
             "budget" to settings.budget, "nativeDefault" to settings.nativeDefault,
-            "processView" to settings.processView)
+            "processView" to settings.processView, "sessionChrome" to settings.sessionChrome)
         pending.keys.filter { current[it] == pending[it] }.forEach { pending.remove(it) }
     }
     fun set(key: String, value: Any) {
@@ -217,6 +217,15 @@ fun SettingsScreen(nav: Nav) {
                         Setting("Bubble discussions") {
                             val rounds = (pending["discussionRounds"] as? Int) ?: settings.discussionRounds
                             Segmented(listOf("Direct", "1 round", "2 rounds"), rounds.coerceIn(0, 2)) { set("discussionRounds", it) }
+                        }
+                    }
+                    // Claude mode: how much of Pointbridge is drawn around a session's terminal, here and on
+                    // the PC — it is one setting, so switching it on the phone switches it on both.
+                    if (claudeMode && settings.sessionChrome != null) {
+                        Hairline(color = p.hairline)
+                        Setting("Session terminal", "The wrapper's toolbar and menus, or the bare screen") {
+                            val wrapped = (pending["sessionChrome"] as? Boolean) ?: settings.sessionChrome
+                            Segmented(listOf("Wrapped", "Plain"), if (wrapped) 0 else 1) { set("sessionChrome", it == 0) }
                         }
                     }
                     if (settings.processView != null) {

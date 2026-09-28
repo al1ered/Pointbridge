@@ -288,6 +288,12 @@ data class Settings(
     val budget: Boolean = false,
     /** Whether new Claude agents start in native mode. Null from desktops without native mode at all. */
     val nativeDefault: Boolean? = null,
+    /**
+     * Whether a Claude session's terminal is drawn with Pointbridge's chrome around it — the resume
+     * picker, the CLI's commands as a menu, interrupt and the permission-mode key — or as the bare
+     * screen. Null from desktops without the wrapper at all.
+     */
+    val sessionChrome: Boolean? = null,
 )
 
 data class ChangeFile(val code: String, val badge: String, val path: String, val from: String?, val adds: Int, val dels: Int, val binary: Boolean)
@@ -497,6 +503,7 @@ object Parse {
                 settings.optBoolean("reducedMotion"), settings.optBoolean("isolateRuns", true), settings.optInt("discussionRounds", 1),
                 settings.str("processView"), settings.optBoolean("budget"),
                 if (settings.has("nativeDefault")) settings.optBoolean("nativeDefault") else null,
+                if (settings.has("sessionChrome")) settings.optBoolean("sessionChrome") else null,
             ),
             team = Team(
                 team.s("rootId"), team.optBoolean("unsaved"),

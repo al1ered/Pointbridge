@@ -252,7 +252,11 @@ internal class CanvasController {
         eased.animating = false
         var moving = integrate(t, dt, s)
         blobs = buildBlobs(t, dt, s)
-        for (b in blobs) b.glass = eased.ease("bubble.glass." + b.id, if (b.solid() >= 2) 1f else 0f, 14f, dt)
+        // Glass fades in at two members — except in Claude mode, where every session is a bubble of its
+        // own and always will be, so "alone" is the only state it has. On the Team rule the workspace
+        // came out as bare logos on a flat grid, which is the canvas nowhere else (CanvasView.easeGlass).
+        val lone = if (s.claudeMode) 1 else 2
+        for (b in blobs) b.glass = eased.ease("bubble.glass." + b.id, if (b.solid() >= lone) 1f else 0f, 14f, dt)
         ghost?.let { it.glass = eased.ease("bubble.glass.ghost", if (it.solid() >= 2) 1f else 0f, 14f, dt) }
         if (!fitted && w > 0 && blobs.isNotEmpty()) { fit(false); fitted = true }
         moving = easeCamera(dt) || moving
@@ -708,7 +712,8 @@ internal class CanvasController {
             val members = team.groupOf(a.id)?.members?.size ?: 1
             masses[massCount * 3] = p.x
             masses[massCount * 3 + 1] = p.y
-            masses[massCount * 3 + 2] = if (members > 1) 1 + .12f * min(members - 1, 6) else .75f
+            // A session pulls on the grid like the bubble it is, not like a stray agent.
+            masses[massCount * 3 + 2] = if (members > 1) 1 + .12f * min(members - 1, 6) else if (s.claudeMode) 1.1f else .75f
             massCount++
         }
 
