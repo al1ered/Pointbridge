@@ -2628,9 +2628,11 @@ final class RemoteServer {
             case "/v1/session/restart" -> {
                 String id = text(body, "id", 200), cli = optionalText(body, "cli", 200);
                 yield () -> {
-                    refuseWith(cli == null || cli.isBlank() ? app.restartSessionTerminal(id) : app.continueConversation(id, cli));
+                    // Follows what the project is showing: a chat points itself at that conversation (or
+                    // forgets the one it had), a terminal is started again with --resume (or without).
+                    refuseWith(cli == null || cli.isBlank() ? app.startFreshConversation(id) : app.continueConversation(id, cli));
                     ClaudeSessions.Session session = app.session(id);
-                    Terminals.Session shell = session == null ? null : app.sessionTerminal(id, false);
+                    Terminals.Session shell = session == null || !app.sessionsAreTerminals() ? null : app.sessionTerminal(id, false);
                     return shell == null ? null : shell.id;
                 };
             }

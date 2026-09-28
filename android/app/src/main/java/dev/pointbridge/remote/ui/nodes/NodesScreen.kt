@@ -312,12 +312,11 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     if (session != null) {
         items += MenuItem(R.drawable.ic_message_square, "Open") { nav.openSession(session) }
         items += MenuItem(R.drawable.ic_history, "Continue a conversation…") { nav.dialog = Dialog.Resume(id) }
-        items += MenuItem(R.drawable.ic_refresh_cw, "Run it again") {
+        val terminals = snap.settings.sessionView == "terminal"
+        items += MenuItem(R.drawable.ic_refresh_cw, if (terminals) "Run it again" else "Start a new conversation") {
             nav.run("/v1/session/restart", JSONObject().put("id", id)) { result ->
-                (result.text ?: result.data?.optString("id")?.takeIf { t -> t.isNotBlank() })?.let { t ->
-                    nav.terminalId = t
-                    nav.terminalOpen = true
-                }
+                val t = result.text ?: result.data?.optString("id")?.takeIf { x -> x.isNotBlank() }
+                if (t != null) { nav.terminalId = t; nav.terminalOpen = true } else nav.openChat("agent:$id")
             }
         }
         items += MenuItem(R.drawable.ic_sliders_horizontal, "Session settings…") { nav.dialog = Dialog.EditSession(id) }

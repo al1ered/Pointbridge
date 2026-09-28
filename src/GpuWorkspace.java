@@ -376,7 +376,7 @@ final class GpuWorkspace {
         ClaudeSessions.Session session = claude.add(name, folder == null ? "" : folder.strip());
         sessionsChanged();
         select(session.id());
-        if (claude.on()) focusSessionTerminal(); else openChatOfSelection();
+        if (claude.on() && sessionsAreTerminals()) focusSessionTerminal(); else openChatOfSelection();
         if (overlays != null) overlays.toast("New session " + session.name(), Overlays.OK);
         return session.id();
     }
@@ -550,7 +550,34 @@ final class GpuWorkspace {
         ClaudeSessions.Session session = claude.byId(id);
         if (session == null) return "There's no such session.";
         if (cliId == null || cliId.isBlank()) return "That conversation has no id.";
+        // How a conversation is carried on depends on what you are looking at. A CHAT points itself at
+        // that conversation and carries on typing into it; only a TERMINAL has to be started again with
+        // --resume. Doing the terminal's thing while the project is in chats is what dragged people into
+        // a terminal they had not asked for.
+        if (!sessionsAreTerminals()) {
+            String refused = attachSession(id, cliId);
+            if (refused == null) openChat(Conversations.agentKey(id));
+            return refused;
+        }
         return restartSessionTerminal(id, "--resume " + cliId.strip());
+    }
+
+    /**
+     * Starts this session's next message on a fresh Claude Code conversation: the chat forgets which one
+     * it was continuing, or the terminal runs its command again with nothing resumed.
+     */
+    String startFreshConversation(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        if (sessionsAreTerminals()) return restartSessionTerminal(id);
+        if (execution != null && execution.agentBusy(id)) return session.name() + " is working. Stop it first.";
+        if (execution instanceof TeamRunner runner) runner.setChatSession(storage, Conversations.agentKey(id), id, null);
+        chatsDirty = true;
+        dirty = true;
+        if (remote != null) remote.projectChanged();
+        openChat(Conversations.agentKey(id));
+        if (overlays != null) overlays.toast(session.name() + " starts a new conversation with your next message", Overlays.OK);
+        return null;
     }
 
     /** Runs a session's command again: its terminal is closed and a new one takes its place. Returns why not, or null. */
@@ -679,7 +706,7 @@ final class GpuWorkspace {
         sessionsChanged();
         if (claude.on()) {
             select(session.id());
-            openChatOfSelection();
+            if (sessionsAreTerminals()) focusSessionTerminal(); else openChatOfSelection();
         }
         if (overlays != null) overlays.toast(cli != null ? "Reopened " + session.name() + " — the next message continues where it left off"
                 : "Reopened " + session.name(), Overlays.OK);
@@ -1921,8 +1948,8 @@ final class GpuWorkspace {
 
     // ── Navigation hooks used by panels ───────────────────────────────────
 
-    /** Opens (and focuses) a chat: "agent:&lt;id&gt;" or "bubble:&lt;id&gt;". */
-    void openChat(String key) { chat.open(key); }
+    /** Opens (and focuses) a chat: "agent:&lt;id&gt;" or "bubble:&lt;id&gt;". Does nothing without a window. */
+    void openChat(String key) { if (chat != null) chat.open(key); }
 
     /** Opens a chat with text placed in its composer, e.g. a code reference from the editor. */
     void prefillChat(String key, String text) { chat.prefill(key, text); }

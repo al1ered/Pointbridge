@@ -715,10 +715,12 @@ private fun SessionEditor(nav: Nav, id: String?) {
                 nav.run("/v1/session/new", trimmed, quiet = true) { made ->
                     val newId = made.text ?: made.data?.optString("id")?.takeIf { it.isNotBlank() }
                     if (!made.ok || newId == null) { saving = false; return@run }
-                    // The name and folder make the session; the command follows in one update, then its terminal opens.
+                    // The name and folder make the session; the command follows in one update. Then it opens
+                    // where the project is looking — its chat, or its terminal (Settings → Sessions).
                     fun open() {
                         saving = false
                         if (nav.dialog is Dialog.EditSession) nav.dialog = null
+                        if (snapshot?.settings?.sessionView != "terminal") { nav.openChat("agent:$newId"); return }
                         nav.run("/v1/session/terminal", JSONObject().put("id", newId), quiet = true) { started ->
                             val terminal = started.text ?: started.data?.optString("id")?.takeIf { it.isNotBlank() }
                             if (started.ok && terminal != null) {
@@ -842,13 +844,18 @@ private fun ResumePicker(nav: Nav, id: String) {
         busy = true
         val body = JSONObject().put("id", id)
         if (cli != null) body.put("cli", cli)
+        // The PC does whichever the view needs — a chat carries the conversation on where it is, a
+        // terminal is started again on it. Only the second one has a terminal to open afterwards.
         nav.run("/v1/session/restart", body) { result ->
             busy = false
             if (!result.ok) return@run
             nav.dialog = null
-            (result.text ?: result.data?.optString("id")?.takeIf { it.isNotBlank() })?.let {
-                nav.terminalId = it
+            val terminal = result.text ?: result.data?.optString("id")?.takeIf { it.isNotBlank() }
+            if (terminal != null) {
+                nav.terminalId = terminal
                 nav.terminalOpen = true
+            } else {
+                nav.openChat("agent:$id")
             }
         }
     }

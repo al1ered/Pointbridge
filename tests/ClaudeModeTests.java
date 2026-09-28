@@ -30,6 +30,7 @@ public class ClaudeModeTests {
             attaching(project);
             terminals(project);
             statusLine();
+            continuingFollowsTheView(project);
             remote(project);
         } finally {
             Attachments.deleteTree(project);
@@ -330,6 +331,43 @@ public class ClaudeModeTests {
             check(again.claudeMode(), "the project opens in Claude mode");
             check(again.session(session.id()).command().equals("printf pointbridge-ready"), "with the command it was given");
             check(again.session(session.id()).terminal().equals(next.id), "and the terminal it was bound to: " + again.session(session.id()).terminal());
+        } finally {
+            app.terminals.closeAll();
+            app.terminals.shellOverride = null;
+        }
+    }
+
+    /**
+     * Carrying a conversation on, and starting a fresh one, do what the VIEW needs — and in chats that
+     * means no terminal is started at all. Opening a chat and landing in a terminal nobody asked for is
+     * the whole reason this is a test.
+     */
+    static void continuingFollowsTheView(Path parent) throws Exception {
+        ProjectStore store = new ProjectStore(Files.createTempDirectory("pointbridge-claude-view-"));
+        Path project = Files.createDirectories(parent.resolve("views"));
+        GpuWorkspace app = ProjectsTests.workspace(store, project);
+        app.execution = new TeamRunner(app);
+        check(app.setClaudeMode(true) == null, "the project switches to Claude mode");
+        check(!app.sessionsAreTerminals(), "and sessions are chats by default");
+        String id = app.sessions().getFirst().id();
+        app.terminals.shellOverride = List.of("/bin/sh");
+        try {
+            check(app.continueConversation(id, "cli-conversation-1") == null, "a chat carries a conversation on");
+            check("cli-conversation-1".equals(app.cliSessionOf(id)), "by pointing itself at it: " + app.cliSessionOf(id));
+            check(app.terminalOfSession(id) == null, "and NOT by opening a terminal");
+
+            check(app.startFreshConversation(id) == null, "a chat can start a new conversation");
+            check(app.cliSessionOf(id) == null, "which is the one it forgets: " + app.cliSessionOf(id));
+            check(app.terminalOfSession(id) == null, "still with no terminal anywhere");
+
+            // Terminals: the same two actions, now as the terminal things they are.
+            app.setSessionView(ClaudeSessions.TERMINAL);
+            check(app.sessionsAreTerminals(), "the project can show terminals instead");
+            check(app.continueConversation(id, "cli-conversation-2") == null, "a terminal carries one on by resuming");
+            Terminals.Session shell = app.terminalOfSession(id);
+            check(shell != null, "which does open a terminal");
+            check(app.startFreshConversation(id) == null, "and a fresh one runs the command again");
+            check(app.terminalOfSession(id) != shell, "in a new terminal: " + app.terminalOfSession(id));
         } finally {
             app.terminals.closeAll();
             app.terminals.shellOverride = null;

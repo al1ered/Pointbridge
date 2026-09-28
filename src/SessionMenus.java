@@ -35,10 +35,14 @@ final class SessionMenus {
         items.add(Overlays.Item.sub("activity", "Effort", () -> choices(app, session, Providers.byId("claude").efforts(), false)));
         items.add(Overlays.Item.divider());
         // The command is run as written, in that folder, with nothing added: this is the whole of what Pointbridge does.
-        items.add(Overlays.Item.of("terminal", "Command…", () -> app.overlays.prompt("Command", "Run as written, in the session's folder.",
+        items.add(Overlays.Item.of("terminal", "Command…", () -> app.overlays.prompt("Command",
+                app.sessionsAreTerminals() ? "Run as written, in the session's folder."
+                        : "Run as written when sessions are shown as terminals (Settings → Sessions).",
                 session.command(), "Save", ClaudeSessions.DEFAULT_COMMAND, 400,
                 command -> report(app, app.setSessionCommand(session.id(), command.equals("—") ? "" : command)))));
-        items.add(Overlays.Item.of("refresh-cw", "Run it again", () -> report(app, app.restartSessionTerminal(session.id()))));
+        boolean terminals = app.sessionsAreTerminals();
+        items.add(Overlays.Item.of("refresh-cw", terminals ? "Run it again" : "Start a new conversation",
+                () -> report(app, app.startFreshConversation(session.id()))));
         items.add(Overlays.Item.of("history", "Continue a conversation…", () -> conversations(app, session, x, y)));
         items.add(Overlays.Item.divider());
         items.add(Overlays.Item.danger("x", "Close session", () -> report(app, app.closeSession(session.id()))));
@@ -109,7 +113,7 @@ final class SessionMenus {
                     return;
                 }
                 List<Overlays.Item> items = new ArrayList<>();
-                items.add(Overlays.Item.of("plus", "Start a new conversation", () -> report(app, app.restartSessionTerminal(session.id()))));
+                items.add(Overlays.Item.of("plus", "Start a new conversation", () -> report(app, app.startFreshConversation(session.id()))));
                 items.add(Overlays.Item.divider());
                 for (ClaudeStore.Conversation c : found.subList(0, Math.min(PICKER, found.size()))) {
                     String label = (c.first().isBlank() ? "(no message yet)" : c.first())
