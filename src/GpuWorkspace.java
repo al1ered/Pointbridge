@@ -766,7 +766,10 @@ final class GpuWorkspace {
      * the next message will go. What Pointbridge doesn't do is claim them as its own: the CLI still owns
      * the conversation, and a message typed here continues it with {@code --resume} exactly as before.
      */
-    private void loadHistory(String id, String cli) {
+    private void loadHistory(String id, String cli) { loadHistory(id, cli, false); }
+
+    /** {@code reopened} means nothing was said about it yet: the marker line comes from here instead. */
+    private void loadHistory(String id, String cli, boolean reopened) {
         Path folder = sessionFolder(id);
         if (folder == null) return;
         String key = Conversations.agentKey(id);
@@ -774,14 +777,16 @@ final class GpuWorkspace {
         Thread.ofVirtual().name("pointbridge-claude-history").start(() -> {
             List<ClaudeStore.Past> past = ClaudeStore.history(root, folder, cli, ClaudeStore.HISTORY);
             post(() -> {
-                // Still the same conversation? A second Continue while this one was reading wins.
-                if (!cli.equals(cliSessionOf(id))) return;
+                // Still the same conversation, and still nothing in the chat? A second Continue while
+                // this one was reading wins, and a message typed meanwhile is not something to bury.
+                if (!cli.equals(cliSessionOf(id)) || !conversations.thread(key).messages.isEmpty() && reopened) return;
                 if (past.isEmpty()) {
-                    postMessage(key, "system", "Nothing of it could be read back, so this chat carries on from what you type next.",
+                    if (!reopened) postMessage(key, "system", "Nothing of it could be read back, so this chat carries on from what you type next.",
                             Conversations.Kind.SYSTEM);
                 } else {
-                    postMessage(key, "system", "The last " + past.size() + (past.size() == 1 ? " message" : " messages")
-                            + " of it are below; the rest stays in Claude Code.", Conversations.Kind.SYSTEM);
+                    postMessage(key, "system", (reopened ? "Carrying on Claude Code conversation " + cli + " — its last "
+                            : "The last ") + past.size() + (past.size() == 1 ? " message" : " messages")
+                            + (reopened ? " are below." : " of it are below; the rest stays in Claude Code."), Conversations.Kind.SYSTEM);
                     for (ClaudeStore.Past p : past) postMessage(key, p.user() ? "user" : id, p.text(), Conversations.Kind.TEXT);
                 }
                 chatsDirty = true;
@@ -1988,7 +1993,24 @@ final class GpuWorkspace {
     // ── Navigation hooks used by panels ───────────────────────────────────
 
     /** Opens (and focuses) a chat: "agent:&lt;id&gt;" or "bubble:&lt;id&gt;". Does nothing without a window. */
-    void openChat(String key) { if (chat != null) chat.open(key); }
+    void openChat(String key) {
+        if (chat != null) chat.open(key);
+        reloadHistoryIfEmpty(key);
+    }
+
+    /**
+     * A session's chat that is pointed at a Claude Code conversation but has nothing in it reads that
+     * conversation back in. That is what makes "continue" stick: the chat remembers which conversation
+     * it is on (in {@code chats/sessions.properties}, so it survives a restart), and opening it shows
+     * that conversation again rather than an empty box you have to carry on from blind.
+     */
+    private void reloadHistoryIfEmpty(String key) {
+        if (!claude.on() || !Conversations.agentKey(Conversations.targetId(key)).equals(key)) return;
+        String id = Conversations.targetId(key);
+        if (claude.byId(id) == null || !conversations.thread(key).messages.isEmpty()) return;
+        String cli = cliSessionOf(id);
+        if (cli != null && !cli.isBlank()) loadHistory(id, cli, true);
+    }
 
     /** Opens a chat with text placed in its composer, e.g. a code reference from the editor. */
     void prefillChat(String key, String text) { chat.prefill(key, text); }

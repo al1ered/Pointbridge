@@ -359,7 +359,8 @@ private fun Conversation(nav: Nav, key: String) {
             when {
                 !history.loaded && history.error == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner(22.dp) }
                 // A question or a running turn is content: a permission card in a chat with no messages must still show.
-                history.loaded && list.isEmpty() -> Empty(snap.team, key, group, id, summary?.title ?: "")
+                history.loaded && list.isEmpty() ->
+                    Empty(snap.team, key, group, id, summary?.title ?: "", nav, if (snap.claudeMode) snap.session(id) else null)
                 else -> LazyColumn(Modifier.fillMaxSize(), state = state, reverseLayout = true, contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 10.dp, bottom = 12.dp)) {
                     itemsIndexed(list, key = { _, it -> it.key }) { index, item ->
                         val older = list.getOrNull(index + 1)
@@ -522,14 +523,28 @@ private val CLAUDE_COMMANDS = listOf(
 )
 
 @Composable
-private fun Empty(team: Team, key: String, group: Boolean, id: String, title: String) {
-    val text = if (group) {
-        if (team.root?.id == id) "Requests you send here are split into jobs for the team." else "Jobs for $title show up here."
-    } else "Messages here go straight to $title."
+private fun Empty(team: Team, key: String, group: Boolean, id: String, title: String, nav: Nav? = null, session: dev.pointbridge.remote.net.ClaudeSession? = null) {
+    // A session's chat with nothing in it has not been pointed at a conversation yet, and the folder
+    // almost certainly has one worth carrying on. Offering it here is the difference between "no
+    // messages" and somewhere to start.
+    val offer = session != null && session.cli.isNullOrBlank() && nav != null
+    val text = when {
+        group -> if (team.root?.id == id) "Requests you send here are split into jobs for the team." else "Jobs for $title show up here."
+        session != null && !session.cli.isNullOrBlank() -> "Carrying on the conversation it was pointed at — type to continue it."
+        session != null -> "Type to start a conversation with Claude Code here, or carry one on that this folder already has."
+        else -> "Messages here go straight to $title."
+    }
     Column(Modifier.fillMaxSize().padding(40.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Pill("No messages here yet")
+        Pill(if (offer) "Nothing carried on yet" else "No messages here yet")
         Spacer(Modifier.height(12.dp))
         Txt(text, Size.secondary, pal.text3, maxLines = 3, style = style(Size.secondary).copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center))
+        if (offer) {
+            Spacer(Modifier.height(18.dp))
+            dev.pointbridge.remote.ui.common.Button("Continue a conversation…",
+                kind = dev.pointbridge.remote.ui.common.ButtonKind.PRIMARY, icon = R.drawable.ic_history) {
+                nav!!.dialog = Dialog.Resume(id)
+            }
+        }
     }
 }
 

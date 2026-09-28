@@ -1199,22 +1199,38 @@ final class ChatPanel {
 
     private void drawEmpty(String key, float x, float top, float w, float h) {
         GpuContext gpu = app.gpu;
+        Ui ui = app.ui;
         String name = title(key);
+        String id = Conversations.targetId(key);
+        // A Claude session with an empty chat is a session that has not been pointed at a conversation
+        // yet. Offering it here is the whole difference between "no messages" and somewhere to start:
+        // the CLI almost certainly HAS conversations for that folder, and one of them is probably the
+        // one you meant to carry on.
+        boolean session = !Conversations.isBubble(key) && app.claudeMode() && app.session(id) != null;
         String text;
         if (Conversations.isBubble(key)) {
             var b = app.layout.byId(Conversations.targetId(key));
             text = b != null && b == app.layout.root() ? "Requests you send here are split into jobs for the team." : "Jobs for " + name + " show up here.";
+        } else if (session) {
+            text = app.cliSessionOf(id) != null
+                    ? "Carrying on the conversation it was pointed at — type to continue it."
+                    : "Type to start a conversation with Claude Code here, or carry one on that this folder already has.";
         } else {
             text = "Messages here go straight to " + name + ".";
         }
         float cy = top + h / 2;
-        pill("No messages here yet", x + w / 2, cy - 22);
+        pill(session && app.cliSessionOf(id) == null ? "Nothing carried on yet" : "No messages here yet", x + w / 2, cy - 22);
         List<String> lines = gpu.wrap(text, Math.min(w - PAD * 2, 280), 12, GpuContext.REGULAR);
         float ly = cy + 10;
         for (String line : lines) {
             gpu.textMid(line, x + (w - gpu.textWidth(line, 12, GpuContext.REGULAR)) / 2, ly + 8, 12, Ui.TEXT_3, GpuContext.REGULAR);
             ly += 17;
         }
+        if (!session || app.cliSessionOf(id) != null) return;
+        float bw = gpu.textWidth("Continue a conversation…", 12, GpuContext.MEDIUM) + 30, bx = x + (w - bw) / 2;
+        final float by = ly + 14;
+        ui.button("chat.empty.resume", "Continue a conversation…", bx, by, bw, 32, false, true,
+                () -> app.resumeMenu(id, bx, by + 36));
     }
 
     // ── What agents did ───────────────────────────────────────────────────

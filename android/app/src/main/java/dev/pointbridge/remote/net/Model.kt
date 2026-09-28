@@ -325,6 +325,8 @@ data class ClaudeSession(
     val command: String = "",
     /** The PC terminal it runs in, once it has been started, and whether that terminal is still alive. */
     val terminal: String? = null, val running: Boolean = false,
+    /** The Claude Code conversation this session's chat is carrying on, or null when it starts a fresh one. */
+    val cli: String? = null,
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking"
     val chatKey: String get() = "agent:$id"
@@ -683,6 +685,7 @@ object Parse {
         o.s("id"), o.s("name"), o.s("dir"), o.s("folder"), o.s("model"), o.s("effort"), o.s("args"),
         o.optLong("createdAt"), o.str("status"), o.str("doing"),
         o.s("command"), o.str("terminal")?.takeIf { it.isNotBlank() }, o.optBoolean("running"),
+        o.str("cli")?.takeIf { it.isNotBlank() },
     )
 
     fun conversations(o: JSONObject): List<Conversation> =
