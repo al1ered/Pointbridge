@@ -248,10 +248,15 @@ phone (`/v1/mode`). Both modes keep their own files, so switching back finds the
   command, when it was closed) and leaves its terminal running. **Reopen** puts it back with the same id. **Delete for
   good…** — the only destructive action, behind a confirm — drops the record and ends its terminal; Claude Code's own
   record of its conversations, the folder and anything it wrote are left alone.
-- **Continuing a conversation the CLI already has.** The ⚙ menu's *Continue a conversation…* lists what Claude Code has
-  for that session's folder — conversations started here, and ones started in a plain terminal — with the first message,
-  when it last changed and how much was said; picking one starts the session again as `<command> --resume <id>`, which is
-  what you would type. `ClaudeStore` reads `~/.claude/projects/<folder>/<session-id>.jsonl` (`$CLAUDE_CONFIG_DIR`
+- **Continuing a conversation the CLI already has, WITH the conversation.** *Continue a conversation…* (the chat's
+  history button, the ⚙ menu) lists what Claude Code has for that session's folder — conversations started here, and
+  ones started in a plain terminal — with the first message, when it last changed and how much was said. In chats,
+  picking one points the chat at that conversation AND loads it: the last 60 things said, read back out of the CLI's own
+  store, oldest first, under a line naming the conversation and saying the rest stays in the CLI. Tool calls, results,
+  thinking and the CLI's bookkeeping carry no text and are left out; what is left is what a person said and what came
+  back. `ClaudeStore.history` reads from the front keeping only a window of the newest turns, so a 1,330-message file's
+  last page comes back in under a tenth of a second. With terminals on, picking one starts the session again as
+  `<command> --resume <id>`, which is what you would type. `ClaudeStore` reads `~/.claude/projects/<folder>/<session-id>.jsonl` (`$CLAUDE_CONFIG_DIR`
   honoured), where `<folder>` is the working folder with everything but letters and digits turned into `-`; when that
   guess doesn't exist it finds the folder whose conversations say they ran there. It is **read-only** — nothing is
   created, written or deleted in the CLI's store — and it reads at most 16 MB from the front of a file, so a count past
