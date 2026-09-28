@@ -83,7 +83,8 @@ fun SettingsScreen(nav: Nav) {
         val current = mapOf("theme" to settings.theme, "backdrop" to settings.backdrop, "sounds" to settings.sounds,
             "reducedMotion" to settings.reducedMotion, "isolateRuns" to settings.isolateRuns, "discussionRounds" to settings.discussionRounds,
             "budget" to settings.budget, "nativeDefault" to settings.nativeDefault,
-            "processView" to settings.processView, "sessionChrome" to settings.sessionChrome)
+            "processView" to settings.processView, "sessionChrome" to settings.sessionChrome,
+            "sessionView" to settings.sessionView)
         pending.keys.filter { current[it] == pending[it] }.forEach { pending.remove(it) }
     }
     fun set(key: String, value: Any) {
@@ -221,6 +222,15 @@ fun SettingsScreen(nav: Nav) {
                     }
                     // Claude mode: how much of Pointbridge is drawn around a session's terminal, here and on
                     // the PC — it is one setting, so switching it on the phone switches it on both.
+                    if (claudeMode && settings.sessionView != null) {
+                        Hairline(color = p.hairline)
+                        Setting("New sessions open as", "A chat here, or Claude Code's own screen in a terminal") {
+                            val view = (pending["sessionView"] as? String) ?: settings.sessionView
+                            Segmented(listOf("Chat", "Terminal"), if (view == "terminal") 1 else 0) {
+                                set("sessionView", if (it == 1) "terminal" else "chat")
+                            }
+                        }
+                    }
                     if (claudeMode && settings.sessionChrome != null) {
                         Hairline(color = p.hairline)
                         Setting("Session terminal", "The wrapper's toolbar and menus, or the bare screen") {

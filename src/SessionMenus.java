@@ -29,6 +29,12 @@ final class SessionMenus {
         items.add(Overlays.Item.of("folder-git-2", "Follow the project folder",
                 () -> report(app, app.setSessionDir(session.id(), ""))).disabledWhen(session.dir().isBlank() ? "This session already runs in the project folder." : null));
         items.add(Overlays.Item.divider());
+        // The two views of the same conversation.
+        items.add(Overlays.Item.toggle("message-square", "Show as chat", () -> !session.terminalView(),
+                () -> report(app, app.setSessionView(session.id(), ClaudeSessions.CHAT)), null));
+        items.add(Overlays.Item.toggle("square-terminal", "Show as terminal", session::terminalView,
+                () -> report(app, app.setSessionView(session.id(), ClaudeSessions.TERMINAL)), null));
+        items.add(Overlays.Item.divider());
         // The command is run as written, in that folder, with nothing added: this is the whole of what Pointbridge does.
         items.add(Overlays.Item.of("terminal", "Command…", () -> app.overlays.prompt("Command", "Run as written, in the session's folder.",
                 session.command(), "Save", ClaudeSessions.DEFAULT_COMMAND, 400,

@@ -271,8 +271,14 @@ final class TerminalPanel {
             // doing the same thing, with somewhere to click. Settings turns it off for the bare screen.
             boolean chrome = app.sessionChrome;
             boolean live = active() != null && active().running();
+            String pinnedId = pinnedSession;
             right -= 24;
             ui.iconButton(focus + ".restart", "refresh-cw", right, cy - 12, 24, 14, "Run the command again", pinnedRestart);
+            if (pinnedId != null) {
+                right -= 28;
+                ui.iconButton(focus + ".chat", "message-square", right, cy - 12, 24, 14,
+                        "Show this session as a chat — same conversation", () -> app.toggleSessionView(pinnedId));
+            }
             if (!chrome) return right - 8;
             String session = pinnedSession;
             float menuY = cy + 16;

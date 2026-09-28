@@ -208,9 +208,17 @@ Sessions are written to Claude Code's own store, so `claude --resume` in that fo
 Switch it per project in Settings → *This project works as*, from the chip beside the Sessions/Code switch, or from the
 phone (`/v1/mode`). Both modes keep their own files, so switching back finds the team where you left it.
 
+- **Two windows on the same session.** A session is shown as a **chat** — Pointbridge's own, where you type a
+  message and the answer arrives as messages with the CLI's thinking, tool calls, permission and plan cards under
+  them — or as its **terminal**, which is Claude Code's own screen in a pty. The switch is a button in either header,
+  a row in the session's menu, and Settings → *New sessions open as* picks what a new one opens in. It is a window,
+  not a mode: both end up in Claude Code's own store, so switching hands the conversation over (to the terminal with
+  `--resume`, back from it by attaching to the newest conversation that folder has) and nothing about the model, the
+  prompt or the tools changes with the view.
 - **The layout is the workspace you already have.** The sessions ARE the bubbles: one per session, named, with what it
-  is doing right now under it, on the same canvas with the same physics. Below them, where the Live panel sits in Team
-  mode, is the selected session's terminal at the full width. Clicking a bubble switches the terminal to it and hands it
+  is doing right now under it, on the same canvas with the same physics. Beside them is the session you picked: a chat
+  down the right where a team's chats are, or — when it is showing its terminal, which wants the width — across the
+  bottom where the Live panel sits in Team mode. Clicking a bubble switches the terminal to it and hands it
   the keyboard; right-clicking one is that session's menu (rename, folder, command, resume, close). *Code* still
   switches the top half to the editor.
 - **What each session is doing** comes off its own terminal — Claude Code prints a status line while it works, and the

@@ -310,7 +310,12 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     // applies — there is no team to lead, no bubble to move it to and no chat of ours to open.
     val session = if (snap.claudeMode) snap.session(id) else null
     if (session != null) {
-        items += MenuItem(R.drawable.ic_square_terminal, "Open terminal") { nav.openSession(session) }
+        items += MenuItem(R.drawable.ic_message_square, "Open") { nav.openSession(session) }
+        // The same conversation, the other window.
+        items += MenuItem(
+            if (session.terminalView) R.drawable.ic_message_square else R.drawable.ic_square_terminal,
+            if (session.terminalView) "Show as chat" else "Show as terminal",
+        ) { nav.showSessionAs(session, !session.terminalView) }
         items += MenuItem(R.drawable.ic_history, "Continue a conversation…") { nav.dialog = Dialog.Resume(id) }
         items += MenuItem(R.drawable.ic_refresh_cw, "Run it again") {
             nav.run("/v1/session/restart", JSONObject().put("id", id)) { result ->

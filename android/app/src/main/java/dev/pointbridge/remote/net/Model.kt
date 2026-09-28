@@ -294,6 +294,8 @@ data class Settings(
      * screen. Null from desktops without the wrapper at all.
      */
     val sessionChrome: Boolean? = null,
+    /** What a NEW session opens as: "chat" or "terminal". Null from desktops with only the one window. */
+    val sessionView: String? = null,
 )
 
 data class ChangeFile(val code: String, val badge: String, val path: String, val from: String?, val adds: Int, val dels: Int, val binary: Boolean)
@@ -321,10 +323,16 @@ data class ClaudeSession(
     val status: String?, val doing: String?,
     /** What the session runs, as written: `claude --dangerously-skip-permissions` unless the user changed it. */
     val command: String = "",
+    /**
+     * Which of its two windows this session is showing: `chat` (Pointbridge's, driving the CLI) or
+     * `terminal` (Claude Code's own screen). The same conversation either way.
+     */
+    val view: String = "chat",
     /** The PC terminal it runs in, once it has been started, and whether that terminal is still alive. */
     val terminal: String? = null, val running: Boolean = false,
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking"
+    val terminalView: Boolean get() = view == "terminal"
     val chatKey: String get() = "agent:$id"
     /** Whether this session follows the project's folder rather than one the user picked. */
     val followsProject: Boolean get() = dir.isBlank()
@@ -504,6 +512,7 @@ object Parse {
                 settings.str("processView"), settings.optBoolean("budget"),
                 if (settings.has("nativeDefault")) settings.optBoolean("nativeDefault") else null,
                 if (settings.has("sessionChrome")) settings.optBoolean("sessionChrome") else null,
+                settings.str("sessionView"),
             ),
             team = Team(
                 team.s("rootId"), team.optBoolean("unsaved"),
@@ -679,7 +688,7 @@ object Parse {
     fun session(o: JSONObject) = ClaudeSession(
         o.s("id"), o.s("name"), o.s("dir"), o.s("folder"), o.s("model"), o.s("effort"), o.s("args"),
         o.optLong("createdAt"), o.str("status"), o.str("doing"),
-        o.s("command"), o.str("terminal")?.takeIf { it.isNotBlank() }, o.optBoolean("running"),
+        o.s("command"), o.s("view", "chat"), o.str("terminal")?.takeIf { it.isNotBlank() }, o.optBoolean("running"),
     )
 
     fun conversations(o: JSONObject): List<Conversation> =

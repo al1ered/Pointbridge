@@ -131,9 +131,9 @@ The snapshot, the same object the `state` event carries:
   which is the most reassuring possible wrong answer. A window past its cap reads `100`. Amber from 75%, red from 90%.
 - `caps` lists what this desktop understands beyond 0.9.9, so one phone can talk to both: `stopModes` (`/v1/run/stop`
   never kills unless asked, and answers `message`/`acted`), `limits`, `questions` (`asks` carry the fields above and
-  `/v1/ask/answer` exists), `claudeMode` (the project can be a list of Claude Code sessions) and `claudeTerminals` (a
-  session **is** a terminal: open it with `/v1/session/terminal` instead of chatting to it — see
-  [Claude mode](#claude-mode)). An older desktop sends no `caps` at all: treat it as `[]`.
+  `/v1/ask/answer` exists), `claudeMode` (the project can be a list of Claude Code sessions), `claudeTerminals` (a
+  session can be a terminal, opened with `/v1/session/terminal`) and `sessionViews` (each session says which of its two
+  windows it is in and `/v1/session/view` switches it — see [Claude mode](#claude-mode)). An older desktop sends no `caps` at all: treat it as `[]`.
 - `icon` is the provider icon name from `Icons.provider(provider, model)` without the `providers/`
   prefix: claude, openai, gemini, qwen, mistral, grok, deepseek, opencode.
 - `x`/`y` are world units (rounded to 0.5) as the desktop's physics has them right now. Bubble `x`/`y` is
@@ -784,6 +784,8 @@ they hold turns, usually one. Absent otherwise.
 ### Snapshot
 - `settings` gains `"processView": "collapsed"`: how the desktop shows turns under messages (`collapsed`, `expanded`
   or `hidden`); phones may follow it. Set it with `/v1/settings` `{"processView": "expanded"}` (else `400`).
+- `settings` carries `"sessionView": "chat"`: what a NEW session opens as (`chat` or `terminal`). Set it with
+  `/v1/settings` `{"sessionView": "terminal"}` (else `400`).
 - `settings` also carries `"sessionChrome": true`: whether a Claude session's terminal is drawn with Pointbridge's
   chrome around it — the resume picker, the CLI's commands as a menu, interrupt and the permission-mode key — or as the
   bare screen. Set it with `/v1/settings` `{"sessionChrome": false}`. A phone that draws its own wrapper over the
@@ -950,10 +952,10 @@ A project is in one of two modes, and the snapshot says which:
 ```
 
 - **`"team"`** — everything above: agents, bubbles, jobs, plans, reports, consults.
-- **`"claude"`** — no coworking, and no chat of ours. The project is a list of **Claude Code sessions**, and a session is
-  a **terminal** running `claude --dangerously-skip-permissions` in a folder. The phone opens that terminal (below) and
-  shows the CLI's own interface through the terminal endpoints; it does not send it chat messages. There is no canvas, no
-  routing, no planning and no job with several agents in it.
+- **`"claude"`** — no coworking. The project is a list of **Claude Code sessions**, each `claude` running in a folder,
+  and each shown either as a chat (`agent:<id>`, `/v1/chat/send`) or as its terminal (the terminal endpoints) — see
+  `view` below. The canvas is still there and the sessions are its bubbles; what is gone is routing, planning and any
+  job with several agents in it.
 
 A desktop that says `claudeTerminals` in `caps` runs sessions this way. On one that doesn't, a session is a wrapped chat
 at `agent:<id>` as it was in 0.11 — see [Native Claude mode](#native-claude-mode) — so a phone should check the
@@ -984,6 +986,9 @@ all happen inside the terminal, so `asks`, `run` and the usage meter say nothing
   to it, and the session's `session` object (slash commands included) is on that agent in `team.agents`.
 - `dir` is what the user chose: `""` means *follow the project*. `folder` is the absolute folder the session actually runs
   in, resolved for display.
+- `view` is which of its two windows the session is showing: `"chat"` (Pointbridge's chat at `agent:<id>`, driven by
+  `/v1/chat/send`) or `"terminal"` (Claude Code's own screen, through the terminal endpoints). Switch it with
+  `/v1/session/view`; the conversation carries over either way. A desktop that says `sessionViews` in `caps` has both.
 - `command` is what the session runs, as written — `claude --dangerously-skip-permissions` unless the user changed it.
   It is run by a login shell in `folder`, with nothing added.
 - `terminal` is the id of the terminal it runs in (use it with the terminal endpoints), or `null` when it isn't running;
@@ -1012,6 +1017,7 @@ all happen inside the terminal, so `asks`, `run` and the usage meter say nothing
 | `/v1/mode` | `{"mode":"claude"\|"team"}` | switches the project's mode. The mode being left is saved first and the other is re-read from disk, so the team and the sessions can never overwrite each other. `ok:false` with `Something is running. Stop it or wait for it to finish before switching modes.` while a turn is running; `400` for any other `mode` |
 | `/v1/session/new` | `{"name"?,"dir"?}` | a new session. `dir` is a folder on the PC (absolute; `""` or absent follows the project) and must exist and be readable, else `ok:false` with `“…” isn't a folder.` / `“…” can't be read.`. A repeated name gets a number. Answers `data: "<id>"` |
 | `/v1/session/update` | `{"id","name"?,"dir"?,"command"?,"model"?,"effort"?,"args"?}` | changes only the fields given. A `dir` that isn't a readable folder is refused before anything is applied; it is also refused while that session is working (`… is working. Stop it first.`), and `args` must split shell-style, else `400`. `command` of `""` puts `claude --dangerously-skip-permissions` back; it applies the next time the session starts |
+| `/v1/session/view` | `{"id","view":"chat"\|"terminal"}` | shows the session as a chat or as its terminal. Going to the terminal starts it on the conversation the chat was having (`--resume`); coming back attaches the chat to the newest conversation that folder has, so neither direction loses the thread. Answers the terminal's id in `data` when it lands on one; `400` for any other `view` |
 | `/v1/session/terminal` | `{"id"}` | the terminal the session runs in, started in its folder if it isn't running. Answers `data: {"id": "<terminal id>"}` for the terminal endpoints (`/v1/terminal/stream`, `/v1/terminal/input`, …). `ok:false` when the folder is gone or the terminal limit is reached |
 | `/v1/session/restart` | `{"id","cli"?}` | runs the session's command again in a new terminal: the old one is closed and the new id comes back in `data`. With `cli` (a conversation id from `/v1/session/conversations`) it starts as `<command> --resume <cli>`, which is what a terminal would type |
 | `/v1/session/close` | `{"id"}` | closes a session and *keeps* it. It leaves `sessions`, joins `closedSessions` with `closedAt`, and its chat at `agent:<id>` and its `cli` conversation are kept, not deleted — nothing is lost and `/v1/session/reopen` brings it all back. **Its terminal keeps running**, so reopening finds the conversation where it was. Refused while it is working (`… is working. Stop it first.`) |

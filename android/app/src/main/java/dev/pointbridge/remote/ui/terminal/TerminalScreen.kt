@@ -537,6 +537,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.Session(
         if (claude != null) {
             var commands by remember { mutableStateOf(false) }
             ClaudeBar(
+                onChat = { nav.showSessionAs(claude, false) },
                 onResume = { nav.dialog = Dialog.Resume(claude.id) },
                 onCommands = { commands = true },
                 onEsc = { haptic(); press("escape") },
@@ -599,13 +600,15 @@ private val CLAUDE_COMMANDS = listOf(
 
 /** The wrapper's row over a Claude session's terminal: resume, its commands, interrupt, permission mode. */
 @Composable
-private fun ClaudeBar(onResume: () -> Unit, onCommands: () -> Unit, onEsc: () -> Unit, onPlan: () -> Unit) {
+private fun ClaudeBar(onChat: () -> Unit, onResume: () -> Unit, onCommands: () -> Unit, onEsc: () -> Unit, onPlan: () -> Unit) {
     val p = pal
     Row(
         Modifier.fillMaxWidth().background(p.panel).padding(start = 6.dp, end = 6.dp, top = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // The same session as a chat — the other window on the same conversation.
+        BarChip("Chat", R.drawable.ic_message_square, Modifier.weight(1f), onChat)
         BarChip("Resume", R.drawable.ic_history, Modifier.weight(1f), onResume)
         BarChip("Commands", R.drawable.ic_square_terminal, Modifier.weight(1f), onCommands)
         BarChip("Esc", R.drawable.ic_square, Modifier.weight(1f), onEsc)

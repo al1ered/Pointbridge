@@ -522,8 +522,17 @@ final class ChatPanel {
 
         float tx = x + 34 + HEADER_AVATAR + 8;
         float edit = x + w - 8 - 24;
-        Runnable onEdit = group ? () -> renameBubble(id) : () -> app.overlays.agentEditor(id);
-        ui.iconButton("chat.header.edit", "pencil", edit, cy - 12, 24, 13, group ? "Rename bubble" : "Agent settings\tE", onEdit);
+        // A Claude session has two views and this chat is one of them; the other is a button away.
+        boolean session = !group && app.claudeMode() && app.session(id) != null;
+        if (session) {
+            ui.iconButton("chat.header.terminal", "square-terminal", edit, cy - 12, 24, 14,
+                    "Show this session as its terminal — same conversation", () -> app.toggleSessionView(id));
+            edit -= 28;
+        }
+        Runnable onEdit = session ? () -> app.sessionMenu(id, x + w - 40, cy + 16)
+                : group ? () -> renameBubble(id) : () -> app.overlays.agentEditor(id);
+        ui.iconButton("chat.header.edit", session ? "settings" : "pencil", edit, cy - 12, 24, 13,
+                session ? "Session: name, folder, command" : group ? "Rename bubble" : "Agent settings\tE", onEdit);
         float room = edit - 8 - tx;
         String name = gpu.ellipsize(title(key), room * .6f, Ui.TITLE_SIZE, GpuContext.MEDIUM);
         gpu.textMid(name, tx, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);

@@ -56,7 +56,7 @@ final class RemoteServer {
      * What this desktop understands beyond 0.9.9, for phones that talk to both. Only what is actually implemented belongs
      * here: a phone gates its new screens on these.
      */
-    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode", "claudeTerminals");
+    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode", "claudeTerminals", "sessionViews");
 
     private static final class Refused extends RuntimeException {
         Refused(String message) { super(message); }
@@ -1538,7 +1538,7 @@ final class RemoteServer {
                 .key("nativeDefault").value(app.nativeDefault)
                 .key("effortFromDifficulty").value(app.effortFromDifficulty)
                 .key("processView").value(GpuWorkspace.processViewName(app.processView))
-                .key("sessionChrome").value(app.sessionChrome).end();
+                .key("sessionChrome").value(app.sessionChrome).key("sessionView").value(app.sessionView).end();
 
         // Agent turns running now (their steps come from /v1/chat/process and process events).
         out.key("processes").beginArray();
@@ -1590,7 +1590,7 @@ final class RemoteServer {
             Terminals.Session shell = app.sessionTerminal(session.id(), false);
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
-                    .key("command").value(session.command())
+                    .key("command").value(session.command()).key("view").value(session.view())
                     .key("terminal").value(shell == null ? null : shell.id).key("running").value(shell != null && shell.running())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
                     .key("createdAt").value(session.created()).key("cli").value(app.cliSessionOf(session.id()))
@@ -1603,7 +1603,7 @@ final class RemoteServer {
             ClaudeSessions.Session session = was.session();
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
-                    .key("command").value(session.command())
+                    .key("command").value(session.command()).key("view").value(session.view())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
                     .key("createdAt").value(session.created()).key("closedAt").value(was.closedAt())
                     .key("cli").value(app.cliSessionOf(session.id())).end();
@@ -2548,10 +2548,13 @@ final class RemoteServer {
             // Never refused because something runs: a message goes into the turn working in that chat (delivered "running"),
             // or waits for the busy agent's next turn ("queued").
             return actThen(() -> {
-                // Claude mode sessions are terminals: a message here would start a wrapped turn beside the CLI the user
-                // is talking to, which is exactly what the mode exists to avoid. An old phone is told what to do instead.
-                if (app.claudeMode() && app.session(Conversations.targetId(key)) != null)
-                    throw new Refused("This session is a terminal now — open it from the Sessions list (update Pointbridge on the phone).");
+                // A session showing its TERMINAL is being typed into directly; a message sent here would start a
+                // second conversation beside the one on its screen. The phone is told to switch the view instead.
+                String sessionId = Conversations.targetId(key);
+                if (app.claudeMode() && app.sessionShowsTerminal(sessionId)) {
+                    ClaudeSessions.Session s = app.session(sessionId);
+                    throw new Refused((s == null ? "This session" : s.name()) + " is showing its terminal — switch it to Chat to type here.");
+                }
                 queued[0] = sendChat(key, text, files);
                 delivered[0] = app.execution == null ? null : app.execution.lastDelivery(key);
                 if ("running".equals(delivered[0])) queued[0] = false;
@@ -2615,6 +2618,16 @@ final class RemoteServer {
             case "/v1/session/delete" -> {
                 String id = text(body, "id", 200);
                 yield () -> { refuseWith(app.deleteSession(id)); return null; };
+            }
+            case "/v1/session/view" -> {
+                String id = text(body, "id", 200), view = text(body, "view", 20);
+                if (!view.equals(ClaudeSessions.CHAT) && !view.equals(ClaudeSessions.TERMINAL))
+                    throw new HttpError(400, "view is \"chat\" or \"terminal\"");
+                yield () -> {
+                    refuseWith(app.setSessionView(id, view));
+                    Terminals.Session shell = view.equals(ClaudeSessions.TERMINAL) ? app.sessionTerminal(id, true) : null;
+                    return shell == null ? null : shell.id;
+                };
             }
             case "/v1/session/terminal" -> {
                 String id = text(body, "id", 200);
@@ -3193,6 +3206,12 @@ final class RemoteServer {
                     int value = v instanceof String name ? GpuWorkspace.processViewValue(name) : -1;
                     if (value < 0) throw new HttpError(400, "processView is collapsed, expanded or hidden");
                     changes.add(() -> app.setProcessView(value));
+                }
+                case "sessionView" -> {
+                    String value = v instanceof String name ? name : "";
+                    if (!value.equals(ClaudeSessions.CHAT) && !value.equals(ClaudeSessions.TERMINAL))
+                        throw new HttpError(400, "sessionView is \"chat\" or \"terminal\"");
+                    changes.add(() -> app.setSessionView(value));
                 }
                 case "sessionChrome" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "sessionChrome is true or false");

@@ -1263,7 +1263,7 @@ final class Overlays {
         open(new Modal("Settings", "Scale follows your display automatically; adjust it to taste.", "Done") {
             final boolean nvidia = GpuChoice.nvidiaVendor().isPresent();
             // Three of the rows are about a team; Claude mode has none, so it shows a shorter dialog.
-            float bodyHeight() { int rows = (nvidia ? 14 : 13) - (app.claudeMode() ? 2 : 0); return rows * (20 + 36) + (rows - 1) * 18; }
+            float bodyHeight() { int rows = (nvidia ? 14 : 13) - (app.claudeMode() ? 1 : 0); return rows * (20 + 36) + (rows - 1) * 18; }
             boolean hasCancel() { return false; }
 
             void body(float x, float y, float w) {
@@ -1277,6 +1277,14 @@ final class Overlays {
                 });
                 // Claude mode only: how much of Pointbridge is drawn around a session's terminal.
                 if (app.claudeMode()) {
+                    // A session is the same conversation either way; this is the window it opens in.
+                    fy = label("New sessions open as", x, fy + 54);
+                    hint(ClaudeSessions.TERMINAL.equals(app.sessionView)
+                            ? "Claude Code's own screen, in a terminal"
+                            : "Pointbridge's chat, driving the same session", x, w, fy, TEXT_HINT);
+                    ui.segmented("settings.view", new String[][]{{"Chat", "ui/message-square"}, {"Terminal", "ui/square-terminal"}},
+                            ClaudeSessions.TERMINAL.equals(app.sessionView) ? 1 : 0, x, fy, w, 36,
+                            i -> app.setSessionView(i == 1 ? ClaudeSessions.TERMINAL : ClaudeSessions.CHAT));
                     fy = label("Session terminal", x, fy + 54);
                     hint(app.sessionChrome ? "Toolbar, resume picker and the CLI's own menus"
                                            : "The terminal and nothing else", x, w, fy, TEXT_HINT);

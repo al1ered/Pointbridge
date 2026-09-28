@@ -458,8 +458,16 @@ private fun Header(nav: Nav, key: String, group: Boolean, id: String, team: Team
             Spacer(Modifier.height(1.dp))
             Txt(subtitle, Size.small, if (live) p.text2 else p.text3)
         }
-        IconButton(R.drawable.ic_pencil, tint = p.text3, iconSize = 18.dp) {
-            nav.dialog = if (group) Dialog.RenameBubble(id) else Dialog.EditAgent(id)
+        // A Claude session has two windows and this chat is one of them; the other is a button away.
+        val snapshot by nav.remote.snapshot.collectAsState()
+        val session = snapshot?.takeIf { it.claudeMode && "sessionViews" in it.caps }?.session(id)
+        if (session != null) {
+            IconButton(R.drawable.ic_square_terminal, tint = p.text3, iconSize = 18.dp) { nav.showSessionAs(session, true) }
+            IconButton(R.drawable.ic_sliders_horizontal, tint = p.text3, iconSize = 18.dp) { nav.dialog = Dialog.EditSession(id) }
+        } else {
+            IconButton(R.drawable.ic_pencil, tint = p.text3, iconSize = 18.dp) {
+                nav.dialog = if (group) Dialog.RenameBubble(id) else Dialog.EditAgent(id)
+            }
         }
     }
 }

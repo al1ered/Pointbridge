@@ -146,6 +146,12 @@ final class GpuWorkspace {
      * else, which is the honest fallback when a wrapper ever gets in the way.
      */
     boolean sessionChrome = true;
+    /**
+     * What a NEW session opens as: Pointbridge's chat, or Claude Code's own terminal. Per session after
+     * that — the switch is in the pane's header and in the session's menu, and it is a window, not a
+     * mode: the conversation carries over either way.
+     */
+    String sessionView = ClaudeSessions.CHAT;
     static final int PROCESS_COLLAPSED = 0, PROCESS_EXPANDED = 1, PROCESS_HIDDEN = 2;
     /** Inline AI completion in the code editor (a local Ollama model), the model, and how many lines a suggestion may have. */
     boolean aiCompletion = true;
@@ -367,7 +373,7 @@ final class GpuWorkspace {
     String newSession(String name, String folder) {
         String refused = ClaudeSessions.refuse(folder);
         if (refused != null) { if (overlays != null) overlays.toast(refused, Overlays.WARN); return null; }
-        ClaudeSessions.Session session = claude.add(name, folder == null ? "" : folder.strip());
+        ClaudeSessions.Session session = claude.add(name, folder == null ? "" : folder.strip(), sessionView);
         sessionsChanged();
         select(session.id());
         if (claude.on()) focusSessionTerminal(); else openChatOfSelection();
@@ -589,6 +595,68 @@ final class GpuWorkspace {
     /** Puts the keyboard in the selected session's terminal (a click on a session row means "type here"). */
     void focusSessionTerminal() {
         if (ui != null && claude.on() && center == Center.TEAM) ui.focus(TerminalPanel.CLAUDE_FOCUS);
+    }
+
+    /** Whether this session is showing its terminal rather than a chat (false for anything else). */
+    boolean sessionShowsTerminal(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        return session != null && session.terminalView();
+    }
+
+    /**
+     * Shows a session as a chat or as its terminal, carrying the conversation across.
+     *
+     * <p>They are the same conversation in Claude Code's own store, so this is a window change and the
+     * handover says so: going to the terminal RESUMES what the chat was talking about, and coming back
+     * from one attaches the chat to the newest conversation that folder has — which is the one the
+     * terminal was just having. Nothing is restarted for the sake of it: a terminal already running
+     * stays as it is.
+     */
+    String setSessionView(String id, String view) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        boolean terminal = ClaudeSessions.TERMINAL.equals(view);
+        if (session.terminalView() == terminal) return null;
+        if (terminal) {
+            String cli = cliSessionOf(id);
+            claude.replace(session.shownAs(ClaudeSessions.TERMINAL));
+            Terminals.Session live = terminalOfSession(id);
+            if (live == null || !live.running()) {
+                terminalRefused.remove(id);
+                sessionTerminal(id, true, cli == null || cli.isBlank() ? null : "--resume " + cli);
+            }
+        } else {
+            claude.replace(session.shownAs(ClaudeSessions.CHAT));
+            // The chat picks up the terminal's conversation when it can find one; when it cannot, the
+            // next message starts a fresh one and the chat says so, as it always has.
+            if (cliSessionOf(id) == null) attachNewest(id);
+            openChat(Conversations.agentKey(id));
+        }
+        sessionsChanged();
+        return null;
+    }
+
+    /** Points a session's chat at the newest conversation Claude Code has for its folder, on a thread. */
+    private void attachNewest(String id) {
+        Thread.ofVirtual().name("pointbridge-claude-handover").start(() -> {
+            List<ClaudeStore.Conversation> found = attachable(id);
+            if (found.isEmpty()) return;
+            String newest = found.getFirst().id();
+            post(() -> {
+                if (claude.byId(id) != null && cliSessionOf(id) == null) attachSession(id, newest);
+            });
+        });
+    }
+
+    /** Flips the selected session between its chat and its terminal, from a header button or a menu row. */
+    void toggleSessionView(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return;
+        String refused = setSessionView(id, session.terminalView() ? ClaudeSessions.CHAT : ClaudeSessions.TERMINAL);
+        if (refused != null && overlays != null) overlays.toast(refused, Overlays.WARN);
+        else if (overlays != null) overlays.toast(session.terminalView()
+                ? session.name() + " is a chat now — the conversation carries on"
+                : session.name() + " is its terminal now — the conversation carries on", Overlays.OK);
     }
 
     /** Everything you can do to a session, from a bubble, its terminal's header or the Sessions menu. */
@@ -1136,17 +1204,37 @@ final class GpuWorkspace {
         drawRail(rail, top, bottom);
         if (claude.on()) {
             // Claude mode: the SAME workspace. The bubbles are the sessions — what is open and what each
-            // one is doing right now — and the selected session's terminal takes the Live panel's place,
-            // the full width, because a terminal user interface needs the columns. No chat of ours and no
-            // second list of the same sessions beside the canvas they are already on.
-            float topH = Math.round((bottom - top) * .46f);
-            float termY = top + topH + gap;
-            float cX = leftX + leftW + gap, cW = right - cX;
-            project.draw(leftX, top, leftW, topH);
-            if (center != Center.TEAM) code.draw(cX, top, cW, topH);
-            else canvas.draw(cX, top, cW, topH);
-            drawCenterSwitch(cX, top);
-            drawSessionTerminal(leftX, termY, right - leftX, bottom - termY);
+            // one is doing right now — and beside them the session you picked, as whichever of its two
+            // views it is set to.
+            //
+            // The layout follows that view, because the two want different room. A CHAT is a column, so
+            // the workspace is laid out exactly as a team's: canvas in the middle, chat down the right.
+            // A TERMINAL is a grid of characters and wants the width, so it takes the Live panel's place
+            // across the bottom. Either way there is one list of sessions (the canvas) and one of them
+            // open beside it.
+            followSelection();
+            boolean asTerminal = selected != null && sessionShowsTerminal(selected);
+            float cX = leftX + leftW + gap;
+            if (asTerminal) {
+                float topH = Math.round((bottom - top) * .46f);
+                float termY = top + topH + gap;
+                float cW = right - cX;
+                project.draw(leftX, top, leftW, topH);
+                if (center != Center.TEAM) code.draw(cX, top, cW, topH);
+                else canvas.draw(cX, top, cW, topH);
+                drawCenterSwitch(cX, top);
+                drawSessionTerminal(leftX, termY, right - leftX, bottom - termY);
+            } else {
+                float cW = chatX - gap - cX;
+                project.draw(leftX, top, leftW, centerH);
+                if (center != Center.TEAM) code.draw(cX, top, cW, centerH);
+                else canvas.draw(cX, top, cW, centerH);
+                drawCenterSwitch(cX, top);
+                if (terminalOpen) terminalPanel.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
+                else live.draw(leftX, liveY, chatX - gap - leftX, bottom - liveY);
+                chat.draw(chatX, top, chatW, bottom - top);
+                claudeTerminal.pin(null, null, "", null);   // nothing pinned while a chat is showing
+            }
             menuBar.draw(rail + 4);
             statusBar.draw(leftX + 13, bottom, right - 13 - (leftX + 13));
             if (center == Center.TEAM) canvas.drawOverlay();
@@ -1170,8 +1258,24 @@ final class GpuWorkspace {
         if (tour != null) tour.draw(gpu, ui);
     }
 
-    /** Which session the terminal was showing last frame, so picking another one hands it the keys. */
+    /** Which session was showing last frame, so picking another one opens it rather than just selecting it. */
     private String shownSession;
+
+    /**
+     * Picking a session on the canvas opens it: its chat, or its terminal with the keyboard in it. The
+     * bubble is the list, so a click on one has to mean "work here" — the same as clicking a chat row.
+     */
+    private void followSelection() {
+        if (!claude.on() || selected == null || chat == null) return;
+        ClaudeSessions.Session session = claude.byId(selected);
+        if (session == null || session.id().equals(shownSession)) return;
+        shownSession = session.id();
+        if (session.terminalView()) {
+            if (ui != null && center == Center.TEAM && (overlays == null || !overlays.blocking())) focusSessionTerminal();
+        } else {
+            openChat(Conversations.agentKey(session.id()));
+        }
+    }
 
     /** The selected session's terminal, started the first time it is looked at. */
     private void drawSessionTerminal(float x, float y, float w, float h) {
@@ -1186,11 +1290,6 @@ final class GpuWorkspace {
             String refused = restartSessionTerminal(session.id());
             if (refused != null && overlays != null) overlays.toast(refused, Overlays.WARN);
         });
-        // Clicking another bubble means "work here": the keyboard follows, the way picking a chat does.
-        if (!session.id().equals(shownSession)) {
-            shownSession = session.id();
-            if (ui != null && center == Center.TEAM && (overlays == null || !overlays.blocking())) focusSessionTerminal();
-        }
         claudeTerminal.draw(x, y, w, h);
     }
 
@@ -2330,6 +2429,13 @@ final class GpuWorkspace {
         return best;
     }
 
+    /** What a new session opens as. Saved with the other interface settings. */
+    void setSessionView(String view) {
+        sessionView = ClaudeSessions.TERMINAL.equals(view) ? ClaudeSessions.TERMINAL : ClaudeSessions.CHAT;
+        saveSettings();
+        dirty = true;
+    }
+
     /** Chrome around a session's terminal, or the bare screen. Saved with the other interface settings. */
     void setSessionChrome(boolean on) {
         sessionChrome = on;
@@ -2435,6 +2541,8 @@ final class GpuWorkspace {
             reducedMotion = Boolean.parseBoolean(p.getProperty("reducedMotion", "false"));
             processView = Math.max(0, processViewValue(p.getProperty("processView", "collapsed")));
             sessionChrome = Boolean.parseBoolean(p.getProperty("sessionChrome", "true"));
+            sessionView = ClaudeSessions.TERMINAL.equals(p.getProperty("sessionView", ClaudeSessions.CHAT))
+                    ? ClaudeSessions.TERMINAL : ClaudeSessions.CHAT;
             aiCompletion = Boolean.parseBoolean(p.getProperty("aiCompletion", "true"));
             aiModel = p.getProperty("aiModel", InlineCompletion.DEFAULT_MODEL).strip();
             try { aiLines = aiLinesChoice(Integer.parseInt(p.getProperty("aiLines", "4"))); } catch (NumberFormatException e) { aiLines = 4; }
@@ -2479,6 +2587,7 @@ final class GpuWorkspace {
             p.setProperty("reducedMotion", Boolean.toString(reducedMotion));
             p.setProperty("processView", processViewName(processView));
             p.setProperty("sessionChrome", Boolean.toString(sessionChrome));
+            p.setProperty("sessionView", sessionView);
             p.setProperty("aiCompletion", Boolean.toString(aiCompletion));
             p.setProperty("aiModel", aiModel);
             p.setProperty("aiLines", Integer.toString(aiLines));
@@ -3800,19 +3909,31 @@ final class GpuWorkspace {
         ui.focus(null);
         execution = realExecution;
 
-        // Claude mode itself: sessions on the right, the selected session's terminal where the canvas was.
+        // Claude mode itself: the sessions are the bubbles, and the one you picked opens beside them — as a
+        // chat, or as its terminal. Both views, because they are the whole of the mode.
         claude.setOn(true);
-        claude.add("Pointbridge", "");
-        claude.add("Renderer notes", System.getProperty("user.home", "/home/you") + "/Projects/renderer");
+        claude.add("Pointbridge", "", ClaudeSessions.CHAT);
+        claude.add("Renderer notes", System.getProperty("user.home", "/home/you") + "/Projects/renderer", ClaudeSessions.CHAT);
         showSessions();
         center = Center.TEAM;
         // A stand-in shell, so the smoke render never starts a real CLI and never touches the user's terminals.
         terminals.shellOverride = List.of("/bin/sh");
         for (ClaudeSessions.Session session : claude.sessions())
             claude.replace(session.running("printf 'claude (stand-in for the smoke render)\\n'"));
+        String first = claude.sessions().getFirst().id();
+        select(first);
+        chat.open(Conversations.agentKey(first));
+        conversations.post(Conversations.agentKey(first), "user", "round the panel corners and check it renders", Conversations.Kind.TEXT, 0);
+        conversations.post(Conversations.agentKey(first), first, "Changed the radius in Render2D and ran the smoke render — the corners are rounder and nothing else moved.", Conversations.Kind.TEXT, 0);
         smokeFrame(30.0);
         smokeFrame(30.1);
         written.add(capture("out/gpu-smoke-claude-sessions.png"));
+
+        // The same session, shown as its terminal instead: the canvas moves up and the terminal takes the width.
+        if (setSessionView(first, ClaudeSessions.TERMINAL) != null) throw new IllegalStateException("smoke: the session wouldn't show as a terminal");
+        smokeFrame(30.105);
+        smokeFrame(30.108);
+        written.add(capture("out/gpu-smoke-claude-terminal.png"));
 
         // The wrapper's own menu of the CLI's commands, over the session's terminal.
         Ui.Hit commands = ui.hit(TerminalPanel.CLAUDE_FOCUS + ".commands");

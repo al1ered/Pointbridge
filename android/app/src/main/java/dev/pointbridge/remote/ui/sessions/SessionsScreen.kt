@@ -143,7 +143,12 @@ private fun SessionRow(nav: Nav, snap: Snapshot, session: ClaudeSession, home: S
             if (doing != null) Txt(doing, Size.secondary, p.text2)
             else Txt(Sessions.folderLabel(session, home), Size.secondary, p.text3, family = Mono)
             Spacer(Modifier.height(2.dp))
-            Txt(if (doing != null) Sessions.folderLabel(session, home) else Sessions.detail(session), Size.small, p.text4, family = Mono)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(if (session.terminalView) R.drawable.ic_square_terminal else R.drawable.ic_message_square, p.text4, 12.dp)
+                Spacer(Modifier.width(5.dp))
+                Txt(if (doing != null) Sessions.folderLabel(session, home) else Sessions.detail(session), Size.small, p.text4,
+                    family = Mono, modifier = Modifier.weight(1f, fill = false))
+            }
         }
         if (asking) {
             Spacer(Modifier.width(8.dp))
