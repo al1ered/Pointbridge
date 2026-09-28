@@ -1590,7 +1590,7 @@ final class RemoteServer {
             Terminals.Session shell = app.sessionTerminal(session.id(), false);
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
-                    .key("command").value(session.command()).key("view").value(session.view())
+                    .key("command").value(session.command())
                     .key("terminal").value(shell == null ? null : shell.id).key("running").value(shell != null && shell.running())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
                     .key("createdAt").value(session.created()).key("cli").value(app.cliSessionOf(session.id()))
@@ -1603,7 +1603,7 @@ final class RemoteServer {
             ClaudeSessions.Session session = was.session();
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
-                    .key("command").value(session.command()).key("view").value(session.view())
+                    .key("command").value(session.command())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
                     .key("createdAt").value(session.created()).key("closedAt").value(was.closedAt())
                     .key("cli").value(app.cliSessionOf(session.id())).end();
@@ -2548,13 +2548,10 @@ final class RemoteServer {
             // Never refused because something runs: a message goes into the turn working in that chat (delivered "running"),
             // or waits for the busy agent's next turn ("queued").
             return actThen(() -> {
-                // A session showing its TERMINAL is being typed into directly; a message sent here would start a
-                // second conversation beside the one on its screen. The phone is told to switch the view instead.
-                String sessionId = Conversations.targetId(key);
-                if (app.claudeMode() && app.sessionShowsTerminal(sessionId)) {
-                    ClaudeSessions.Session s = app.session(sessionId);
-                    throw new Refused((s == null ? "This session" : s.name()) + " is showing its terminal — switch it to Chat to type here.");
-                }
+                // Sessions shown as TERMINALS are typed into directly; a message sent here would start a
+                // second conversation beside the one on screen. One setting decides it, so that is what it says.
+                if (app.claudeMode() && app.sessionsAreTerminals() && app.session(Conversations.targetId(key)) != null)
+                    throw new Refused("Sessions are showing as terminals — Settings → Sessions → Chat to type here.");
                 queued[0] = sendChat(key, text, files);
                 delivered[0] = app.execution == null ? null : app.execution.lastDelivery(key);
                 if ("running".equals(delivered[0])) queued[0] = false;
@@ -2618,16 +2615,6 @@ final class RemoteServer {
             case "/v1/session/delete" -> {
                 String id = text(body, "id", 200);
                 yield () -> { refuseWith(app.deleteSession(id)); return null; };
-            }
-            case "/v1/session/view" -> {
-                String id = text(body, "id", 200), view = text(body, "view", 20);
-                if (!view.equals(ClaudeSessions.CHAT) && !view.equals(ClaudeSessions.TERMINAL))
-                    throw new HttpError(400, "view is \"chat\" or \"terminal\"");
-                yield () -> {
-                    refuseWith(app.setSessionView(id, view));
-                    Terminals.Session shell = view.equals(ClaudeSessions.TERMINAL) ? app.sessionTerminal(id, true) : null;
-                    return shell == null ? null : shell.id;
-                };
             }
             case "/v1/session/terminal" -> {
                 String id = text(body, "id", 200);

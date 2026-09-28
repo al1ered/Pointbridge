@@ -224,7 +224,7 @@ fun SettingsScreen(nav: Nav) {
                     // the PC — it is one setting, so switching it on the phone switches it on both.
                     if (claudeMode && settings.sessionView != null) {
                         Hairline(color = p.hairline)
-                        Setting("New sessions open as", "A chat here, or Claude Code's own screen in a terminal") {
+                        Setting("Sessions", "Chats here, or Claude Code's own screen in a terminal") {
                             val view = (pending["sessionView"] as? String) ?: settings.sessionView
                             Segmented(listOf("Chat", "Terminal"), if (view == "terminal") 1 else 0) {
                                 set("sessionView", if (it == 1) "terminal" else "chat")

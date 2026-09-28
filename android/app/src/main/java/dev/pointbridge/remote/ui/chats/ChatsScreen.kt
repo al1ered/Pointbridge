@@ -147,12 +147,26 @@ private fun ChatList(nav: Nav) {
     val asking = remember(snap.asks, running) { dev.pointbridge.remote.net.Asks.chats(snap.asks, running) }
     LaunchedEffect(snap.chats) { snap.chats.forEach { nav.app.prefs.seen(it.markKey, it.lastSeq) } }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 18.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Txt("Chats", Size.title, pal.text, FontWeight.Medium, Modifier.weight(1f))
             Txt(snap.project.name, Size.small, pal.text3)
+            // Claude mode: a chat IS a session, so this is where one is added.
+            if (snap.claudeMode) {
+                Spacer(Modifier.width(6.dp))
+                dev.pointbridge.remote.ui.common.IconButton(R.drawable.ic_plus, tint = pal.text, size = 40.dp, iconSize = 20.dp) {
+                    nav.dialog = Dialog.EditSession(null)
+                }
+            }
         }
         if (snap.chats.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Pill("No chats yet") }
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Pill(if (snap.claudeMode) "No sessions yet" else "No chats yet")
+                if (snap.claudeMode) {
+                    Spacer(Modifier.height(14.dp))
+                    dev.pointbridge.remote.ui.common.Button("New session", kind = dev.pointbridge.remote.ui.common.ButtonKind.PRIMARY,
+                        icon = R.drawable.ic_plus) { nav.dialog = Dialog.EditSession(null) }
+                }
+            }
             return
         }
         LazyColumn(Modifier.fillMaxSize()) {
@@ -458,12 +472,19 @@ private fun Header(nav: Nav, key: String, group: Boolean, id: String, team: Team
             Spacer(Modifier.height(1.dp))
             Txt(subtitle, Size.small, if (live) p.text2 else p.text3)
         }
-        // A Claude session has two windows and this chat is one of them; the other is a button away.
+        // A Claude session's own menus, as buttons: the conversations it can carry on, and the commands
+        // the CLI has. Both send exactly what typing them would.
         val snapshot by nav.remote.snapshot.collectAsState()
-        val session = snapshot?.takeIf { it.claudeMode && "sessionViews" in it.caps }?.session(id)
+        val session = snapshot?.takeIf { it.claudeMode }?.session(id)
+        var commands by remember { mutableStateOf(false) }
         if (session != null) {
-            IconButton(R.drawable.ic_square_terminal, tint = p.text3, iconSize = 18.dp) { nav.showSessionAs(session, true) }
+            IconButton(R.drawable.ic_history, tint = p.text3, iconSize = 18.dp) { nav.dialog = Dialog.Resume(id) }
+            IconButton(R.drawable.ic_square_terminal, tint = p.text3, iconSize = 18.dp) { commands = true }
             IconButton(R.drawable.ic_sliders_horizontal, tint = p.text3, iconSize = 18.dp) { nav.dialog = Dialog.EditSession(id) }
+            if (commands) CommandMenu(onDismiss = { commands = false }) { cmd ->
+                commands = false
+                nav.run("/v1/chat/send", JSONObject().put("key", "agent:$id").put("text", cmd), quiet = true)
+            }
         } else {
             IconButton(R.drawable.ic_pencil, tint = p.text3, iconSize = 18.dp) {
                 nav.dialog = if (group) Dialog.RenameBubble(id) else Dialog.EditAgent(id)
@@ -471,6 +492,34 @@ private fun Header(nav: Nav, key: String, group: Boolean, id: String, team: Team
         }
     }
 }
+
+/** Claude Code's own commands, over a session's chat. Picking one sends it as a message, as typing it would. */
+@Composable
+private fun CommandMenu(onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val p = pal
+    androidx.compose.ui.window.Popup(alignment = Alignment.TopEnd, onDismissRequest = onDismiss) {
+        Column(
+            Modifier.padding(top = 92.dp, end = 10.dp).widthIn(min = 240.dp).clip(RoundedCornerShape(12.dp))
+                .background(p.c(0xff1b1b1b)).padding(vertical = 4.dp),
+        ) {
+            for ((label, cmd) in CLAUDE_COMMANDS) {
+                Row(Modifier.fillMaxWidth().rowPress { onPick(cmd) }.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Txt(label, Size.body, p.text, FontWeight.Medium, Modifier.weight(1f))
+                    Spacer(Modifier.width(14.dp))
+                    Txt(cmd, Size.small, p.text4, family = Mono)
+                }
+            }
+        }
+    }
+}
+
+/** The same list the PC and the terminal use (ClaudeSessions.COMMANDS). */
+private val CLAUDE_COMMANDS = listOf(
+    "Model…" to "/model", "Context" to "/context", "Cost" to "/cost", "Compact" to "/compact",
+    "Clear" to "/clear", "Status" to "/status", "Memory…" to "/memory", "Subagents…" to "/agents",
+    "MCP servers" to "/mcp", "Config…" to "/config", "Help" to "/help",
+)
 
 @Composable
 private fun Empty(team: Team, key: String, group: Boolean, id: String, title: String) {

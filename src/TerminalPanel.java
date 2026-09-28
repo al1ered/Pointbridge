@@ -213,20 +213,6 @@ final class TerminalPanel {
      * command doing its own thing, and anything it opens (the model picker, the context view, a plan)
      * appears where it always does. That is the whole design of the wrapper: it presses the keys.
      */
-    private static final String[][] COMMANDS = {
-            {"/model", "Model…", "Which model this session uses"},
-            {"/context", "Context", "How full the context window is"},
-            {"/cost", "Cost", "What this conversation has cost"},
-            {"/compact", "Compact", "Summarise the conversation and free the context"},
-            {"/clear", "Clear", "Start over, keeping the session"},
-            {"/status", "Status", "Version, account, model, tools"},
-            {"/memory", "Memory…", "Edit the CLAUDE.md files this session loads"},
-            {"/agents", "Subagents…", "The agents this session can hand work to"},
-            {"/mcp", "MCP servers", "What is connected"},
-            {"/config", "Config…", "Claude Code's own settings"},
-            {"/help", "Help", "Everything the CLI can do"},
-    };
-
     /** Types a line into the shell and presses Enter, the way a hand would. */
     private void sendCommand(String text) {
         Terminals.Session s = active();
@@ -249,7 +235,7 @@ final class TerminalPanel {
     private void commandMenu(float x, float y) {
         List<Overlays.Item> items = new ArrayList<>();
         boolean live = active() != null && active().running();
-        for (String[] c : COMMANDS) {
+        for (String[] c : ClaudeSessions.COMMANDS) {
             String cmd = c[0], label = c[1], hint = c[2];
             items.add(Overlays.Item.of("square-terminal", label + "\t" + cmd, () -> sendCommand(cmd))
                     .disabledWhen(live ? null : "This session isn't running."));
@@ -271,14 +257,8 @@ final class TerminalPanel {
             // doing the same thing, with somewhere to click. Settings turns it off for the bare screen.
             boolean chrome = app.sessionChrome;
             boolean live = active() != null && active().running();
-            String pinnedId = pinnedSession;
             right -= 24;
             ui.iconButton(focus + ".restart", "refresh-cw", right, cy - 12, 24, 14, "Run the command again", pinnedRestart);
-            if (pinnedId != null) {
-                right -= 28;
-                ui.iconButton(focus + ".chat", "message-square", right, cy - 12, 24, 14,
-                        "Show this session as a chat — same conversation", () -> app.toggleSessionView(pinnedId));
-            }
             if (!chrome) return right - 8;
             String session = pinnedSession;
             float menuY = cy + 16;

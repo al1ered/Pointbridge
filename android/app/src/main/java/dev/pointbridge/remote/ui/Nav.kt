@@ -105,31 +105,6 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     var screenOpen by mutableStateOf(false)
     /** The build sheet is open. */
     var buildOpen by mutableStateOf(false)
-    /** Claude mode's first tab: the bubble workspace (the default), or the plain list. */
-    var sessionBubbles by mutableStateOf(app.prefs.sessionBubbles.value)
-
-    fun showSessionBubbles(on: Boolean) {
-        sessionBubbles = on
-        app.prefs.setSessionBubbles(on)
-    }
-
-    /**
-     * Switches a session between its chat and its terminal — the same conversation, a different window —
-     * and opens whichever it lands on.
-     */
-    fun showSessionAs(session: dev.pointbridge.remote.net.ClaudeSession, terminal: Boolean) {
-        val body = JSONObject().put("id", session.id).put("view", if (terminal) "terminal" else "chat")
-        run("/v1/session/view", body, quiet = true) { result ->
-            if (!result.ok) return@run
-            if (!terminal) { terminalOpen = false; openChat(session.chatKey); return@run }
-            val id = result.text ?: result.data?.optString("id")?.takeIf { it.isNotBlank() } ?: session.terminal
-            if (id != null) {
-                terminalId = id
-                terminalOpen = true
-            }
-        }
-    }
-
     /** The terminal is open full screen, showing session [terminalId] (null: the first one). */
     var terminalOpen by mutableStateOf(false)
     var terminalId by mutableStateOf<String?>(null)
@@ -212,9 +187,10 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
      * session is nothing but the command it runs, so this is the whole of "open" — there is no chat of ours in between.
      */
     fun openSession(session: dev.pointbridge.remote.net.ClaudeSession) {
-        // A session opens in whichever of its two windows it is set to — and on a desktop older than
-        // terminal-backed sessions there is only the chat.
-        if (!session.terminalView || remote.snapshot.value?.caps?.contains("claudeTerminals") != true) {
+        // Sessions are chats or terminals for the whole project (Settings → Sessions), and an older
+        // desktop has only the chat.
+        val terminals = remote.snapshot.value?.settings?.sessionView == "terminal"
+        if (!terminals || remote.snapshot.value?.caps?.contains("claudeTerminals") != true) {
             openChat(session.chatKey)
             return
         }
@@ -366,7 +342,7 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
             // Claude mode (Pointbridge 0.11 and later).
             "/v1/mode", "/v1/session/new", "/v1/session/update", "/v1/session/close",
             // A session is a terminal (Pointbridge 0.12 and later), with two windows (0.14 and later).
-            "/v1/session/terminal", "/v1/session/restart", "/v1/session/view",
+            "/v1/session/terminal", "/v1/session/restart",
         )
         val IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
     }

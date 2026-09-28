@@ -311,11 +311,6 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     val session = if (snap.claudeMode) snap.session(id) else null
     if (session != null) {
         items += MenuItem(R.drawable.ic_message_square, "Open") { nav.openSession(session) }
-        // The same conversation, the other window.
-        items += MenuItem(
-            if (session.terminalView) R.drawable.ic_message_square else R.drawable.ic_square_terminal,
-            if (session.terminalView) "Show as chat" else "Show as terminal",
-        ) { nav.showSessionAs(session, !session.terminalView) }
         items += MenuItem(R.drawable.ic_history, "Continue a conversation…") { nav.dialog = Dialog.Resume(id) }
         items += MenuItem(R.drawable.ic_refresh_cw, "Run it again") {
             nav.run("/v1/session/restart", JSONObject().put("id", id)) { result ->
@@ -507,8 +502,6 @@ private fun Chrome(nav: Nav, c: CanvasController, snapshot: Snapshot?) {
         if (s.build != null) Chip(R.drawable.ic_hammer, null, if (s.build.running != null) p.green else p.text2) { nav.buildOpen = true }
         if (s.screen != null) Chip(R.drawable.ic_monitor, null, if (s.screen.live) p.green else p.text2) { nav.screenOpen = true }
         if (s.terminals != null) Chip(R.drawable.ic_square_terminal, null, p.text2) { nav.terminalOpen = true }
-        // Claude mode: the same two views the PC has, one tap apart.
-        if (s.claudeMode) Chip(R.drawable.ic_layers, null, p.text2) { nav.showSessionBubbles(false) }
         Chip(R.drawable.ic_maximize, null, p.text2) { c.fit(true) }
     }
 }

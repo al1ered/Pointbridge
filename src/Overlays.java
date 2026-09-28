@@ -1277,13 +1277,13 @@ final class Overlays {
                 });
                 // Claude mode only: how much of Pointbridge is drawn around a session's terminal.
                 if (app.claudeMode()) {
-                    // A session is the same conversation either way; this is the window it opens in.
-                    fy = label("New sessions open as", x, fy + 54);
-                    hint(ClaudeSessions.TERMINAL.equals(app.sessionView)
+                    // The one switch: every session is a chat, or every session is a terminal.
+                    fy = label("Sessions", x, fy + 54);
+                    hint(app.sessionsAreTerminals()
                             ? "Claude Code's own screen, in a terminal"
-                            : "Pointbridge's chat, driving the same session", x, w, fy, TEXT_HINT);
+                            : "Chats here, with the CLI's resume, commands, model and effort as menus", x, w, fy, TEXT_HINT);
                     ui.segmented("settings.view", new String[][]{{"Chat", "ui/message-square"}, {"Terminal", "ui/square-terminal"}},
-                            ClaudeSessions.TERMINAL.equals(app.sessionView) ? 1 : 0, x, fy, w, 36,
+                            app.sessionsAreTerminals() ? 1 : 0, x, fy, w, 36,
                             i -> app.setSessionView(i == 1 ? ClaudeSessions.TERMINAL : ClaudeSessions.CHAT));
                     fy = label("Session terminal", x, fy + 54);
                     hint(app.sessionChrome ? "Toolbar, resume picker and the CLI's own menus"

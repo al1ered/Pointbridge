@@ -34,21 +34,21 @@ final class ClaudeSessions {
      * so an old project still reads, and {@link #load} folds them into the command instead of passing them itself.
      */
     /**
-     * The two ways to work a session, and the only difference between them is what you are looking at.
+     * The two ways to work sessions, and the only difference between them is what you are looking at.
      *
      * <p>{@link #CHAT} is Pointbridge's own chat: you type a message, the answer arrives as messages with
-     * the CLI's thinking, tool calls, permission and plan cards under them, and its {@code /} commands are
-     * the session's own. {@link #TERMINAL} is Claude Code's text interface itself, running in a pty.
+     * the CLI's thinking, tool calls, permission and plan cards under them, and the CLI's own menus —
+     * resume, commands, model, effort — are buttons. {@link #TERMINAL} is Claude Code's text interface
+     * itself, running in a pty.
      *
-     * <p>They are the SAME CONVERSATION either way, because both end up in Claude Code's own store and
-     * both can carry one on with {@code --resume} — so a session switched from one to the other picks up
-     * where it was rather than starting again. Nothing about the model, the prompt or the tools changes
-     * with the view; it is a window, not a mode.
+     * <p>ONE SETTING FOR THE PROJECT, not a switch per session. A session that is a chat here and a
+     * terminal there is two different things to learn, and the answer to "why can't I type in this
+     * chat" should never be "because that one is a terminal". Settings picks it; everything follows.
      */
     static final String CHAT = "chat", TERMINAL = "terminal";
 
     record Session(String id, String name, String dir, String model, String effort, String args, long created,
-                   String command, String terminal, String view) {
+                   String command, String terminal) {
         Session {
             name = name == null || name.isBlank() ? "Claude" : name;
             dir = dir == null ? "" : dir;
@@ -57,30 +57,25 @@ final class ClaudeSessions {
             args = args == null ? "" : args;
             command = command == null || command.isBlank() ? DEFAULT_COMMAND : command.strip();
             terminal = terminal == null ? "" : terminal.strip();
-            view = TERMINAL.equals(view) ? TERMINAL : CHAT;
         }
 
-        /** A session as older code wrote one: the default command, no terminal yet, shown as a chat. */
+        /** A session as older code wrote one: the default command, no terminal yet. */
         Session(String id, String name, String dir, String model, String effort, String args, long created) {
-            this(id, name, dir, model, effort, args, created, "", "", CHAT);
+            this(id, name, dir, model, effort, args, created, "", "");
         }
 
-        boolean terminalView() { return TERMINAL.equals(view); }
+        Session renamed(String newName) { return new Session(id, newName, dir, model, effort, args, created, command, terminal); }
 
-        Session renamed(String newName) { return new Session(id, newName, dir, model, effort, args, created, command, terminal, view); }
+        Session in(String folder) { return new Session(id, name, folder, model, effort, args, created, command, terminal); }
 
-        Session in(String folder) { return new Session(id, name, folder, model, effort, args, created, command, terminal, view); }
-
-        Session with(String newModel, String newEffort, String newArgs) { return new Session(id, name, dir, newModel, newEffort, newArgs, created, command, terminal, view); }
+        Session with(String newModel, String newEffort, String newArgs) { return new Session(id, name, dir, newModel, newEffort, newArgs, created, command, terminal); }
 
         /** The same session running {@code newCommand} ("" puts {@link #DEFAULT_COMMAND} back). */
-        Session running(String newCommand) { return new Session(id, name, dir, model, effort, args, created, newCommand, terminal, view); }
+        Session running(String newCommand) { return new Session(id, name, dir, model, effort, args, created, newCommand, terminal); }
 
         /** The same session bound to terminal {@code id} ("" when it has none). */
-        Session inTerminal(String terminalId) { return new Session(id, name, dir, model, effort, args, created, command, terminalId, view); }
+        Session inTerminal(String terminalId) { return new Session(id, name, dir, model, effort, args, created, command, terminalId); }
 
-        /** The same session shown as a chat or as its terminal. */
-        Session shownAs(String newView) { return new Session(id, name, dir, model, effort, args, created, command, terminal, newView); }
 
         /** The folder the session runs in, or {@code project} when it follows the project. */
         Path folder(Path project) { return dir.isBlank() ? project : Path.of(dir); }
@@ -130,12 +125,9 @@ final class ClaudeSessions {
     }
 
     /** A new session in {@code folder} (blank follows the project), named so it doesn't repeat another. */
-    Session add(String name, String folder) { return add(name, folder, CHAT); }
-
-    /** As above, opening in {@code view} — what the user's Session view setting says. */
-    Session add(String name, String folder, String view) {
+    Session add(String name, String folder) {
         Session session = new Session(UUID.randomUUID().toString(), unique(name), folder == null ? "" : folder,
-                "", "", "", Instant.now().toEpochMilli(), "", "", view);
+                "", "", "", Instant.now().toEpochMilli(), "", "");
         sessions.add(session);
         return session;
     }
@@ -207,6 +199,26 @@ final class ClaudeSessions {
     boolean forget(String id) {
         return closed.removeIf(c -> c.session().id().equals(id));
     }
+
+    /**
+     * Claude Code's own commands, as Pointbridge offers them: the label to show, what is sent, and what
+     * it does. Sent as written — into the chat, where the CLI reads it as the slash command it is, or
+     * typed into the terminal. Either way it is the CLI's command doing the CLI's thing; this list is
+     * only somewhere to click.
+     */
+    static final String[][] COMMANDS = {
+            {"/model", "Model…", "Which model this session uses"},
+            {"/context", "Context", "How full the context window is"},
+            {"/cost", "Cost", "What this conversation has cost"},
+            {"/compact", "Compact", "Summarise the conversation and free the context"},
+            {"/clear", "Clear", "Start over, keeping the session"},
+            {"/status", "Status", "Version, account, model, tools"},
+            {"/memory", "Memory…", "Edit the CLAUDE.md files this session loads"},
+            {"/agents", "Subagents…", "The agents this session can hand work to"},
+            {"/mcp", "MCP servers", "What is connected"},
+            {"/config", "Config…", "Claude Code's own settings"},
+            {"/help", "Help", "Everything the CLI can do"},
+    };
 
     // ══ What a session is doing ═══════════════════════════════════════════════════════════════════
 
@@ -309,11 +321,8 @@ final class ClaudeSessions {
                 // an unreadable timestamp only costs the ordering hint
             }
             String model = p.getProperty(i + ".model", ""), effort = p.getProperty(i + ".effort", ""), args = p.getProperty(i + ".args", "");
-            // A session written before there were two views was a terminal, and stays one until it is asked
-            // to be a chat: what you were looking at yesterday is what you get today.
             sessions.add(new Session(id, p.getProperty(i + ".name", ""), p.getProperty(i + ".dir", ""), model, effort, args, created,
-                    p.getProperty(i + ".command", commandOf(model, effort, args)), p.getProperty(i + ".terminal", ""),
-                    p.getProperty(i + ".view", TERMINAL)));
+                    p.getProperty(i + ".command", commandOf(model, effort, args)), p.getProperty(i + ".terminal", "")));
         }
         int closedCount;
         try {
@@ -328,8 +337,7 @@ final class ClaudeSessions {
                     args = p.getProperty("closed." + i + ".args", "");
             closed.add(new Closed(new Session(id, p.getProperty("closed." + i + ".name", ""), p.getProperty("closed." + i + ".dir", ""),
                     model, effort, args, number(p, "closed." + i + ".created"),
-                    p.getProperty("closed." + i + ".command", commandOf(model, effort, args)), "",
-                    p.getProperty("closed." + i + ".view", TERMINAL)),
+                    p.getProperty("closed." + i + ".command", commandOf(model, effort, args)), ""),
                     number(p, "closed." + i + ".closed")));
         }
     }
@@ -357,7 +365,6 @@ final class ClaudeSessions {
             p.setProperty(i + ".created", Long.toString(s.created()));
             p.setProperty(i + ".command", s.command());
             p.setProperty(i + ".terminal", s.terminal());
-            p.setProperty(i + ".view", s.view());
         }
         p.setProperty("closed.count", Integer.toString(closed.size()));
         for (int i = 0; i < closed.size(); i++) {
@@ -371,7 +378,6 @@ final class ClaudeSessions {
             p.setProperty("closed." + i + ".args", s.args());
             p.setProperty("closed." + i + ".created", Long.toString(s.created()));
             p.setProperty("closed." + i + ".command", s.command());
-            p.setProperty("closed." + i + ".view", s.view());
             p.setProperty("closed." + i + ".closed", Long.toString(c.closedAt()));
         }
         Files.createDirectories(file.getParent());

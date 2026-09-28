@@ -154,10 +154,9 @@ private fun Main(nav: Nav) {
                     label = "tab",
                 ) { tab ->
                     when (tab) {
-                        // Claude mode's sessions are the bubbles, the same as on the PC — or a plain list
-                        // when the workspace is more than a phone screen wants to hold (Sessions ▾).
-                        Tab.NODES -> if (snapshot?.claudeMode == true && !nav.sessionBubbles)
-                            dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else NodesScreen(nav)
+                        // Claude mode's sessions ARE the bubbles, the same as on the PC. There is no second
+                        // list of them: the Chats tab is where you pick one to talk to.
+                        Tab.NODES -> NodesScreen(nav)
                         Tab.EXPLORER -> ExplorerScreen(nav)
                         // Chats are chats in both modes: in Claude mode they are the sessions set to show as one.
                         Tab.CHATS -> ChatsScreen(nav)

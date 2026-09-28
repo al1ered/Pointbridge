@@ -31,12 +31,6 @@ class Prefs(context: Context) {
     private val _termSize = MutableStateFlow(sp.getFloat("termSize", 11f))
     val termSize: StateFlow<Float> = _termSize.asStateFlow()
 
-    /**
-     * Claude mode's first tab: the bubble workspace, or the plain list. The canvas is what the PC
-     * shows and what a session actually is; the list is there for a small screen and a long list.
-     */
-    private val _sessionBubbles = MutableStateFlow(sp.getBoolean("sessionBubbles", true))
-    val sessionBubbles: StateFlow<Boolean> = _sessionBubbles.asStateFlow()
 
     /** The screen stream's frame rate and quality preset (REMOTE.md, Screen). */
     private val _screenFps = MutableStateFlow(sp.getInt("screenFps", 30))
@@ -61,8 +55,6 @@ class Prefs(context: Context) {
     fun setCodeSize(size: Float) { _codeSize.value = size; sp.edit().putFloat("codeSize", size).apply() }
     fun setWrapCode(on: Boolean) { _wrapCode.value = on; sp.edit().putBoolean("wrapCode", on).apply() }
     fun setTermSize(size: Float) { _termSize.value = size; sp.edit().putFloat("termSize", size).apply() }
-
-    fun setSessionBubbles(on: Boolean) { _sessionBubbles.value = on; sp.edit().putBoolean("sessionBubbles", on).apply() }
     fun setScreenFps(fps: Int) { _screenFps.value = fps; sp.edit().putInt("screenFps", fps).apply() }
     fun setInlineAi(on: Boolean) { _inlineAi.value = on; sp.edit().putBoolean("inlineAi", on).apply() }
     fun setScreenQuality(id: String) { _screenQuality.value = id; sp.edit().putString("screenQuality", id).apply() }

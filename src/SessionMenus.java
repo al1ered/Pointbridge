@@ -29,11 +29,10 @@ final class SessionMenus {
         items.add(Overlays.Item.of("folder-git-2", "Follow the project folder",
                 () -> report(app, app.setSessionDir(session.id(), ""))).disabledWhen(session.dir().isBlank() ? "This session already runs in the project folder." : null));
         items.add(Overlays.Item.divider());
-        // The two views of the same conversation.
-        items.add(Overlays.Item.toggle("message-square", "Show as chat", () -> !session.terminalView(),
-                () -> report(app, app.setSessionView(session.id(), ClaudeSessions.CHAT)), null));
-        items.add(Overlays.Item.toggle("square-terminal", "Show as terminal", session::terminalView,
-                () -> report(app, app.setSessionView(session.id(), ClaudeSessions.TERMINAL)), null));
+        // What the CLI is given on its command line, when the user wants to give it something. Blank is
+        // the CLI's own choice, which is what both of these are until they are touched.
+        items.add(Overlays.Item.sub("bot", "Model", () -> choices(app, session, Providers.byId("claude").models(), true)));
+        items.add(Overlays.Item.sub("activity", "Effort", () -> choices(app, session, Providers.byId("claude").efforts(), false)));
         items.add(Overlays.Item.divider());
         // The command is run as written, in that folder, with nothing added: this is the whole of what Pointbridge does.
         items.add(Overlays.Item.of("terminal", "Command…", () -> app.overlays.prompt("Command", "Run as written, in the session's folder.",
@@ -44,6 +43,19 @@ final class SessionMenus {
         items.add(Overlays.Item.divider());
         items.add(Overlays.Item.danger("x", "Close session", () -> report(app, app.closeSession(session.id()))));
         app.overlays.menu(x, y, items);
+    }
+
+    /** The model or effort submenu: the CLI's own first, ticked when nothing was chosen. */
+    private static List<Overlays.Item> choices(GpuWorkspace app, ClaudeSessions.Session session, List<Providers.Choice> options, boolean model) {
+        List<Overlays.Item> items = new ArrayList<>();
+        String current = model ? session.model() : session.effort();
+        for (Providers.Choice choice : options) {
+            boolean on = choice.value().equals(current);
+            items.add(Overlays.Item.toggle(on ? "check" : null, choice.value().isBlank() ? "CLI default" : choice.label(), () -> on,
+                    () -> report(app, model ? app.setSessionOptions(session.id(), choice.value(), session.effort(), session.args())
+                            : app.setSessionOptions(session.id(), session.model(), choice.value(), session.args())), null));
+        }
+        return items;
     }
 
     /** The closed sessions, as a menu: each one reopens, and its own submenu can end it for good. */

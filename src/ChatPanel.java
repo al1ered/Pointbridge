@@ -522,17 +522,21 @@ final class ChatPanel {
 
         float tx = x + 34 + HEADER_AVATAR + 8;
         float edit = x + w - 8 - 24;
-        // A Claude session has two views and this chat is one of them; the other is a button away.
+        // A Claude session's own menus, as buttons: the conversations it can carry on, and the commands
+        // the CLI has. Both do what typing them would — this is somewhere to click, not a second path.
         boolean session = !group && app.claudeMode() && app.session(id) != null;
         if (session) {
-            ui.iconButton("chat.header.terminal", "square-terminal", edit, cy - 12, 24, 14,
-                    "Show this session as its terminal — same conversation", () -> app.toggleSessionView(id));
-            edit -= 28;
+            float resume = edit - 56, commands = edit - 28;
+            ui.iconButton("chat.header.resume", "history", resume, cy - 12, 24, 14,
+                    "Continue a conversation this folder already has", () -> app.resumeMenu(id, resume, cy + 18));
+            ui.iconButton("chat.header.commands", "square-terminal", commands, cy - 12, 24, 14,
+                    "Claude Code's own commands", () -> commandMenu(id, commands, cy + 18));
+            edit = edit;
         }
         Runnable onEdit = session ? () -> app.sessionMenu(id, x + w - 40, cy + 16)
                 : group ? () -> renameBubble(id) : () -> app.overlays.agentEditor(id);
         ui.iconButton("chat.header.edit", session ? "settings" : "pencil", edit, cy - 12, 24, 13,
-                session ? "Session: name, folder, command" : group ? "Rename bubble" : "Agent settings\tE", onEdit);
+                session ? "Session: name, folder, model, effort" : group ? "Rename bubble" : "Agent settings\tE", onEdit);
         float room = edit - 8 - tx;
         String name = gpu.ellipsize(title(key), room * .6f, Ui.TITLE_SIZE, GpuContext.MEDIUM);
         gpu.textMid(name, tx, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);
@@ -559,6 +563,21 @@ final class ChatPanel {
         }
         float sx = tx + gpu.textWidth(name, Ui.TITLE_SIZE, GpuContext.MEDIUM) + 10;
         gpu.textMid(gpu.ellipsize(subtitle, tx + room - sx, 11.5f, GpuContext.REGULAR), sx, cy, 11.5f, live ? Ui.TEXT_2 : Ui.TEXT_3, GpuContext.REGULAR);
+    }
+
+    /**
+     * The CLI's commands, over a session's chat. Each one is SENT AS A MESSAGE, exactly as typing it
+     * would be: a native session forwards a line starting with {@code /} to Claude Code as the slash
+     * command it is, so what runs is the CLI's own command and its answer comes back in the chat.
+     */
+    private void commandMenu(String id, float x, float y) {
+        List<Overlays.Item> items = new ArrayList<>();
+        for (String[] c : ClaudeSessions.COMMANDS) {
+            String command = c[0], label = c[1];
+            items.add(Overlays.Item.of("square-terminal", label + "\t" + command,
+                    () -> app.execution.sendToAgent(id, command)));
+        }
+        app.overlays.menu(x, y, items);
     }
 
     private void renameBubble(String id) {
