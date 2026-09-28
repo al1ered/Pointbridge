@@ -114,7 +114,6 @@ final class GpuWorkspace {
     int logo;
     CanvasView canvas;
     /** Claude mode's centre view: the project's sessions, where the canvas is in Team mode. */
-    SessionsPanel sessionsPanel;
     CodeView code;
     ProjectPanel project;
     LivePanel live;
@@ -141,6 +140,12 @@ final class GpuWorkspace {
     boolean reducedMotion;
     /** How chats show what agents did: {@link #PROCESS_COLLAPSED}, {@link #PROCESS_EXPANDED} or {@link #PROCESS_HIDDEN}. */
     int processView;
+    /**
+     * Whether a session's terminal is drawn with Pointbridge's own chrome around it — the toolbar, the
+     * resume picker, the CLI's menus as menus — or as a bare screen. Off is the terminal and nothing
+     * else, which is the honest fallback when a wrapper ever gets in the way.
+     */
+    boolean sessionChrome = true;
     static final int PROCESS_COLLAPSED = 0, PROCESS_EXPANDED = 1, PROCESS_HIDDEN = 2;
     /** Inline AI completion in the code editor (a local Ollama model), the model, and how many lines a suggestion may have. */
     boolean aiCompletion = true;
@@ -586,6 +591,21 @@ final class GpuWorkspace {
         if (ui != null && claude.on() && center == Center.TEAM) ui.focus(TerminalPanel.CLAUDE_FOCUS);
     }
 
+    /** Everything you can do to a session, from a bubble, its terminal's header or the Sessions menu. */
+    void sessionMenu(String id, float x, float y) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session != null) SessionMenus.session(this, session, x, y);
+    }
+
+    /** The closed sessions, as a menu — they have no list of their own now the bubbles are the list. */
+    void closedSessionsMenu(float x, float y) { SessionMenus.closedList(this, x, y); }
+
+    /** The conversations Claude Code already has for a session's folder, to carry one on. */
+    void resumeMenu(String id, float x, float y) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session != null) SessionMenus.conversations(this, session, x, y);
+    }
+
     /** This project's closed sessions, most recently closed first. */
     List<ClaudeSessions.Closed> closedSessions() { return claude.closed(); }
 
@@ -889,7 +909,6 @@ final class GpuWorkspace {
             canvas = new CanvasView(this);
             code = new CodeView(this);
             project = new ProjectPanel(this);
-            sessionsPanel = new SessionsPanel(this);
             live = new LivePanel(this);
             buildPanel = new BuildPanel(this);
             terminalPanel = new TerminalPanel(this);
@@ -1095,6 +1114,7 @@ final class GpuWorkspace {
             glfwSetWindowSizeLimits(window, (int) (900 * windowScale), (int) (560 * windowScale), GLFW_DONT_CARE, GLFW_DONT_CARE);
         }
         busy = execution.busy();
+        updateSessionActivity(System.nanoTime());
         draw();
         ui.end();
         gpu.flush();
@@ -1115,16 +1135,21 @@ final class GpuWorkspace {
 
         drawRail(rail, top, bottom);
         if (claude.on()) {
-            // Claude mode: the files, one list of sessions and the session's own terminal — no chat of ours, no Live panel.
-            float listW = Ui.clamp(w * .2f, 210, 320), listX = right - listW;
-            float cX = leftX + leftW + gap, cW = listX - gap - cX;
-            project.draw(leftX, top, leftW, bottom - top);
-            if (center != Center.TEAM) code.draw(cX, top, cW, bottom - top);
-            else drawSessionTerminal(cX, top, cW, bottom - top);
+            // Claude mode: the SAME workspace. The bubbles are the sessions — what is open and what each
+            // one is doing right now — and the selected session's terminal takes the Live panel's place,
+            // the full width, because a terminal user interface needs the columns. No chat of ours and no
+            // second list of the same sessions beside the canvas they are already on.
+            float topH = Math.round((bottom - top) * .46f);
+            float termY = top + topH + gap;
+            float cX = leftX + leftW + gap, cW = right - cX;
+            project.draw(leftX, top, leftW, topH);
+            if (center != Center.TEAM) code.draw(cX, top, cW, topH);
+            else canvas.draw(cX, top, cW, topH);
             drawCenterSwitch(cX, top);
-            sessionsPanel.draw(listX, top, listW, bottom - top);
+            drawSessionTerminal(leftX, termY, right - leftX, bottom - termY);
             menuBar.draw(rail + 4);
             statusBar.draw(leftX + 13, bottom, right - 13 - (leftX + 13));
+            if (center == Center.TEAM) canvas.drawOverlay();
             viewer.draw();
             overlays.draw();
             if (tour != null) tour.draw(gpu, ui);
@@ -1145,20 +1170,59 @@ final class GpuWorkspace {
         if (tour != null) tour.draw(gpu, ui);
     }
 
+    /** Which session the terminal was showing last frame, so picking another one hands it the keys. */
+    private String shownSession;
+
     /** The selected session's terminal, started the first time it is looked at. */
     private void drawSessionTerminal(float x, float y, float w, float h) {
         ClaudeSessions.Session session = selected == null ? null : claude.byId(selected);
         if (session == null) {
-            claudeTerminal.pin(null, "", null);
+            claudeTerminal.pin(null, null, "", null);
             claudeTerminal.draw(x, y, w, h);
             return;
         }
         Terminals.Session t = sessionTerminal(session.id(), true);
-        claudeTerminal.pin(t == null ? null : t.id, session.name(), () -> {
+        claudeTerminal.pin(t == null ? null : t.id, session.id(), session.name(), () -> {
             String refused = restartSessionTerminal(session.id());
             if (refused != null && overlays != null) overlays.toast(refused, Overlays.WARN);
         });
+        // Clicking another bubble means "work here": the keyboard follows, the way picking a chat does.
+        if (!session.id().equals(shownSession)) {
+            shownSession = session.id();
+            if (ui != null && center == Center.TEAM && (overlays == null || !overlays.blocking())) focusSessionTerminal();
+        }
         claudeTerminal.draw(x, y, w, h);
+    }
+
+    // ── What each session is doing ────────────────────────────────────────
+
+    private long activityNs;
+
+    /**
+     * Reads every open session's terminal and writes what it says into the same {@code statuses} and
+     * {@code doing} maps a team's agents use, so a session bubble shows "Cerebrating… 7s" exactly where
+     * an agent shows what it is working on — and the phone, which reads those two fields, gets it too.
+     *
+     * <p>Four times a second, and only for a terminal whose screen actually changed since the last look.
+     * Nothing is sent to the CLI: this is the text already on its screen (see {@link ClaudeSessions#activity}).
+     */
+    private void updateSessionActivity(long now) {
+        if (!claude.on() || terminals == null) return;
+        if (now - activityNs < 250_000_000L) return;
+        activityNs = now;
+        for (ClaudeSessions.Session session : claude.sessions()) {
+            Terminals.Session shell = terminalOfSession(session.id());
+            String was = statuses.get(session.id());
+            if (shell == null || !shell.running()) {
+                if (was != null) { statuses.remove(session.id()); doing.remove(session.id()); dirty = true; }
+                continue;
+            }
+            String act = ClaudeSessions.activity(shell.emu);
+            String status = act == null ? null : act.startsWith("Waiting for you") ? "Waiting" : "Working";
+            if (!java.util.Objects.equals(was, status) || !java.util.Objects.equals(doing.get(session.id()), act)) dirty = true;
+            if (status == null) { statuses.remove(session.id()); doing.remove(session.id()); }
+            else { statuses.put(session.id(), status); doing.put(session.id(), act); }
+        }
     }
 
     private void drawCenterSwitch(float x, float y) {
@@ -1280,7 +1344,6 @@ final class GpuWorkspace {
         if (id.equals("canvas")) canvas.scroll(dy);
         else if (id.startsWith("code")) code.scroll(dy);
         else if (id.startsWith("tree")) project.scroll(dy);
-        else if (id.startsWith("sessions")) sessionsPanel.scrollBy(dy);
         else if (id.startsWith("live")) live.scroll(dy);
         else if (terminalOf(id) != null) terminalOf(id).scroll(dy);
         else if (id.startsWith("chat")) chat.scroll(dy);
@@ -2267,6 +2330,13 @@ final class GpuWorkspace {
         return best;
     }
 
+    /** Chrome around a session's terminal, or the bare screen. Saved with the other interface settings. */
+    void setSessionChrome(boolean on) {
+        sessionChrome = on;
+        saveSettings();
+        dirty = true;
+    }
+
     void setProcessView(int value) {
         processView = Math.max(PROCESS_COLLAPSED, Math.min(PROCESS_HIDDEN, value));
         saveSettings();
@@ -2364,6 +2434,7 @@ final class GpuWorkspace {
             zoom = Ui.clamp(Float.parseFloat(p.getProperty("zoom", "1")), .7f, 1.6f);
             reducedMotion = Boolean.parseBoolean(p.getProperty("reducedMotion", "false"));
             processView = Math.max(0, processViewValue(p.getProperty("processView", "collapsed")));
+            sessionChrome = Boolean.parseBoolean(p.getProperty("sessionChrome", "true"));
             aiCompletion = Boolean.parseBoolean(p.getProperty("aiCompletion", "true"));
             aiModel = p.getProperty("aiModel", InlineCompletion.DEFAULT_MODEL).strip();
             try { aiLines = aiLinesChoice(Integer.parseInt(p.getProperty("aiLines", "4"))); } catch (NumberFormatException e) { aiLines = 4; }
@@ -2407,6 +2478,7 @@ final class GpuWorkspace {
             p.setProperty("zoom", Float.toString(zoom));
             p.setProperty("reducedMotion", Boolean.toString(reducedMotion));
             p.setProperty("processView", processViewName(processView));
+            p.setProperty("sessionChrome", Boolean.toString(sessionChrome));
             p.setProperty("aiCompletion", Boolean.toString(aiCompletion));
             p.setProperty("aiModel", aiModel);
             p.setProperty("aiLines", Integer.toString(aiLines));
@@ -3742,15 +3814,22 @@ final class GpuWorkspace {
         smokeFrame(30.1);
         written.add(capture("out/gpu-smoke-claude-sessions.png"));
 
-        // Closing keeps a session: it moves to Closed under the open ones, with Reopen and Delete for good.
+        // The wrapper's own menu of the CLI's commands, over the session's terminal.
+        Ui.Hit commands = ui.hit(TerminalPanel.CLAUDE_FOCUS + ".commands");
+        if (commands == null) throw new IllegalStateException("smoke: the session terminal has no commands button");
+        commands.click().run();
+        smokeFrame(30.11);
+        smokeFrame(30.115);
+        written.add(capture("out/gpu-smoke-claude-commands.png"));
+        overlays.closeMenu();
+
+        // Closing keeps a session: it goes to the Closed menu, with Reopen and Delete for good.
         claude.add("Docs", System.getProperty("user.home", "/home/you") + "/Projects/renderer/docs");
         showSessions();
         String docs = claude.sessions().getLast().id();
         closeSession(docs);
         smokeFrame(30.12);
-        Ui.Hit closedMenu = ui.hit("sessions.closed." + docs + ".menu");
-        if (closedMenu == null) throw new IllegalStateException("smoke: the closed session has no menu button");
-        closedMenu.click().run();
+        closedSessionsMenu(360, 200);
         smokeFrame(30.14);
         smokeFrame(30.16);
         written.add(capture("out/gpu-smoke-claude-closed.png"));

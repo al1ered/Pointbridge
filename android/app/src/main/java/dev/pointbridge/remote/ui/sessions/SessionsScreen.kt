@@ -136,9 +136,12 @@ private fun SessionRow(nav: Nav, snap: Snapshot, session: ClaudeSession, home: S
                 }
             }
             Spacer(Modifier.height(4.dp))
-            Txt(Sessions.folderLabel(session, home), Size.secondary, p.text3, family = Mono)
+            // What the CLI itself says it is doing, read off its terminal on the PC, or where it runs.
+            val doing = session.doing?.takeIf { it.isNotBlank() }
+            if (doing != null) Txt(doing, Size.secondary, p.text2)
+            else Txt(Sessions.folderLabel(session, home), Size.secondary, p.text3, family = Mono)
             Spacer(Modifier.height(2.dp))
-            Txt(Sessions.detail(session), Size.small, p.text4, family = Mono)
+            Txt(if (doing != null) Sessions.folderLabel(session, home) else Sessions.detail(session), Size.small, p.text4, family = Mono)
         }
         if (asking) {
             Spacer(Modifier.width(8.dp))

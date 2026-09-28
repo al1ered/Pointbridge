@@ -1263,7 +1263,7 @@ final class Overlays {
         open(new Modal("Settings", "Scale follows your display automatically; adjust it to taste.", "Done") {
             final boolean nvidia = GpuChoice.nvidiaVendor().isPresent();
             // Three of the rows are about a team; Claude mode has none, so it shows a shorter dialog.
-            float bodyHeight() { int rows = (nvidia ? 14 : 13) - (app.claudeMode() ? 3 : 0); return rows * (20 + 36) + (rows - 1) * 18; }
+            float bodyHeight() { int rows = (nvidia ? 14 : 13) - (app.claudeMode() ? 2 : 0); return rows * (20 + 36) + (rows - 1) * 18; }
             boolean hasCancel() { return false; }
 
             void body(float x, float y, float w) {
@@ -1275,6 +1275,14 @@ final class Overlays {
                     String refused = app.setClaudeMode(i == 1);
                     if (refused != null) toast(refused, WARN);
                 });
+                // Claude mode only: how much of Pointbridge is drawn around a session's terminal.
+                if (app.claudeMode()) {
+                    fy = label("Session terminal", x, fy + 54);
+                    hint(app.sessionChrome ? "Toolbar, resume picker and the CLI's own menus"
+                                           : "The terminal and nothing else", x, w, fy, TEXT_HINT);
+                    ui.segmented("settings.chrome", new String[][]{{"Wrapped", "ui/layout-template"}, {"Plain", "ui/square-terminal"}},
+                            app.sessionChrome ? 0 : 1, x, fy, w, 36, i -> app.setSessionChrome(i == 0));
+                }
                 fy = label("Theme", x, fy + 54);
                 themePicker(x, fy, w);
                 fy = label("Interface scale", x, fy + 54);

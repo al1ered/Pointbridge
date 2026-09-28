@@ -178,6 +178,10 @@ final class MenuBar {
     /** Claude mode has no team, so that menu is the project's sessions instead. */
     private static final Menu CLAUDE_MENU = new Menu("&Sessions", List.of(
             row("new-session", "plus", "&New Session…"),
+            row("resume-session", "history", "&Continue a Conversation…"),
+            row("session-settings", "settings", "Session &Settings…"),
+            SEP,
+            row("closed-sessions", "box", "C&losed Sessions…"),
             SEP,
             row("save-team", "save", "&Save Sessions"),
             row("stop-run", "square", "S&top Everything")));
@@ -380,6 +384,7 @@ final class MenuBar {
             case "copy", "select-all" -> field || app.center == GpuWorkspace.Center.TEAM || codeShown ? null : noFile;
             case "data-folder" -> app.dataFolder() == null ? "Demos don't keep project data" : null;
             case "save-team" -> app.dataFolder() == null ? "Demos don't save the team" : null;
+            case "resume-session", "session-settings" -> app.session(app.selected) == null ? "Pick a session first" : null;
             case "group" -> app.selection.isEmpty() ? "Select agents on the canvas first" : null;
             case "stop-run" -> app.execution != null && app.execution.busy() ? null : "Nothing is running";
             case "stop-build" -> app.builds != null && app.builds.busy() ? null : "Nothing is building";
@@ -414,6 +419,9 @@ final class MenuBar {
             case "copy-reference" -> app.code.copyReference();
             case "add-agent" -> { app.center = GpuWorkspace.Center.TEAM; app.canvas.addAgentAtCenter(); }
             case "new-session" -> { app.center = GpuWorkspace.Center.TEAM; app.newSessionHere(); }
+            case "resume-session" -> app.resumeMenu(app.selected, menuAnchorX(), menuAnchorY());
+            case "session-settings" -> app.sessionMenu(app.selected, menuAnchorX(), menuAnchorY());
+            case "closed-sessions" -> app.closedSessionsMenu(menuAnchorX(), menuAnchorY());
             case "save-team" -> app.save();
             case "stop-run" -> app.execution.stop();
             case "save-template" -> app.saveTeamTemplate();
@@ -434,6 +442,11 @@ final class MenuBar {
     }
 
     /** Rows run by pressing their key. The view rows pick a view where Ctrl+Tab toggles, and Help opens from any view. */
+    /** Where a menu a row opens should appear: under the bar, at the title it came from. */
+    private float menuAnchorX() { return titleX[0]; }
+
+    private float menuAnchorY() { return titleY + HEIGHT - 6; }
+
     private static boolean pressable(String id) {
         return !id.startsWith("view-") && !id.equals("shortcuts");
     }

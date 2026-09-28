@@ -562,6 +562,11 @@ class Remote(private val context: Context) {
     }
 
     /** One level of the PC's folder tree (REMOTE.md, `GET /v1/folders`); a blank path means the home folder. */
+    /** The conversations Claude Code has for a session's folder, newest first. Read-only on the PC. */
+    suspend fun conversations(session: String): List<Conversation> = withContext(Dispatchers.IO) {
+        Parse.conversations(requireHttp().get("/v1/session/conversations?id=" + Http.q(session), readTimeout = 30000))
+    }
+
     suspend fun folders(path: String): FolderList = withContext(Dispatchers.IO) {
         Parse.folders(requireHttp().get("/v1/folders" + if (path.isBlank()) "" else "?path=" + Http.q(path)))
     }

@@ -47,6 +47,8 @@ sealed interface Dialog {
     data class SaveBuildShortcut(val command: String) : Dialog
     /** A Claude session: [id] to change one, null to start one (REMOTE.md, Claude mode). */
     data class EditSession(val id: String?) : Dialog
+    /** Carry on a conversation Claude Code already has for this session's folder. */
+    data class Resume(val id: String) : Dialog
 }
 
 /** A file on its way into a message: uploading, uploaded ([attachment] set), or failed. */

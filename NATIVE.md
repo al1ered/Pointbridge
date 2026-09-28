@@ -208,8 +208,23 @@ Sessions are written to Claude Code's own store, so `claude --resume` in that fo
 Switch it per project in Settings → *This project works as*, from the chip beside the Sessions/Code switch, or from the
 phone (`/v1/mode`). Both modes keep their own files, so switching back finds the team where you left it.
 
-- **The layout.** The centre is the selected session's terminal, full height; the sessions are a list down the right
-  where the chat is in Team mode. One list, one terminal, nothing else. *Code* still switches the centre to the editor.
+- **The layout is the workspace you already have.** The sessions ARE the bubbles: one per session, named, with what it
+  is doing right now under it, on the same canvas with the same physics. Below them, where the Live panel sits in Team
+  mode, is the selected session's terminal at the full width. Clicking a bubble switches the terminal to it and hands it
+  the keyboard; right-clicking one is that session's menu (rename, folder, command, resume, close). *Code* still
+  switches the top half to the editor.
+- **What each session is doing** comes off its own terminal — Claude Code prints a status line while it works, and the
+  line always ends in "esc to interrupt", so the verb and the time it has been at it are read from the screen you are
+  already looking at ({@code ClaudeSessions.activity}). Nothing is sent to the CLI to ask, and nothing is parsed out of
+  the conversation. A question it cannot answer alone reads as "Waiting for you". The bubble shows it, the terminal's
+  own header shows it, and the phone gets it in the session's `status` and `doing`.
+- **The wrapper.** Around the terminal is Pointbridge's own chrome: a **Resume** picker built from the CLI's own store
+  (every conversation that folder has, from here or from any terminal, newest first), a **Commands** menu of Claude
+  Code's own slash commands, **Esc** to interrupt, **Mode** for Shift+Tab's plan / accept-edits / bypass cycle, the
+  session's settings, and Run again. Every one of them TYPES INTO THE TERMINAL exactly what a hand would — there is no
+  second channel and no wrapper protocol, so what runs is the CLI's own command doing its own thing, and whatever it
+  opens appears where it always does. Settings → *Session terminal* → **Plain** takes all of it away and leaves the
+  bare screen. The phone has the same four buttons over its terminal.
 - **Sessions** (`ClaudeSessions`, saved as `claude.properties` in the project's workspace). Each has a name, a working
   folder (the project's, or any folder you can read), the **command** it runs — `claude --dangerously-skip-permissions`
   unless you change it — and the terminal it is running in. The ⚙ menu on a row renames it, picks the folder, edits the

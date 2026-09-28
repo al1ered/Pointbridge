@@ -109,6 +109,7 @@ fun DialogHost(nav: Nav) {
                     Dialog.Projects -> ProjectPicker(nav)
                     is Dialog.SaveBuildShortcut -> SaveBuildShortcut(nav, dialog.command)
                     is Dialog.EditSession -> SessionEditor(nav, dialog.id)
+                    is Dialog.Resume -> ResumePicker(nav, dialog.id)
                 }
             }
         }
@@ -819,6 +820,71 @@ private fun SessionEditor(nav: Nav, id: String?) {
         }
     }
     LaunchedEffect(Unit) { if (id == null) runCatching { focus.requestFocus() } }
+}
+
+/**
+ * The conversations Claude Code already has for a session's folder — started here, or in any terminal.
+ * Picking one runs the session's command again with `--resume <id>`, which is what you would type;
+ * Pointbridge only reads the CLI's own store to find them and never writes to it.
+ */
+@Composable
+private fun ResumePicker(nav: Nav, id: String) {
+    val p = pal
+    val snapshot by nav.remote.snapshot.collectAsState()
+    val session = snapshot?.session(id)
+    var rows by remember { mutableStateOf<List<dev.pointbridge.remote.net.Conversation>?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(id) {
+        try { rows = nav.remote.conversations(id) } catch (e: Exception) { error = Remote.describe(e) }
+    }
+    fun start(cli: String?) {
+        busy = true
+        val body = JSONObject().put("id", id)
+        if (cli != null) body.put("cli", cli)
+        nav.run("/v1/session/restart", body) { result ->
+            busy = false
+            if (!result.ok) return@run
+            nav.dialog = null
+            (result.text ?: result.data?.optString("id")?.takeIf { it.isNotBlank() })?.let {
+                nav.terminalId = it
+                nav.terminalOpen = true
+            }
+        }
+    }
+    Card(
+        "Continue a conversation", session?.name?.let { "$it · ${dev.pointbridge.remote.net.Sessions.short(session.folder)}" },
+        "New conversation", nav, busy = busy, onSubmit = { start(null); false },
+    ) {
+        when {
+            error != null -> Txt(error!!, Size.secondary, p.amber, maxLines = 3)
+            rows == null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                Spinner(14.dp, p.text3)
+                Spacer(Modifier.width(10.dp))
+                Txt("Reading Claude Code's own conversations…", Size.secondary, p.text3)
+            }
+            rows!!.isEmpty() -> Txt("Claude Code has no conversations for this folder yet — “New conversation” starts one.",
+                Size.secondary, p.text3, maxLines = 3)
+            else -> Column(Modifier.fillMaxWidth()) {
+                for (c in rows!!) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .rowPress { if (!busy) start(c.id) }.padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Txt(c.first.ifBlank { "(no message yet)" }, Size.body, p.text, maxLines = 2, modifier = Modifier.weight(1f))
+                            if (c.current) {
+                                Spacer(Modifier.width(8.dp))
+                                dev.pointbridge.remote.ui.common.Icon(R.drawable.ic_check, p.text2, 15.dp)
+                            }
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Txt("${c.messages}${if (c.more) "+" else ""} messages · ${dev.pointbridge.remote.net.Sessions.ago(c.whenMillis)}", Size.small, p.text4)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** How many folders the picker lists before it asks for a narrower search; a folder can hold thousands. */

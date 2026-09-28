@@ -183,6 +183,61 @@ final class ClaudeSessions {
         return closed.removeIf(c -> c.session().id().equals(id));
     }
 
+    // ══ What a session is doing ═══════════════════════════════════════════════════════════════════
+
+    /**
+     * What Claude Code's own status line says this session is doing — "Cerebrating… 7s" — or null when
+     * it is waiting for you.
+     *
+     * <p>Read off the terminal's screen, because in Claude mode that is the only thing that knows:
+     * the CLI is a real program in a real pty, not a stream Pointbridge parses, and its own footer is
+     * the honest answer. The line it prints while it works always ends in "esc to interrupt", which is
+     * what makes this a search for a string rather than a guess about layout — everything before the
+     * bracket is the verb it chose, and the first thing inside the bracket is how long it has been at
+     * it. A permission question it cannot answer alone says so instead.
+     *
+     * <p>Nothing is sent to the CLI to find this out and nothing is parsed out of the conversation: it
+     * is the same text you are looking at.
+     */
+    static String activity(TerminalEmulator emu) {
+        if (emu == null) return null;
+        synchronized (emu) {
+            int rows = emu.rows(), cols = emu.cols();
+            for (int r = rows - 1; r >= 0; r--) {
+                String line = emu.line(r).text(0, cols).strip();
+                if (line.isEmpty()) continue;
+                if (line.contains("Do you want") || line.contains("Would you like")) return "Waiting for you";
+                int hint = line.indexOf("esc to interrupt");
+                if (hint < 0) continue;
+                return working(line);
+            }
+        }
+        return null;
+    }
+
+    /** "✻ Cerebrating… (7s · ↑ 1.4k tokens · esc to interrupt)" → "Cerebrating… 7s". */
+    static String working(String line) {
+        int hint = line.indexOf("esc to interrupt");
+        String head = (hint < 0 ? line : line.substring(0, hint)).strip();
+        while (!head.isEmpty() && "\u00b7(,".indexOf(head.charAt(head.length() - 1)) >= 0)
+            head = head.substring(0, head.length() - 1).strip();
+        int from = 0;
+        while (from < head.length() && !Character.isLetter(head.charAt(from))) from++;
+        int bracket = head.indexOf('(');
+        // A line whose first letter is INSIDE the bracket has no verb of its own to show.
+        if (bracket >= 0 && from > bracket) return "Working";
+        head = head.substring(from);
+        int open = head.indexOf('(');
+        String verb = (open < 0 ? head : head.substring(0, open)).strip();
+        if (verb.isEmpty()) return "Working";
+        if (open < 0) return verb;
+        String inside = head.substring(open + 1);
+        int dot = inside.indexOf('\u00b7');
+        String first = (dot < 0 ? inside : inside.substring(0, dot)).strip();
+        // Only the duration is worth the room; the token counts belong on the screen, not on a bubble.
+        return first.isEmpty() ? verb : verb + " " + first;
+    }
+
     /**
      * The command a session written by an older Pointbridge runs: what it would have put on the command line, so a project
      * saved before terminals keeps the model, effort and arguments it was given — as text the user can now see and edit.

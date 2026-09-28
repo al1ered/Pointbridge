@@ -143,6 +143,18 @@ object Sessions {
     /** What a session runs when nothing else was asked for — the same line the PC uses. */
     const val DEFAULT_COMMAND = "claude --dangerously-skip-permissions"
 
+    /** Roughly how long ago, for a list nobody reads twice: "just now", "12 min ago", "3 h ago", "5 days ago". */
+    fun ago(whenMillis: Long): String {
+        if (whenMillis <= 0L) return "earlier"
+        val seconds = ((System.currentTimeMillis() - whenMillis) / 1000).coerceAtLeast(0)
+        return when {
+            seconds < 90 -> "just now"
+            seconds < 3600 -> "${seconds / 60} min ago"
+            seconds < 36 * 3600 -> "${(seconds / 3600).coerceAtLeast(1)} " + if (seconds < 7200) "hour ago" else "hours ago"
+            else -> (seconds / 86400).let { d -> "$d " + if (d == 1L) "day ago" else "days ago" }
+        }
+    }
+
     /** Whether the session's terminal is up: the only state a session has, because nothing else is wrapped around it. */
     fun stateLine(session: ClaudeSession): String = if (session.running) "running" else "not running"
 

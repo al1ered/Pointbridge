@@ -32,6 +32,7 @@ final class TerminalPanel {
     private String pinned;
     /** What the header calls the pinned terminal (the session's name), and what runs its command again. */
     private String pinnedTitle = "";
+    private String pinnedSession;
     private Runnable pinnedRestart;
     private MonoAtlas atlas;
     private String activeId;
@@ -65,13 +66,17 @@ final class TerminalPanel {
         this.owner = owner;
     }
 
-    /** Shows terminal {@code terminalId} alone, under {@code title}; {@code restart} runs the session's command again. */
-    void pin(String terminalId, String title, Runnable restart) {
+    /**
+     * Shows terminal {@code terminalId} alone — the Claude mode session {@code sessionId}, under
+     * {@code title} — with {@code restart} running its command again.
+     */
+    void pin(String terminalId, String sessionId, String title, Runnable restart) {
         if (!java.util.Objects.equals(pinned, terminalId)) {
             clearSelection();
             scrollOffset = 0;
         }
         pinned = terminalId;
+        pinnedSession = sessionId;
         pinnedTitle = title == null ? "" : title;
         pinnedRestart = restart;
         activeId = terminalId;
@@ -202,13 +207,94 @@ final class TerminalPanel {
 
     // ── Header ────────────────────────────────────────────────────────────
 
+    /**
+     * The CLI's own commands, as a menu. Each one is TYPED INTO THE TERMINAL exactly as you would type
+     * it — there is no second channel and no wrapper protocol, so what runs is Claude Code's own
+     * command doing its own thing, and anything it opens (the model picker, the context view, a plan)
+     * appears where it always does. That is the whole design of the wrapper: it presses the keys.
+     */
+    private static final String[][] COMMANDS = {
+            {"/model", "Model…", "Which model this session uses"},
+            {"/context", "Context", "How full the context window is"},
+            {"/cost", "Cost", "What this conversation has cost"},
+            {"/compact", "Compact", "Summarise the conversation and free the context"},
+            {"/clear", "Clear", "Start over, keeping the session"},
+            {"/status", "Status", "Version, account, model, tools"},
+            {"/memory", "Memory…", "Edit the CLAUDE.md files this session loads"},
+            {"/agents", "Subagents…", "The agents this session can hand work to"},
+            {"/mcp", "MCP servers", "What is connected"},
+            {"/config", "Config…", "Claude Code's own settings"},
+            {"/help", "Help", "Everything the CLI can do"},
+    };
+
+    /** Types a line into the shell and presses Enter, the way a hand would. */
+    private void sendCommand(String text) {
+        Terminals.Session s = active();
+        if (s == null || !s.running()) return;
+        s.type(owner, text);
+        s.key(owner, "enter", false, false, false);
+        activityAt = app.ui == null ? 0 : app.ui.time;
+        if (app.ui != null) app.ui.focus(focus);
+    }
+
+    /** A key the CLI itself binds — Esc to interrupt, Shift+Tab to cycle the permission mode. */
+    private void sendKey(String name, boolean shift) {
+        Terminals.Session s = active();
+        if (s == null || !s.running()) return;
+        s.key(owner, name, false, false, shift);
+        activityAt = app.ui == null ? 0 : app.ui.time;
+        if (app.ui != null) app.ui.focus(focus);
+    }
+
+    private void commandMenu(float x, float y) {
+        List<Overlays.Item> items = new ArrayList<>();
+        boolean live = active() != null && active().running();
+        for (String[] c : COMMANDS) {
+            String cmd = c[0], label = c[1], hint = c[2];
+            items.add(Overlays.Item.of("square-terminal", label + "\t" + cmd, () -> sendCommand(cmd))
+                    .disabledWhen(live ? null : "This session isn't running."));
+            if (hint != null) app.ui.tooltip("terminal.cmd." + cmd, hint);
+        }
+        items.add(Overlays.Item.divider());
+        items.add(Overlays.Item.of("log-out", "Exit the CLI\t/exit", () -> sendCommand("/exit"))
+                .disabledWhen(live ? null : "This session isn't running."));
+        app.overlays.menu(x, y, items);
+    }
+
     private float drawActions(float x, float y, float w) {
         Ui ui = app.ui;
         float right = x + w - 10, cy = y + HEADER / 2;
         if (pinned != null) {
-            // A pinned panel has one terminal and no tabs: the only action is running the session's command again.
+            // THE WRAPPER. Claude Code's own menus, as buttons: a resume picker that reads the CLI's own
+            // store, the commands it has, the keys it binds. Every one of them is typed into the terminal
+            // below, so nothing here is a second implementation of anything — it is the same session
+            // doing the same thing, with somewhere to click. Settings turns it off for the bare screen.
+            boolean chrome = app.sessionChrome;
+            boolean live = active() != null && active().running();
             right -= 24;
             ui.iconButton(focus + ".restart", "refresh-cw", right, cy - 12, 24, 14, "Run the command again", pinnedRestart);
+            if (!chrome) return right - 8;
+            String session = pinnedSession;
+            float menuY = cy + 16;
+            right -= 28;
+            float bMenu = right;
+            ui.iconButton(focus + ".menu", "settings", bMenu, cy - 12, 24, 14, "This session: name, folder, command",
+                    session == null ? null : () -> app.sessionMenu(session, bMenu, menuY));
+            right -= 28;
+            float bCmd = right;
+            ui.iconButton(focus + ".commands", "square-terminal", bCmd, cy - 12, 24, 14, "Claude Code's own commands",
+                    () -> commandMenu(bCmd, menuY));
+            right -= 28;
+            float bRes = right;
+            ui.iconButton(focus + ".resume", "history", bRes, cy - 12, 24, 14, "Continue a conversation this folder already has",
+                    session == null ? null : () -> app.resumeMenu(session, bRes, menuY));
+            right -= 28;
+            ui.iconButton(focus + ".plan", "workflow", right, cy - 12, 24, 14,
+                    "Cycle the permission mode — plan, accept edits, bypass\tShift Tab",
+                    live ? () -> sendKey("tab", true) : null, false, live ? Ui.TEXT_2 : Ui.TEXT_4);
+            right -= 28;
+            ui.iconButton(focus + ".interrupt", "square", right, cy - 12, 24, 14, "Interrupt what it is doing\tEsc",
+                    live ? () -> sendKey("escape", false) : null, false, live ? Ui.TEXT_2 : Ui.TEXT_4);
             return right - 8;
         }
         right -= 24;
@@ -224,15 +310,17 @@ final class TerminalPanel {
         GpuContext gpu = app.gpu;
         float cy = y + HEADER / 2;
         if (pinned != null) {
-            // Room on the left for the view switch and the mode button that sit over this header in Claude mode.
-            float tx = x + 238;
-            String name = gpu.ellipsize(pinnedTitle, Math.max(40, right - tx), Ui.TITLE_SIZE, GpuContext.MEDIUM);
+            float tx = x + 14;
+            String name = gpu.ellipsize(pinnedTitle, Math.max(40, (right - tx) * .4f), Ui.TITLE_SIZE, GpuContext.MEDIUM);
             gpu.textMid(name, tx, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);
             Terminals.Session s = app.terminals.get(pinned);
             if (s == null) return;
             float sx = tx + gpu.textWidth(name, Ui.TITLE_SIZE, GpuContext.MEDIUM) + 10;
-            String where = s.cwd() + (s.running() ? "" : " · stopped");
-            gpu.textMid(gpu.ellipsize(where, Math.max(0, right - sx), 11, GpuContext.REGULAR), sx, cy, 11, Ui.TEXT_3, GpuContext.REGULAR);
+            // What it is doing, in the CLI's own words, or where it runs when it is waiting for you.
+            String doing = pinnedSession == null ? null : app.doing(pinnedSession);
+            String where = doing != null ? doing : s.cwd() + (s.running() ? "" : " · stopped");
+            int colour = doing != null ? Ui.BLUE : Ui.TEXT_3;
+            gpu.textMid(gpu.ellipsize(where, Math.max(0, right - sx), 11, GpuContext.REGULAR), sx, cy, 11, colour, GpuContext.REGULAR);
             return;
         }
         gpu.textMid("Terminal", x + 14, cy, Ui.TITLE_SIZE, Ui.TEXT, GpuContext.MEDIUM);

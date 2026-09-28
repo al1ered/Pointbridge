@@ -324,6 +324,14 @@ data class ClaudeSession(
     val followsProject: Boolean get() = dir.isBlank()
 }
 
+/**
+ * One conversation Claude Code already has for a session's folder (REMOTE.md, `GET /v1/session/conversations`) —
+ * started here or in a plain terminal. Picking one restarts the session with `--resume <id>`.
+ */
+data class Conversation(
+    val id: String, val first: String, val whenMillis: Long, val messages: Int, val more: Boolean, val current: Boolean,
+)
+
 /** One level of the PC's folder tree (REMOTE.md, `GET /v1/folders`). */
 data class FolderList(
     val path: String, val parent: String?, val project: String?, val home: String?, val entries: List<Folder>,
@@ -666,6 +674,11 @@ object Parse {
         o.optLong("createdAt"), o.str("status"), o.str("doing"),
         o.s("command"), o.str("terminal")?.takeIf { it.isNotBlank() }, o.optBoolean("running"),
     )
+
+    fun conversations(o: JSONObject): List<Conversation> =
+        o.optJSONArray("conversations").objects {
+            Conversation(it.s("id"), it.s("first"), it.optLong("when"), it.optInt("messages"), it.optBoolean("more"), it.optBoolean("current"))
+        }.filter { it.id.isNotBlank() }
 
     fun folders(o: JSONObject) = FolderList(
         o.s("path"), o.str("parent")?.takeIf { it.isNotBlank() }, o.str("project")?.takeIf { it.isNotBlank() },

@@ -1537,7 +1537,8 @@ final class RemoteServer {
                 .key("isolateRuns").value(app.isolateRuns).key("discussionRounds").value(app.discussionRounds).key("budget").value(app.budgetMode)
                 .key("nativeDefault").value(app.nativeDefault)
                 .key("effortFromDifficulty").value(app.effortFromDifficulty)
-                .key("processView").value(GpuWorkspace.processViewName(app.processView)).end();
+                .key("processView").value(GpuWorkspace.processViewName(app.processView))
+                .key("sessionChrome").value(app.sessionChrome).end();
 
         // Agent turns running now (their steps come from /v1/chat/process and process events).
         out.key("processes").beginArray();
@@ -3192,6 +3193,10 @@ final class RemoteServer {
                     int value = v instanceof String name ? GpuWorkspace.processViewValue(name) : -1;
                     if (value < 0) throw new HttpError(400, "processView is collapsed, expanded or hidden");
                     changes.add(() -> app.setProcessView(value));
+                }
+                case "sessionChrome" -> {
+                    if (!(v instanceof Boolean b)) throw new HttpError(400, "sessionChrome is true or false");
+                    changes.add(() -> app.setSessionChrome(b));
                 }
                 case "budget" -> {
                     if (!(v instanceof Boolean b)) throw new HttpError(400, "budget is true or false");

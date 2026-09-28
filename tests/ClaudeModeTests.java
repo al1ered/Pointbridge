@@ -29,11 +29,12 @@ public class ClaudeModeTests {
             lostResume(project);
             attaching(project);
             terminals(project);
+            statusLine();
             remote(project);
         } finally {
             Attachments.deleteTree(project);
         }
-        System.out.println("PASS: Claude mode — a session is a terminal running its command, sessions as native agents, the plain claude command line, the mode and sessions "
+        System.out.println("PASS: Claude mode — a session is a terminal running its command, what it is doing read off that terminal, sessions as native agents, the plain claude command line, the mode and sessions "
                 + "across a restart, no coordination turn, per-session folders, permission and plan cards, switching modes "
                 + "without touching the team, both modes' chats kept, closing that keeps the session and its chat, reopening "
                 + "that resumes the CLI conversation, a lost one starting fresh with a note, deleting for good, continuing a "
@@ -343,6 +344,36 @@ public class ClaudeModeTests {
             shell.awaitChange(-1, 100);
         }
         return null;
+    }
+
+    // ── What a session is doing, read off its own screen ─────────────────
+
+    /**
+     * The bubbles show what each session is doing, and what they show is the CLI's own status line —
+     * the text already on the terminal. Nothing is sent to it and nothing is parsed out of the
+     * conversation, so this is a string test and that is the whole of it.
+     */
+    static void statusLine() {
+        check(ClaudeSessions.working("\u273b Cerebrating\u2026 (7s \u00b7 \u2191 1.4k tokens \u00b7 esc to interrupt)")
+                .equals("Cerebrating\u2026 7s"), "the verb and how long it has been at it: " + ClaudeSessions.working("\u273b Cerebrating\u2026 (7s \u00b7 esc to interrupt)"));
+        check(ClaudeSessions.working("\u2733 Herding\u2026 (1m 12s \u00b7 \u2193 2.1k tokens \u00b7 esc to interrupt)")
+                .equals("Herding\u2026 1m 12s"), "minutes read as well as seconds");
+        // No bracket, or nothing in it but the hint: the verb alone, never the hint.
+        check(ClaudeSessions.working("\u273b Simmering\u2026 esc to interrupt").equals("Simmering\u2026"), "no bracket, no duration");
+        check(ClaudeSessions.working("\u00b7 Waiting for API response\u2026 (esc to interrupt)")
+                .equals("Waiting for API response\u2026"), "a bracket holding only the hint");
+        check(ClaudeSessions.working("(3s)").equals("Working"), "and something unrecognisable still says something");
+
+        // A whole screen: the working line is found wherever it sits, and an idle one says nothing.
+        TerminalEmulator emu = new TerminalEmulator(60, 6, 50, bytes -> { });
+        emu.feed("hello\r\n\u273b Pondering\u2026 (4s \u00b7 esc to interrupt)\r\n");
+        check("Pondering\u2026 4s".equals(ClaudeSessions.activity(emu)), "the status line is found on the screen: " + ClaudeSessions.activity(emu));
+        TerminalEmulator idle = new TerminalEmulator(60, 6, 50, bytes -> { });
+        idle.feed("\u23f5\u23f5 bypass permissions on (shift+tab to cycle)\r\n");
+        check(ClaudeSessions.activity(idle) == null, "an idle session is not \"doing\" anything: " + ClaudeSessions.activity(idle));
+        TerminalEmulator asking = new TerminalEmulator(60, 6, 50, bytes -> { });
+        asking.feed("Do you want to run this command?\r\n");
+        check("Waiting for you".equals(ClaudeSessions.activity(asking)), "a question it cannot answer alone says so");
     }
 
     // ── What the phone talks to (REMOTE.md, Claude mode) ─────────────────

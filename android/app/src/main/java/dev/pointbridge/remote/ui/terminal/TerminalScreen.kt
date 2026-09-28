@@ -109,6 +109,10 @@ import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import androidx.compose.foundation.layout.heightIn
+import dev.pointbridge.remote.ui.theme.Mono
+import dev.pointbridge.remote.ui.common.rowPress
+import androidx.compose.foundation.verticalScroll
 
 @Composable
 fun TerminalOverlay(nav: Nav) {
@@ -523,6 +527,27 @@ private fun androidx.compose.foundation.layout.ColumnScope.Session(
             Button("New", kind = ButtonKind.PRIMARY, icon = R.drawable.ic_plus, height = 36.dp) { onNew() }
         }
     } else {
+        // Claude mode: the same wrapper the PC has, sized for a thumb. Every one of these presses a key
+        // or types a command into the session below — there is no second channel, so what happens is
+        // Claude Code's own command doing its own thing.
+        val snap by nav.remote.snapshot.collectAsState()
+        val claude = snap?.takeIf { "claudeTerminals" in it.caps }?.sessions?.firstOrNull { it.terminal == session.id }
+        if (claude != null) {
+            var commands by remember { mutableStateOf(false) }
+            ClaudeBar(
+                onResume = { nav.dialog = Dialog.Resume(claude.id) },
+                onCommands = { commands = true },
+                onEsc = { haptic(); press("escape") },
+                onPlan = { haptic(); input.key("tab", listOf("shift")) },
+            )
+            if (commands) CommandSheet(onDismiss = { commands = false }) { cmd ->
+                commands = false
+                haptic()
+                input.text(cmd)
+                input.key("enter", emptyList())
+                toBottom()
+            }
+        }
         ExtraKeys(
             mods = mods,
             onKey = { key -> haptic(); press(key) },
@@ -560,6 +585,64 @@ private fun FloatingChip(label: String, icon: Int, modifier: Modifier = Modifier
         Icon(icon, p.text2, 14.dp)
         Spacer(Modifier.width(6.dp))
         Txt(label, Size.small, p.text, FontWeight.Medium)
+    }
+}
+
+/** Claude Code's own commands, as the phone offers them. The label, then what is typed. */
+private val CLAUDE_COMMANDS = listOf(
+    "Model…" to "/model", "Context" to "/context", "Cost" to "/cost", "Compact" to "/compact",
+    "Clear" to "/clear", "Status" to "/status", "Memory…" to "/memory", "Subagents…" to "/agents",
+    "MCP servers" to "/mcp", "Config…" to "/config", "Help" to "/help", "Exit the CLI" to "/exit",
+)
+
+/** The wrapper's row over a Claude session's terminal: resume, its commands, interrupt, permission mode. */
+@Composable
+private fun ClaudeBar(onResume: () -> Unit, onCommands: () -> Unit, onEsc: () -> Unit, onPlan: () -> Unit) {
+    val p = pal
+    Row(
+        Modifier.fillMaxWidth().background(p.panel).padding(start = 6.dp, end = 6.dp, top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BarChip("Resume", R.drawable.ic_history, Modifier.weight(1f), onResume)
+        BarChip("Commands", R.drawable.ic_square_terminal, Modifier.weight(1f), onCommands)
+        BarChip("Esc", R.drawable.ic_square, Modifier.weight(1f), onEsc)
+        BarChip("Mode", R.drawable.ic_workflow, Modifier.weight(1f), onPlan)
+    }
+}
+
+@Composable
+private fun BarChip(label: String, icon: Int, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val p = pal
+    Row(
+        modifier.height(38.dp).clip(RoundedCornerShape(10.dp)).background(p.c(0xff242424)).pressable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, p.text2, 15.dp)
+        Spacer(Modifier.width(6.dp))
+        Txt(label, Size.small, p.text, FontWeight.Medium)
+    }
+}
+
+/** The command list, over the terminal. Picking one types it and presses Enter. */
+@Composable
+private fun CommandSheet(onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val p = pal
+    Box(Modifier.fillMaxWidth().background(p.panel).padding(horizontal = 6.dp, vertical = 6.dp)) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(12.dp)).background(p.c(0xff1b1b1b))
+            .verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+            Row(Modifier.fillMaxWidth().rowPress { onDismiss() }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(R.drawable.ic_chevron_down, p.text3, 15.dp)
+                Spacer(Modifier.width(8.dp))
+                Txt("Claude Code commands", Size.small, p.text3, FontWeight.Medium)
+            }
+            for ((label, cmd) in CLAUDE_COMMANDS) {
+                Row(Modifier.fillMaxWidth().rowPress { onPick(cmd) }.padding(horizontal = 14.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Txt(label, Size.body, p.text, FontWeight.Medium, Modifier.weight(1f))
+                    Txt(cmd, Size.small, p.text4, family = Mono)
+                }
+            }
+        }
     }
 }
 

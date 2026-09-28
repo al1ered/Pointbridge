@@ -784,6 +784,10 @@ they hold turns, usually one. Absent otherwise.
 ### Snapshot
 - `settings` gains `"processView": "collapsed"`: how the desktop shows turns under messages (`collapsed`, `expanded`
   or `hidden`); phones may follow it. Set it with `/v1/settings` `{"processView": "expanded"}` (else `400`).
+- `settings` also carries `"sessionChrome": true`: whether a Claude session's terminal is drawn with Pointbridge's
+  chrome around it — the resume picker, the CLI's commands as a menu, interrupt and the permission-mode key — or as the
+  bare screen. Set it with `/v1/settings` `{"sessionChrome": false}`. A phone that draws its own wrapper over the
+  terminal endpoints should follow it.
 - The snapshot gains `"processes": [{"id", "key", "agent", "purpose", "label", "startedAt"}]`: the turns running now,
   `key` being the chat whose messages they'll end under (a one-agent team's group key is already its agent's). On
   connect, load each with `/v1/chat/process`, then follow the events.
@@ -987,8 +991,9 @@ all happen inside the terminal, so `asks`, `run` and the usage meter say nothing
   it has to and answers the id.
 - `model`, `effort` and `args` are what older Pointbridges put on the command line; they are still sent so an old client
   reads, but the command is what runs. A project saved before terminals has them folded into `command`.
-- `status`/`doing` are the fields agents have. In Claude mode they stay `null`: the CLI's work happens in the terminal,
-  where Pointbridge doesn't read it.
+- `status`/`doing` are the fields agents have. In Claude mode they come off the session's own terminal: `doing` is
+  Claude Code's status line as it prints it ("Cerebrating… 7s"), and `status` is `Working`, `Waiting` (it has asked a
+  question) or absent when it is idle. Four times a second, and only when that terminal's screen changed.
 - `cli` is the Claude Code conversation the session's **next** message continues (`claude --resume <cli>`), or `null` when
   it will start a fresh one. It changes by itself as turns run; treat it as a label, not something to act on.
 - The list is present in both modes (a project keeps its sessions while it is in Team mode, and its team while it is in

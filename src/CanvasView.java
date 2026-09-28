@@ -978,7 +978,10 @@ final class CanvasView {
         Ui ui = app.ui;
         GpuContext gpu = app.gpu;
         for (Blob b : blobs) {
-            boolean show = b.bubble != menuBubble && (b.bubble == hoverBubble || (hoverAgent != null && b.ids.contains(hoverAgent))
+            // In Claude mode the name is not a hover detail: the bubbles ARE the list of sessions you have
+            // open, and a list you have to wave at to read is not a list.
+            boolean show = b.bubble != menuBubble && (app.claudeMode() || b.bubble == hoverBubble
+                    || (hoverAgent != null && b.ids.contains(hoverAgent))
                     || (b.bubble == orbBubble && ui.hoverPrefix(ORB)) || bubbleSelected(b) || b.bubble == dropTarget
                     || (mode == Mode.LINK && b.bubble == linkSource));
             List<String[]> working = b.bubble == menuBubble ? List.of() : workingIn(b);
@@ -1018,7 +1021,9 @@ final class CanvasView {
         int more = 0;
         for (String id : b.ids) {
             String status = app.statuses.get(id);
-            if (!activeStatus(status)) continue;
+            // A Claude session's status comes off its terminal, so "Waiting" (for a permission question)
+            // is as much news as "Working" and shows the same way.
+            if (!activeStatus(status) && !(app.claudeMode() && status != null)) continue;
             if (out.size() == WORKING_LINES) { more++; continue; }
             Team.Agent a = app.agent(id);
             String doing = app.doing(id);
@@ -1760,6 +1765,16 @@ final class CanvasView {
         List<Overlays.Item> items = new ArrayList<>();
         // Menus for a grouped agent or a bubble are liquid glass, like the bubble they came from; the rest are flat.
         boolean glassMenu;
+        if (agent != null && app.claudeMode()) {
+            // In Claude mode a bubble is a SESSION, not an agent: its menu is what you can do to a
+            // session — rename it, move it, change what it runs, carry on a conversation, close it.
+            // Everything else on this canvas belongs to a team, and there is no team here.
+            app.select(agent);
+            app.selection.clear();
+            app.selection.add(agent);
+            app.sessionMenu(agent, app.ui.mx, app.ui.my);
+            return;
+        }
         if (agent != null) {
             Team.Agent a = app.agent(agent);
             BubbleLayout.Bubble home = layout.groupOf(agent);
@@ -1819,6 +1834,11 @@ final class CanvasView {
                         items.add(Overlays.Item.of("ungroup", "Detach from all controllers", () -> app.change(() -> layout.setParents(b, List.of()), toast)));
                     }
                 }
+            } else if (app.claudeMode()) {
+                items.add(Overlays.Item.of("plus", "New session…", app::newSessionHere));
+                items.add(Overlays.Item.of("box", "Closed sessions…", () -> app.closedSessionsMenu(app.ui.mx, app.ui.my)));
+                items.add(Overlays.Item.divider());
+                items.add(Overlays.Item.of("maximize", "Fit sessions\tF", () -> fit(true)));
             } else {
                 items.add(Overlays.Item.of("user-plus", "Add agent here", () -> app.addAgent(m, null)));
                 if (clipboardHasAgents()) items.add(Overlays.Item.of("clipboard-paste", "Paste agents here\tCtrl V", () -> app.pasteAgents(m, null)));
