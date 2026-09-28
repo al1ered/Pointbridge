@@ -266,6 +266,14 @@ private fun tap(c: CanvasController, nav: Nav, x: Float, y: Float, twice: Boolea
     val snap = nav.remote.snapshot.value ?: return
     val team = snap.team
     val agent = c.hitAgent(x, y)
+    if (agent != null && snap.claudeMode) {
+        // A session bubble opens the thing it IS: its terminal. Its menu is on a long press.
+        c.selection.clear()
+        c.selection += agent
+        c.selected = agent
+        snap.session(agent)?.let { nav.openSession(it) }
+        return
+    }
     if (agent != null) {
         c.selection.clear()
         c.selection += agent
@@ -298,6 +306,32 @@ private fun agentMenu(nav: Nav, c: CanvasController, snap: Snapshot, id: String,
     val a = team.agent(id)!!
     val home = team.groupOf(id)
     val items = ArrayList<MenuItem>()
+    // Claude mode: the bubble is a session, so its menu is what a session can do. Nothing below this
+    // applies — there is no team to lead, no bubble to move it to and no chat of ours to open.
+    val session = if (snap.claudeMode) snap.session(id) else null
+    if (session != null) {
+        items += MenuItem(R.drawable.ic_square_terminal, "Open terminal") { nav.openSession(session) }
+        items += MenuItem(R.drawable.ic_history, "Continue a conversation…") { nav.dialog = Dialog.Resume(id) }
+        items += MenuItem(R.drawable.ic_refresh_cw, "Run it again") {
+            nav.run("/v1/session/restart", JSONObject().put("id", id)) { result ->
+                (result.text ?: result.data?.optString("id")?.takeIf { t -> t.isNotBlank() })?.let { t ->
+                    nav.terminalId = t
+                    nav.terminalOpen = true
+                }
+            }
+        }
+        items += MenuItem(R.drawable.ic_sliders_horizontal, "Session settings…") { nav.dialog = Dialog.EditSession(id) }
+        items += MenuItem(R.drawable.ic_x, "Close session", danger = true) {
+            nav.dialog = Dialog.Confirm(
+                "Close ${a.name}?",
+                "It moves to Closed and can be reopened. Its terminal keeps running, and the folder stays as it is.",
+                "Close session", danger = true,
+            ) { nav.run("/v1/session/close", JSONObject().put("id", id)) }
+        }
+        // The subtitle is what the CLI says it is doing, read off its own terminal on the PC.
+        val doing = a.doing?.takeIf { it.isNotBlank() } ?: session.command.ifBlank { dev.pointbridge.remote.net.Sessions.DEFAULT_COMMAND }
+        return Menu(card, x, y, a.name, doing, items, id, gap = 30f)
+    }
     items += MenuItem(R.drawable.ic_message_square, "Chat with ${a.name}") { nav.openChat("agent:$id") }
     items += MenuItem(R.drawable.ic_pencil, "Edit agent") { nav.dialog = Dialog.EditAgent(id) }
     // Interrupts only the turn it's running (it keeps its session); its job carries on, and turns waiting for it go ahead.
@@ -468,6 +502,8 @@ private fun Chrome(nav: Nav, c: CanvasController, snapshot: Snapshot?) {
         if (s.build != null) Chip(R.drawable.ic_hammer, null, if (s.build.running != null) p.green else p.text2) { nav.buildOpen = true }
         if (s.screen != null) Chip(R.drawable.ic_monitor, null, if (s.screen.live) p.green else p.text2) { nav.screenOpen = true }
         if (s.terminals != null) Chip(R.drawable.ic_square_terminal, null, p.text2) { nav.terminalOpen = true }
+        // Claude mode: the same two views the PC has, one tap apart.
+        if (s.claudeMode) Chip(R.drawable.ic_layers, null, p.text2) { nav.showSessionBubbles(false) }
         Chip(R.drawable.ic_maximize, null, p.text2) { c.fit(true) }
     }
 }

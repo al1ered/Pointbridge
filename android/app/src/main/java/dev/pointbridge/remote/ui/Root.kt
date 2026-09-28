@@ -154,8 +154,10 @@ private fun Main(nav: Nav) {
                     label = "tab",
                 ) { tab ->
                     when (tab) {
-                        // Claude mode has no canvas: the first tab is the project's list of Claude sessions.
-                        Tab.NODES -> if (snapshot?.claudeMode == true) dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else NodesScreen(nav)
+                        // Claude mode's sessions are the bubbles, the same as on the PC — or a plain list
+                        // when the workspace is more than a phone screen wants to hold (Sessions ▾).
+                        Tab.NODES -> if (snapshot?.claudeMode == true && !nav.sessionBubbles)
+                            dev.pointbridge.remote.ui.sessions.SessionsScreen(nav) else NodesScreen(nav)
                         Tab.EXPLORER -> ExplorerScreen(nav)
                         // …and, where a session is a terminal, no chats of ours: a tab left on Chats lands on the sessions.
                         Tab.CHATS -> if (snapshot?.claudeMode == true && snapshot?.caps?.contains("claudeTerminals") == true)

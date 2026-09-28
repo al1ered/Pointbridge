@@ -98,6 +98,8 @@ private fun Header(nav: Nav, snap: Snapshot) {
         if (snap.build != null) Chip(R.drawable.ic_hammer, null, if (snap.build.running != null) p.green else p.text2) { nav.buildOpen = true }
         if (snap.screen != null) Chip(R.drawable.ic_monitor, null, if (snap.screen.live) p.green else p.text2) { nav.screenOpen = true }
         if (snap.terminals != null) Chip(R.drawable.ic_square_terminal, null, p.text2) { nav.terminalOpen = true }
+        // Back to the workspace: the same bubbles the PC shows, with what each session is doing on them.
+        Chip(R.drawable.ic_network, null, p.text2) { nav.showSessionBubbles(true) }
         Chip(R.drawable.ic_plus, null, p.text) { nav.dialog = Dialog.EditSession(null) }
     }
 }

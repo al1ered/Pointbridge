@@ -901,17 +901,27 @@ internal class CanvasController {
         return selection.isNotEmpty() && selection.containsAll(members) && members.size > 1
     }
 
-    /** Bubble names while a bubble is in play: pressed, holding a pressed or carried agent, selected, or a drop target. */
+    /**
+     * Bubble names while a bubble is in play: pressed, holding a pressed or carried agent, selected, or a
+     * drop target — and in Claude mode ALWAYS, with what that session is doing under it. There the
+     * bubbles are the list of open sessions, and a list you have to press to read is not a list. A lone
+     * session has no glass either, so the glass test cannot gate it.
+     */
     private fun buildLabels(dt: Float, s: Snapshot): List<Label> {
         val out = ArrayList<Label>()
         val hoverAgent = pressedAgent ?: carry?.ids?.firstOrNull()
+        val claude = s.claudeMode
         for (b in blobs) {
             val bubble = b.bubble ?: continue
-            val show = b.id != menuBubble && b.glass > .5f && (b.id == pressedBubble || (hoverAgent != null && hoverAgent in b.ids) ||
-                bubbleSelected(b) || b.id == dropTarget || bubbleDrag?.id == b.id)
+            val show = b.id != menuBubble && (claude || (b.glass > .5f && (b.id == pressedBubble ||
+                (hoverAgent != null && hoverAgent in b.ids) || bubbleSelected(b) || b.id == dropTarget || bubbleDrag?.id == b.id)))
             val t = eased.ease("label." + b.id, show, dt)
             if (t < .01f) continue
             out += Label(bubble.name, sx(b.cx()), sy(b.maxY) + 8 - (1 - t) * 3, t)
+            if (!claude) continue
+            // What the CLI says it is doing, read off its own terminal on the PC.
+            val doing = b.ids.firstNotNullOfOrNull { id -> s.team.agent(id)?.doing?.takeIf { it.isNotBlank() } } ?: continue
+            out += Label(doing, sx(b.cx()), sy(b.maxY) + 26 - (1 - t) * 3, t * .75f)
         }
         return out
     }

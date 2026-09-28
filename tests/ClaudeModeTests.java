@@ -393,6 +393,15 @@ public class ClaudeModeTests {
             String first = Json.strOr(sessions.getFirst(), null, "id");
             check(Json.strOr(sessions.getFirst(), null, "folder") != null, "each says the folder it runs in");
             check(Json.list(state, "team", "agents").size() == 1, "an older phone sees the session as a native agent");
+            // The phone draws the same workspace the PC does, off these two lists: a bubble per session,
+            // each with a position to sit at. Without them its canvas would come up empty in Claude mode.
+            List<Object> bubbles = Json.list(state, "team", "bubbles");
+            check(bubbles.size() == 1, "and a bubble per session for the phone's canvas: " + bubbles);
+            check(Json.strOr(bubbles.getFirst(), null, "name") != null, "each bubble is named");
+            Object agent0 = Json.list(state, "team", "agents").getFirst();
+            check(Json.strOr(agent0, null, "id").equals(first), "the agent on the canvas IS the session");
+            check(!Double.isNaN(Json.num(agent0, "x")) && !Double.isNaN(Json.num(agent0, "y")),
+                    "with somewhere to sit: " + agent0);
 
             Map<String, Object> made = rig.json(rig.post("/v1/session/new", "{\"name\":\"Docs\",\"dir\":\"" + project + "\"}"));
             check(Json.bool(made, "ok") && Json.str(made, "data", "id") != null, "a session can be made with a folder: " + made);

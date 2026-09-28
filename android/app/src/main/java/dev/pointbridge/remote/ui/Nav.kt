@@ -105,6 +105,14 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
     var screenOpen by mutableStateOf(false)
     /** The build sheet is open. */
     var buildOpen by mutableStateOf(false)
+    /** Claude mode's first tab: the bubble workspace (the default), or the plain list. */
+    var sessionBubbles by mutableStateOf(app.prefs.sessionBubbles.value)
+
+    fun showSessionBubbles(on: Boolean) {
+        sessionBubbles = on
+        app.prefs.setSessionBubbles(on)
+    }
+
     /** The terminal is open full screen, showing session [terminalId] (null: the first one). */
     var terminalOpen by mutableStateOf(false)
     var terminalId by mutableStateOf<String?>(null)
