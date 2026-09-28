@@ -744,13 +744,52 @@ final class GpuWorkspace {
         String wanted = cli.strip();
         if (wanted.equals(cliSessionOf(id))) return null;
         runner.setChatSession(storage, Conversations.agentKey(id), id, wanted);
-        postMessage(Conversations.agentKey(id), "system", "Continuing Claude Code conversation " + wanted
-                + ". Its history lives in the CLI, not here, so this chat starts from what you type next.", Conversations.Kind.SYSTEM);
+        // The chat becomes that conversation, so what was in it belonged to another one.
+        conversations.forget(Conversations.agentKey(id));
+        postMessage(Conversations.agentKey(id), "system", "Continuing Claude Code conversation " + wanted + ".", Conversations.Kind.SYSTEM);
+        loadHistory(id, wanted);
         chatsDirty = true;
         dirty = true;
         if (remote != null) remote.projectChanged();
-        if (overlays != null) overlays.toast(session.name() + " continues that conversation from the next message", Overlays.OK);
+        if (overlays != null) overlays.toast(session.name() + " continues that conversation", Overlays.OK);
         return null;
+    }
+
+    /**
+     * Puts the conversation ITSELF into the chat: what was said, oldest first, read from Claude Code's
+     * own store on a thread.
+     *
+     * <p>Carrying a conversation on used to leave an empty chat and a note saying the history lived in
+     * the CLI. That is true and it is no use: you cannot read what you are continuing. The transcript is
+     * right there in the store the resume picker already reads, so the chat shows it — the last
+     * {@link ClaudeStore#HISTORY} turns, marked as what they are, with the newest at the bottom where
+     * the next message will go. What Pointbridge doesn't do is claim them as its own: the CLI still owns
+     * the conversation, and a message typed here continues it with {@code --resume} exactly as before.
+     */
+    private void loadHistory(String id, String cli) {
+        Path folder = sessionFolder(id);
+        if (folder == null) return;
+        String key = Conversations.agentKey(id);
+        Path root = claudeStoreRoot;
+        Thread.ofVirtual().name("pointbridge-claude-history").start(() -> {
+            List<ClaudeStore.Past> past = ClaudeStore.history(root, folder, cli, ClaudeStore.HISTORY);
+            post(() -> {
+                // Still the same conversation? A second Continue while this one was reading wins.
+                if (!cli.equals(cliSessionOf(id))) return;
+                if (past.isEmpty()) {
+                    postMessage(key, "system", "Nothing of it could be read back, so this chat carries on from what you type next.",
+                            Conversations.Kind.SYSTEM);
+                } else {
+                    postMessage(key, "system", "The last " + past.size() + (past.size() == 1 ? " message" : " messages")
+                            + " of it are below; the rest stays in Claude Code.", Conversations.Kind.SYSTEM);
+                    for (ClaudeStore.Past p : past) postMessage(key, p.user() ? "user" : id, p.text(), Conversations.Kind.TEXT);
+                }
+                chatsDirty = true;
+                dirty = true;
+                openChat(key);
+                if (remote != null) remote.projectChanged();
+            });
+        });
     }
 
     /** The folder a session runs in, open or closed; null when there is no such session. */

@@ -187,10 +187,14 @@ class Nav(val app: PointbridgeApp, private val scope: CoroutineScope) {
      * session is nothing but the command it runs, so this is the whole of "open" — there is no chat of ours in between.
      */
     fun openSession(session: dev.pointbridge.remote.net.ClaudeSession) {
-        // Sessions are chats or terminals for the whole project (Settings → Sessions), and an older
-        // desktop has only the chat.
-        val terminals = remote.snapshot.value?.settings?.sessionView == "terminal"
-        if (!terminals || remote.snapshot.value?.caps?.contains("claudeTerminals") != true) {
+        // Sessions are chats or terminals for the whole project (Settings → Sessions).
+        val snap = remote.snapshot.value
+        val caps = snap?.caps.orEmpty()
+        // A desktop older than that setting runs every session as a terminal and REFUSES messages sent
+        // to one, so opening a chat there is a dead end. Open what that desktop actually has, and say why.
+        if ("claudeTerminals" in caps && "sessionViews" !in caps) {
+            launch { toast("This PC runs sessions as terminals — update Pointbridge on it for chats.", ToastKind.INFO) }
+        } else if (snap?.settings?.sessionView != "terminal" || "claudeTerminals" !in caps) {
             openChat(session.chatKey)
             return
         }

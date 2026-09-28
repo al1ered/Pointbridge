@@ -31,6 +31,7 @@ public class ClaudeModeTests {
             terminals(project);
             statusLine();
             continuingFollowsTheView(project);
+            historyLoads(project);
             remote(project);
         } finally {
             Attachments.deleteTree(project);
@@ -372,6 +373,37 @@ public class ClaudeModeTests {
             app.terminals.closeAll();
             app.terminals.shellOverride = null;
         }
+    }
+
+    /**
+     * Continuing a conversation puts THAT CONVERSATION in the chat. An empty box and a note saying the
+     * history lives in the CLI is not continuing anything you can read.
+     */
+    static void historyLoads(Path parent) throws Exception {
+        Path project = Files.createDirectories(parent.resolve("history"));
+        Path root = Files.createDirectories(parent.resolve("store"));
+        Path dir = Files.createDirectories(root.resolve(ClaudeStore.slug(project)));
+        // A transcript as the CLI writes one: turns, tool results with no text, and its own bookkeeping.
+        String id = "11111111-2222-3333-4444-555555555555";
+        Files.writeString(dir.resolve(id + ".jsonl"), String.join("\n",
+                "{\"type\":\"user\",\"timestamp\":\"2026-09-28T10:00:00.000Z\",\"message\":{\"content\":\"round the panel corners\"}}",
+                "{\"type\":\"assistant\",\"timestamp\":\"2026-09-28T10:00:20.000Z\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"Rounded them in Render2D.\"}]}}",
+                "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"bookkeeping\"}}",
+                "{\"type\":\"user\",\"timestamp\":\"2026-09-28T10:01:00.000Z\",\"message\":{\"content\":\"<local-command-caveat>ignore me</local-command-caveat>\"}}",
+                "{\"type\":\"user\",\"timestamp\":\"2026-09-28T10:02:00.000Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"no text here\"}]}}",
+                "{\"type\":\"user\",\"timestamp\":\"2026-09-28T10:03:00.000Z\",\"message\":{\"content\":\"and the labels\"}}") + "\n");
+
+        List<ClaudeStore.Past> past = ClaudeStore.history(root, project, id, 60);
+        check(past.size() == 3, "only what was actually said comes back: " + past.size());
+        check(past.get(0).user() && past.get(0).text().equals("round the panel corners"), "the user's words: " + past.get(0));
+        check(!past.get(1).user() && past.get(1).text().equals("Rounded them in Render2D."), "the reply's text, without its thinking: " + past.get(1));
+        check(past.get(2).user() && past.get(2).text().equals("and the labels"), "oldest first, newest last: " + past.get(2));
+        check(past.get(0).at() < past.get(2).at(), "with their own times");
+
+        // The window keeps the END of a long conversation, which is the part you are continuing.
+        List<ClaudeStore.Past> tail = ClaudeStore.history(root, project, id, 2);
+        check(tail.size() == 2 && tail.getLast().text().equals("and the labels"), "a limit keeps the last turns: " + tail);
+        check(ClaudeStore.history(root, project, "nope", 10).isEmpty(), "a conversation that isn't there reads as nothing");
     }
 
     /** The session's screen, once {@code wanted} shows on it (or null after a moment). */

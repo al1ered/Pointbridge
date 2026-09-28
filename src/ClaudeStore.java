@@ -3,6 +3,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -117,6 +118,48 @@ final class ClaudeStore {
         }
         long when = modified(file);
         return new Conversation(id, first == null ? "" : first, started == 0 ? when : started, when, messages, more, size(file));
+    }
+
+    /** One past turn of a conversation: who said it, what they said, and when. */
+    record Past(boolean user, String text, long at) { }
+
+    /** How many past turns are read into a chat when a session carries a conversation on. */
+    static final int HISTORY = 60;
+
+    /**
+     * The last {@code limit} things said in a conversation, oldest first — so continuing one in a chat
+     * SHOWS the conversation rather than an empty box with a note about where the history lives.
+     *
+     * <p>Read from the front like everything else here, keeping only a window of the most recent turns
+     * in memory: these files run to hundreds of megabytes and the interesting end is the last page of
+     * it. Tool calls, results, thinking and the CLI's own bookkeeping carry no text and are skipped;
+     * what is left is what a person said and what came back.
+     */
+    static List<Past> history(Path root, Path project, String id, int limit) {
+        if (id == null || id.isBlank() || limit <= 0) return List.of();
+        Path file = folderFor(root, project).resolve(id + ".jsonl");
+        if (!Files.isReadable(file)) return List.of();
+        ArrayDeque<Past> window = new ArrayDeque<>();
+        try (BufferedReader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            for (String line; (line = r.readLine()) != null; ) {
+                boolean user = line.contains("\"type\":\"user\"");
+                if (!user && !line.contains("\"type\":\"assistant\"")) continue;
+                Map<String, Object> entry = Json.object(line);
+                if (entry == null || Json.bool(entry, "isMeta")) continue;
+                String text = text(entry);
+                if (text == null || text.isBlank()) continue;
+                text = unwrap(text.strip());
+                // The CLI's own scaffolding around a slash command or a hook: not something anyone said.
+                if (text.startsWith("<local-command") || text.startsWith("<command-name>")
+                        || text.startsWith("<user-prompt-submit-hook>") || text.startsWith("<task-notification>")
+                        || text.startsWith("<system-reminder>") || text.startsWith("Caveat: The messages below")) continue;
+                window.addLast(new Past(user, clip(text, 8000), millis(Json.str(entry, "timestamp"))));
+                while (window.size() > limit) window.removeFirst();
+            }
+        } catch (IOException | RuntimeException e) {
+            return List.copyOf(window);
+        }
+        return List.copyOf(window);
     }
 
     /** The folder a conversation in {@code dir} ran in, from its newest file's first lines; null when it doesn't say. */
