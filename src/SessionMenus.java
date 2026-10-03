@@ -31,6 +31,8 @@ final class SessionMenus {
         items.add(Overlays.Item.divider());
         // What the CLI is given on its command line, when the user wants to give it something. Blank is
         // the CLI's own choice, which is what both of these are until they are touched.
+        items.add(Overlays.Item.sub(ClaudeSessions.BYPASS.equals(session.permission()) ? "lock-open" : "lock",
+                "Permissions\t" + ClaudeSessions.permissionLabel(session.permission()), () -> permissions(app, session)));
         items.add(Overlays.Item.sub("bot", "Model", () -> choices(app, session, Providers.byId("claude").models(), true)));
         items.add(Overlays.Item.sub("activity", "Effort", () -> choices(app, session, Providers.byId("claude").efforts(), false)));
         items.add(Overlays.Item.divider());
@@ -47,6 +49,17 @@ final class SessionMenus {
         items.add(Overlays.Item.divider());
         items.add(Overlays.Item.danger("x", "Close session", () -> report(app, app.closeSession(session.id()))));
         app.overlays.menu(x, y, items);
+    }
+
+    /** What the session may do without asking: Claude Code's own four modes. */
+    private static List<Overlays.Item> permissions(GpuWorkspace app, ClaudeSessions.Session session) {
+        List<Overlays.Item> items = new ArrayList<>();
+        for (String mode : List.of(ClaudeSessions.ASK, ClaudeSessions.ACCEPT_EDITS, ClaudeSessions.PLAN, ClaudeSessions.BYPASS)) {
+            boolean on = session.permission().equals(mode);
+            items.add(Overlays.Item.toggle(on ? "check" : null, ClaudeSessions.permissionLabel(mode), () -> on,
+                    () -> report(app, app.setSessionPermission(session.id(), mode)), null));
+        }
+        return items;
     }
 
     /** The model or effort submenu: the CLI's own first, ticked when nothing was chosen. */

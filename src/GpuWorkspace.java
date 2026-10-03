@@ -529,7 +529,11 @@ final class GpuWorkspace {
         }
         try {
             // The shell outlives the command, so /exit leaves the conversation on screen instead of closing the terminal.
-            String command = session.command() + (extra == null || extra.isBlank() ? "" : " " + extra.strip())
+            // The permission mode is the session's, whichever window it runs in — unless the command
+            // already says one, in which case the command wins because the user typed it.
+            String flag = ClaudeSessions.mentionsPermission(session.command()) ? "" : session.permissionFlag();
+            String command = session.command() + (flag.isEmpty() ? "" : " " + flag)
+                    + (extra == null || extra.isBlank() ? "" : " " + extra.strip())
                     + "; exec " + terminals.interactiveShell() + " -l";
             Terminals.Session opened = terminals.open(TerminalPanel.CLAUDE_OWNER, 100, 30, folder, command);
             claude.replace(session.inTerminal(opened.id));
@@ -670,6 +674,32 @@ final class GpuWorkspace {
                 if (claude.byId(id) != null && cliSessionOf(id) == null) attachSession(id, newest);
             });
         });
+    }
+
+    /**
+     * The permission mode a session runs at — Claude Code's own Shift+Tab cycle, as a setting that
+     * sticks: ask first, accept edits, plan, or bypass. It reaches a chat turn as the flag the CLI
+     * takes, and a terminal as the same flag on its command line, so the two cannot disagree.
+     */
+    String setSessionPermission(String id, String mode) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session == null) return "There's no such session.";
+        if (session.permission().equals(mode == null ? "" : mode)) return null;
+        claude.replace(session.asking(mode));
+        sessionsChanged();
+        ClaudeSessions.Session now = claude.byId(id);
+        if (now != null && overlays != null) {
+            String label = ClaudeSessions.permissionLabel(now.permission());
+            boolean running = sessionsAreTerminals() && terminalOfSession(id) != null;
+            overlays.toast(now.name() + ": " + label + (running ? " — run it again to apply it to the terminal" : ""), Overlays.OK);
+        }
+        return null;
+    }
+
+    /** Cycles that session through the four modes, the way Shift+Tab does in the CLI. */
+    void cycleSessionPermission(String id) {
+        ClaudeSessions.Session session = claude.byId(id);
+        if (session != null) setSessionPermission(id, ClaudeSessions.nextPermission(session.permission()));
     }
 
     /** Everything you can do to a session, from a bubble, its terminal's header or the Sessions menu. */

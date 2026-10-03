@@ -56,7 +56,7 @@ final class RemoteServer {
      * What this desktop understands beyond 0.9.9, for phones that talk to both. Only what is actually implemented belongs
      * here: a phone gates its new screens on these.
      */
-    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode", "claudeTerminals", "sessionViews");
+    static final List<String> CAPS = List.of("stopModes", "limits", "questions", "claudeMode", "claudeTerminals", "sessionViews", "sessionPermissions");
 
     private static final class Refused extends RuntimeException {
         Refused(String message) { super(message); }
@@ -1590,7 +1590,7 @@ final class RemoteServer {
             Terminals.Session shell = app.sessionTerminal(session.id(), false);
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
-                    .key("command").value(session.command())
+                    .key("command").value(session.command()).key("permission").value(session.permission())
                     .key("terminal").value(shell == null ? null : shell.id).key("running").value(shell != null && shell.running())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
                     .key("createdAt").value(session.created()).key("cli").value(app.cliSessionOf(session.id()))
@@ -1603,7 +1603,7 @@ final class RemoteServer {
             ClaudeSessions.Session session = was.session();
             out.begin().key("id").value(session.id()).key("name").value(session.name())
                     .key("dir").value(session.dir()).key("folder").value(session.folder(app.projectPath()).toString())
-                    .key("command").value(session.command())
+                    .key("command").value(session.command()).key("permission").value(session.permission())
                     .key("model").value(session.model()).key("effort").value(session.effort()).key("args").value(session.args())
                     .key("createdAt").value(session.created()).key("closedAt").value(was.closedAt())
                     .key("cli").value(app.cliSessionOf(session.id())).end();
@@ -2615,6 +2615,14 @@ final class RemoteServer {
             case "/v1/session/delete" -> {
                 String id = text(body, "id", 200);
                 yield () -> { refuseWith(app.deleteSession(id)); return null; };
+            }
+            case "/v1/session/permission" -> {
+                String id = text(body, "id", 200), mode = optionalText(body, "mode", 40);
+                String wanted = mode == null ? "" : mode.strip();
+                if (!wanted.isEmpty() && !wanted.equals(ClaudeSessions.ACCEPT_EDITS) && !wanted.equals(ClaudeSessions.PLAN)
+                        && !wanted.equals(ClaudeSessions.BYPASS))
+                    throw new HttpError(400, "mode is \"\", \"acceptEdits\", \"plan\" or \"bypassPermissions\"");
+                yield () -> { refuseWith(app.setSessionPermission(id, wanted)); return null; };
             }
             case "/v1/session/terminal" -> {
                 String id = text(body, "id", 200);

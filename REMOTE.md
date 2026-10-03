@@ -992,6 +992,9 @@ all happen inside the terminal, so `asks`, `run` and the usage meter say nothing
   at `agent:<id>`, driven by `/v1/chat/send`) or `"terminal"` (Claude Code's own screen, through the terminal
   endpoints). Set it with `/v1/settings`; every session follows and the conversations carry over. A desktop that says
   `sessionViews` in `caps` has both.
+- `permission` is what it may do without asking — `""` (ask first, the CLI's default), `"acceptEdits"`, `"plan"` or
+  `"bypassPermissions"` — Claude Code's own Shift+Tab cycle. Set it with `/v1/session/permission`; it goes on the
+  command line of whichever view runs the session. A desktop that says `sessionPermissions` in `caps` has it.
 - `command` is what the session runs, as written — `claude --dangerously-skip-permissions` unless the user changed it.
   It is run by a login shell in `folder`, with nothing added.
 - `terminal` is the id of the terminal it runs in (use it with the terminal endpoints), or `null` when it isn't running;
@@ -1020,6 +1023,7 @@ all happen inside the terminal, so `asks`, `run` and the usage meter say nothing
 | `/v1/mode` | `{"mode":"claude"\|"team"}` | switches the project's mode. The mode being left is saved first and the other is re-read from disk, so the team and the sessions can never overwrite each other. `ok:false` with `Something is running. Stop it or wait for it to finish before switching modes.` while a turn is running; `400` for any other `mode` |
 | `/v1/session/new` | `{"name"?,"dir"?}` | a new session. `dir` is a folder on the PC (absolute; `""` or absent follows the project) and must exist and be readable, else `ok:false` with `“…” isn't a folder.` / `“…” can't be read.`. A repeated name gets a number. Answers `data: "<id>"` |
 | `/v1/session/update` | `{"id","name"?,"dir"?,"command"?,"model"?,"effort"?,"args"?}` | changes only the fields given. A `dir` that isn't a readable folder is refused before anything is applied; it is also refused while that session is working (`… is working. Stop it first.`), and `args` must split shell-style, else `400`. `command` of `""` puts `claude --dangerously-skip-permissions` back; it applies the next time the session starts |
+| `/v1/session/permission` | `{"id","mode"}` | what the session may do without asking: `""`, `"acceptEdits"`, `"plan"` or `"bypassPermissions"`; `400` for anything else. A chat turn takes it on its next message; a terminal takes it the next time it starts |
 | `/v1/session/terminal` | `{"id"}` | the terminal the session runs in, started in its folder if it isn't running. Answers `data: {"id": "<terminal id>"}` for the terminal endpoints (`/v1/terminal/stream`, `/v1/terminal/input`, …). `ok:false` when the folder is gone or the terminal limit is reached |
 | `/v1/session/restart` | `{"id","cli"?}` | runs the session's command again in a new terminal: the old one is closed and the new id comes back in `data`. With `cli` (a conversation id from `/v1/session/conversations`) it starts as `<command> --resume <cli>`, which is what a terminal would type |
 | `/v1/session/close` | `{"id"}` | closes a session and *keeps* it. It leaves `sessions`, joins `closedSessions` with `closedAt`, and its chat at `agent:<id>` and its `cli` conversation are kept, not deleted — nothing is lost and `/v1/session/reopen` brings it all back. **Its terminal keeps running**, so reopening finds the conversation where it was. Refused while it is working (`… is working. Stop it first.`) |

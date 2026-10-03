@@ -230,7 +230,10 @@ final class CliAgent implements AgentBackend {
      */
     static List<String> liveFlags(Turn turn) {
         List<String> flags = new ArrayList<>(List.of("--input-format", "stream-json", "--replay-user-messages"));
-        if (turn.agent().nativeClaude() && !mentions(turn.agent().args(), "--permission-prompt-tool"))
+        // An agent that skips permissions is never going to ask, so it needs nowhere to ask: adding the
+        // prompt tool anyway is how a session set to bypass still came up asking about every tool.
+        if (turn.agent().nativeClaude() && !mentions(turn.agent().args(), "--permission-prompt-tool")
+                && !bypassesPermissions(turn.agent().args()))
             Collections.addAll(flags, "--permission-prompt-tool", "stdio");
         return flags;
     }

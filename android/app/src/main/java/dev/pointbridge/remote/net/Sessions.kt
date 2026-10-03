@@ -155,6 +155,22 @@ object Sessions {
         }
     }
 
+    /** What a permission mode is called where a person reads it (ClaudeSessions.permissionLabel). */
+    fun permissionLabel(mode: String): String = when (mode) {
+        "acceptEdits" -> "Accept edits"
+        "plan" -> "Plan"
+        "bypassPermissions" -> "Bypass permissions"
+        else -> "Ask first"
+    }
+
+    /** The next one round the cycle, in the CLI's own order. */
+    fun nextPermission(mode: String): String = when (mode) {
+        "" -> "acceptEdits"
+        "acceptEdits" -> "plan"
+        "plan" -> "bypassPermissions"
+        else -> ""
+    }
+
     /** Whether the session's terminal is up: the only state a session has, because nothing else is wrapped around it. */
     fun stateLine(session: ClaudeSession): String = if (session.running) "running" else "not running"
 

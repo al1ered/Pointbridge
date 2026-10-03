@@ -327,6 +327,11 @@ data class ClaudeSession(
     val terminal: String? = null, val running: Boolean = false,
     /** The Claude Code conversation this session's chat is carrying on, or null when it starts a fresh one. */
     val cli: String? = null,
+    /**
+     * What it may do without asking — Claude Code's own Shift+Tab cycle: "" (ask first), "acceptEdits",
+     * "plan" or "bypassPermissions". It goes on the command line the CLI is started with.
+     */
+    val permission: String = "",
 ) {
     val busy: Boolean get() = status == "Working" || status == "Thinking"
     val chatKey: String get() = "agent:$id"
@@ -685,7 +690,7 @@ object Parse {
         o.s("id"), o.s("name"), o.s("dir"), o.s("folder"), o.s("model"), o.s("effort"), o.s("args"),
         o.optLong("createdAt"), o.str("status"), o.str("doing"),
         o.s("command"), o.str("terminal")?.takeIf { it.isNotBlank() }, o.optBoolean("running"),
-        o.str("cli")?.takeIf { it.isNotBlank() },
+        o.str("cli")?.takeIf { it.isNotBlank() }, o.s("permission"),
     )
 
     fun conversations(o: JSONObject): List<Conversation> =

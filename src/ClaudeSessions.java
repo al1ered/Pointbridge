@@ -47,8 +47,34 @@ final class ClaudeSessions {
      */
     static final String CHAT = "chat", TERMINAL = "terminal";
 
+    /**
+     * The permission modes Claude Code cycles with Shift+Tab, as Pointbridge offers them. {@code ASK} is
+     * the CLI's own default — it asks before it acts — and the rest are what the CLI calls them.
+     */
+    static final String ASK = "", ACCEPT_EDITS = "acceptEdits", PLAN = "plan", BYPASS = "bypassPermissions";
+
+    /** What each one is called where a person reads it. */
+    static String permissionLabel(String mode) {
+        return switch (mode == null ? "" : mode) {
+            case ACCEPT_EDITS -> "Accept edits";
+            case PLAN -> "Plan";
+            case BYPASS -> "Bypass permissions";
+            default -> "Ask first";
+        };
+    }
+
+    /** The next one round the cycle, in the CLI's own order. */
+    static String nextPermission(String mode) {
+        return switch (mode == null ? "" : mode) {
+            case ASK -> ACCEPT_EDITS;
+            case ACCEPT_EDITS -> PLAN;
+            case PLAN -> BYPASS;
+            default -> ASK;
+        };
+    }
+
     record Session(String id, String name, String dir, String model, String effort, String args, long created,
-                   String command, String terminal) {
+                   String command, String terminal, String permission) {
         Session {
             name = name == null || name.isBlank() ? "Claude" : name;
             dir = dir == null ? "" : dir;
@@ -57,33 +83,89 @@ final class ClaudeSessions {
             args = args == null ? "" : args;
             command = command == null || command.isBlank() ? DEFAULT_COMMAND : command.strip();
             terminal = terminal == null ? "" : terminal.strip();
+            permission = switch (permission == null ? "" : permission.strip()) {
+                case ACCEPT_EDITS -> ACCEPT_EDITS;
+                case PLAN -> PLAN;
+                case BYPASS -> BYPASS;
+                default -> ASK;
+            };
         }
 
         /** A session as older code wrote one: the default command, no terminal yet. */
         Session(String id, String name, String dir, String model, String effort, String args, long created) {
-            this(id, name, dir, model, effort, args, created, "", "");
+            this(id, name, dir, model, effort, args, created, "", "", ASK);
         }
 
-        Session renamed(String newName) { return new Session(id, newName, dir, model, effort, args, created, command, terminal); }
+        Session renamed(String newName) { return new Session(id, newName, dir, model, effort, args, created, command, terminal, permission); }
 
-        Session in(String folder) { return new Session(id, name, folder, model, effort, args, created, command, terminal); }
+        Session in(String folder) { return new Session(id, name, folder, model, effort, args, created, command, terminal, permission); }
 
-        Session with(String newModel, String newEffort, String newArgs) { return new Session(id, name, dir, newModel, newEffort, newArgs, created, command, terminal); }
+        Session with(String newModel, String newEffort, String newArgs) { return new Session(id, name, dir, newModel, newEffort, newArgs, created, command, terminal, permission); }
 
         /** The same session running {@code newCommand} ("" puts {@link #DEFAULT_COMMAND} back). */
-        Session running(String newCommand) { return new Session(id, name, dir, model, effort, args, created, newCommand, terminal); }
+        Session running(String newCommand) { return new Session(id, name, dir, model, effort, args, created, newCommand, terminal, permission); }
 
         /** The same session bound to terminal {@code id} ("" when it has none). */
-        Session inTerminal(String terminalId) { return new Session(id, name, dir, model, effort, args, created, command, terminalId); }
+        Session inTerminal(String terminalId) { return new Session(id, name, dir, model, effort, args, created, command, terminalId, permission); }
 
 
         /** The folder the session runs in, or {@code project} when it follows the project. */
         Path folder(Path project) { return dir.isBlank() ? project : Path.of(dir); }
 
         /** A native Claude Code agent: no role, no rules, its own folder. */
+        /** The same session asking for a different permission mode. */
+        Session asking(String mode) { return new Session(id, name, dir, model, effort, args, created, command, terminal, mode); }
+
+        /**
+         * A native Claude Code agent: no role, no rules, its own folder — and THE COMMAND'S OWN FLAGS.
+         *
+         * <p>That last part is the whole of a bug worth remembering. A session's command is what runs in
+         * a terminal, and the chat builds its own command line, so a command of
+         * {@code claude --dangerously-skip-permissions} did nothing at all in a chat: the chat asked for
+         * permission on every tool while the setting plainly said not to. The flags after the program
+         * name are the user's answer to "how should this session run", and both views now carry them.
+         */
         Team.Agent agent() {
-            return new Team.Agent(id, name, "claude", model, "", "", effort, args, false, true, dir);
+            return new Team.Agent(id, name, "claude", model, "", "", effort, chatArgs(), false, true, dir);
         }
+
+        /** The flags a chat turn runs with: the command's own, the permission mode, then any extra arguments. */
+        String chatArgs() {
+            StringBuilder out = new StringBuilder(commandFlags());
+            String flag = permissionFlag();
+            if (!flag.isEmpty() && !mentionsPermission(out.toString())) out.append(out.isEmpty() ? "" : " ").append(flag);
+            if (!args.isBlank()) out.append(out.isEmpty() ? "" : " ").append(args.strip());
+            return out.toString();
+        }
+
+        /** Everything after {@code claude} in the command; empty when the command runs something else entirely. */
+        String commandFlags() {
+            List<String> words;
+            try {
+                words = CliAgent.splitArgs(command);
+            } catch (RuntimeException e) {
+                return "";
+            }
+            if (words.isEmpty()) return "";
+            String program = words.getFirst();
+            int slash = program.lastIndexOf('/');
+            if (!"claude".equals(slash < 0 ? program : program.substring(slash + 1))) return "";
+            return String.join(" ", words.subList(1, words.size()));
+        }
+
+        /** The flag this permission mode is, as the CLI takes it ({@code ASK} is the CLI's own default: none). */
+        String permissionFlag() {
+            return switch (permission) {
+                case BYPASS -> "--dangerously-skip-permissions";
+                case ACCEPT_EDITS, PLAN -> "--permission-mode " + permission;
+                default -> "";
+            };
+        }
+    }
+
+    /** Whether a command line already says something about permissions, so nothing of ours is added on top. */
+    static boolean mentionsPermission(String text) {
+        return text != null && (text.contains("--dangerously-skip-permissions") || text.contains("--permission-mode"));
     }
 
     /** A session the user closed: the record it had, and when it was closed. Its chat and CLI conversation are kept. */
@@ -127,7 +209,7 @@ final class ClaudeSessions {
     /** A new session in {@code folder} (blank follows the project), named so it doesn't repeat another. */
     Session add(String name, String folder) {
         Session session = new Session(UUID.randomUUID().toString(), unique(name), folder == null ? "" : folder,
-                "", "", "", Instant.now().toEpochMilli(), "", "");
+                "", "", "", Instant.now().toEpochMilli(), "", "", ASK);
         sessions.add(session);
         return session;
     }
@@ -322,7 +404,8 @@ final class ClaudeSessions {
             }
             String model = p.getProperty(i + ".model", ""), effort = p.getProperty(i + ".effort", ""), args = p.getProperty(i + ".args", "");
             sessions.add(new Session(id, p.getProperty(i + ".name", ""), p.getProperty(i + ".dir", ""), model, effort, args, created,
-                    p.getProperty(i + ".command", commandOf(model, effort, args)), p.getProperty(i + ".terminal", "")));
+                    p.getProperty(i + ".command", commandOf(model, effort, args)), p.getProperty(i + ".terminal", ""),
+                    p.getProperty(i + ".permission", ASK)));
         }
         int closedCount;
         try {
@@ -337,7 +420,8 @@ final class ClaudeSessions {
                     args = p.getProperty("closed." + i + ".args", "");
             closed.add(new Closed(new Session(id, p.getProperty("closed." + i + ".name", ""), p.getProperty("closed." + i + ".dir", ""),
                     model, effort, args, number(p, "closed." + i + ".created"),
-                    p.getProperty("closed." + i + ".command", commandOf(model, effort, args)), ""),
+                    p.getProperty("closed." + i + ".command", commandOf(model, effort, args)), "",
+                    p.getProperty("closed." + i + ".permission", ASK)),
                     number(p, "closed." + i + ".closed")));
         }
     }
@@ -365,6 +449,7 @@ final class ClaudeSessions {
             p.setProperty(i + ".created", Long.toString(s.created()));
             p.setProperty(i + ".command", s.command());
             p.setProperty(i + ".terminal", s.terminal());
+            p.setProperty(i + ".permission", s.permission());
         }
         p.setProperty("closed.count", Integer.toString(closed.size()));
         for (int i = 0; i < closed.size(); i++) {
@@ -378,6 +463,7 @@ final class ClaudeSessions {
             p.setProperty("closed." + i + ".args", s.args());
             p.setProperty("closed." + i + ".created", Long.toString(s.created()));
             p.setProperty("closed." + i + ".command", s.command());
+            p.setProperty("closed." + i + ".permission", s.permission());
             p.setProperty("closed." + i + ".closed", Long.toString(c.closedAt()));
         }
         Files.createDirectories(file.getParent());

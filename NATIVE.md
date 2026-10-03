@@ -208,6 +208,16 @@ Sessions are written to Claude Code's own store, so `claude --resume` in that fo
 Switch it per project in Settings → *This project works as*, from the chip beside the Sessions/Code switch, or from the
 phone (`/v1/mode`). Both modes keep their own files, so switching back finds the team where you left it.
 
+- **What a session may do without asking** is Claude Code's own Shift+Tab cycle, kept per session: *Ask first* (the
+  CLI's default), *Accept edits*, *Plan*, *Bypass permissions*. It is a button beside the composer and a row in the
+  session's menu, and it reaches the CLI as the flag it takes — `--permission-mode`, or
+  `--dangerously-skip-permissions` for bypass — on the command line of whichever view runs it.
+- **The command's flags are the chat's flags.** A session's command is what a terminal runs, and a chat builds its own
+  command line, so for a while a session plainly set to `claude --dangerously-skip-permissions` sat in a chat asking
+  permission for every tool: the command never reached that path. Everything after `claude` in the command is now the
+  chat turn's arguments too (a command running something else entirely is left to the terminal, where it belongs), and
+  an agent that skips permissions is no longer given `--permission-prompt-tool stdio`, which is what it was asking
+  through.
 - **Two windows on the sessions, and ONE switch.** Settings → *Sessions* shows every session as a **chat** —
   Pointbridge's own, where you type a message and the answer arrives as messages with the CLI's thinking, tool calls,
   permission and plan cards under them, and the CLI's own menus (Resume, its commands, model, effort) are buttons — or

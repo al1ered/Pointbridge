@@ -2231,6 +2231,23 @@ final class ChatPanel {
 
         float bs = 28, bx = x + w - bs - 8, by = y + h - bs - 8;
         ui.iconButton("chat.attach", "paperclip", x + 6, by, bs, 16, "Attach a file, a screenshot or a web page", () -> attachMenu(key, x + 6, by));
+        // Claude Code's own Shift+Tab cycle, as a button that sticks: what this session may do without
+        // asking. It goes on the command line the CLI is started with, in both views.
+        ClaudeSessions.Session claudeSession = group || !app.claudeMode() ? null : app.session(id);
+        if (claudeSession != null) {
+            String mode = claudeSession.permission();
+            String label = ClaudeSessions.permissionLabel(mode);
+            float lw = gpu.textWidth(label, 10.5f, GpuContext.MEDIUM);
+            float px = x + 6 + bs + 6, pw = lw + 26;
+            boolean loose = ClaudeSessions.BYPASS.equals(mode);
+            ui.region("chat.permission", px, by, pw, bs, Ui.CURSOR_HAND, () -> app.cycleSessionPermission(id));
+            float hoverT = ui.ease("hover.chat.permission", ui.hover("chat.permission"));
+            Render2D.fillRound(gpu, px, by, pw, bs, 8, Ui.mix(loose ? 0xff2a2320 : 0xff222222, loose ? 0xff352b26 : 0xff2c2c2c, hoverT));
+            app.icons.draw(ClaudeSessions.PLAN.equals(mode) ? "ui/workflow" : loose ? "ui/lock-open" : "ui/lock",
+                    px + 7, by + 7, 14, loose ? Ui.AMBER : Ui.TEXT_3);
+            gpu.textMid(label, px + 7 + 14 + 4, by + bs / 2, 10.5f, loose ? Ui.AMBER : Ui.TEXT_2, GpuContext.MEDIUM);
+            ui.tooltip("chat.permission", "What " + claudeSession.name() + " may do without asking — click to cycle\tShift Tab in the CLI");
+        }
         // Stop sits beside Send while something works in this chat and interrupts it, like Esc in a CLI: the conversation is
         // kept, and sending stays possible (a message goes into the turn that's running, or waits for the agent's next one).
         // In a bubble or group chat it stops every turn working there and the plan waits; in an agent's own chat, where no job

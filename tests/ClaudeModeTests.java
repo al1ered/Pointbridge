@@ -32,6 +32,7 @@ public class ClaudeModeTests {
             statusLine();
             continuingFollowsTheView(project);
             historyLoads(project);
+            commandReachesTheChat();
             remote(project);
         } finally {
             Attachments.deleteTree(project);
@@ -53,7 +54,10 @@ public class ClaudeModeTests {
         Team.Agent agent = first.agent();
         check(agent.nativeClaude(), "a session is a native Claude agent");
         check(agent.role().isEmpty() && agent.parent().isEmpty() && !agent.routes(), "with no role, no manager and no routing: " + agent);
-        check(agent.model().isEmpty() && agent.effort().isEmpty() && agent.args().isEmpty(), "and nothing Pointbridge chose for it: " + agent);
+        check(agent.model().isEmpty() && agent.effort().isEmpty(), "and no model or effort Pointbridge chose: " + agent);
+        // What it DOES carry is the session's own command line, which by default is the one the user asked
+        // for in a terminal: claude --dangerously-skip-permissions. The chat runs what the command says.
+        check(agent.args().equals("--dangerously-skip-permissions"), "the command's own flags, and only those: " + agent.args());
 
         ClaudeSessions.Session second = sessions.add("Claude", "");
         check(second.name().equals("Claude 2"), "a repeated name gets a number: " + second.name());
@@ -404,6 +408,37 @@ public class ClaudeModeTests {
         List<ClaudeStore.Past> tail = ClaudeStore.history(root, project, id, 2);
         check(tail.size() == 2 && tail.getLast().text().equals("and the labels"), "a limit keeps the last turns: " + tail);
         check(ClaudeStore.history(root, project, "nope", 10).isEmpty(), "a conversation that isn't there reads as nothing");
+    }
+
+    /**
+     * The command line a session's CHAT runs with. Its command is what runs in a terminal; the chat
+     * builds its own line, and for a while it built it without the user's flags — so a session plainly
+     * set to {@code claude --dangerously-skip-permissions} sat there asking permission for every tool.
+     */
+    static void commandReachesTheChat() {
+        ClaudeSessions sessions = new ClaudeSessions();
+        ClaudeSessions.Session s = sessions.first();
+        ClaudeSessions.Session skipping = s;      // the default command is the one the user asked for
+        check(skipping.chatArgs().equals("--dangerously-skip-permissions"), "the command's flags are the chat's: " + skipping.chatArgs());
+        check(s.running("claude").chatArgs().isEmpty(), "and a bare claude adds nothing of its own: " + s.running("claude").chatArgs());
+        Team.Agent agent = skipping.agent();
+        check(CliAgent.bypassesPermissions(agent.args()), "so the chat turn skips permissions too");
+        AgentBackend.Turn turn = new AgentBackend.Turn(agent, AgentBackend.Purpose.CHAT, null, "hi", Path.of("."), true);
+        List<String> live = CliAgent.liveFlags(turn);
+        check(!live.contains("--permission-prompt-tool"), "and is given nowhere to ask, since it never will: " + live);
+        check(CliAgent.claudeCommand(turn).contains("--dangerously-skip-permissions"), "the flag is on the command line: " + CliAgent.claudeCommand(turn));
+
+        // A command running something else entirely can't be a chat's command line; its flags are left alone.
+        check(s.running("fish -lc 'claude --foo'").chatArgs().isEmpty(), "a command that isn't claude adds nothing");
+        check(s.running("/usr/local/bin/claude --model opus").chatArgs().equals("--model opus"), "a full path is still claude");
+
+        // The permission mode is a flag either way, and never doubled when the command already says one.
+        ClaudeSessions.Session planning = s.running("claude").asking(ClaudeSessions.PLAN);
+        check(planning.chatArgs().equals("--permission-mode plan"), "the mode reaches the chat: " + planning.chatArgs());
+        check(planning.running("claude --dangerously-skip-permissions").chatArgs().equals("--dangerously-skip-permissions"),
+                "a command that already says it wins: " + planning.running("claude --dangerously-skip-permissions").chatArgs());
+        check(ClaudeSessions.nextPermission(ClaudeSessions.ASK).equals(ClaudeSessions.ACCEPT_EDITS)
+                && ClaudeSessions.nextPermission(ClaudeSessions.BYPASS).equals(ClaudeSessions.ASK), "the cycle goes round");
     }
 
     /** The session's screen, once {@code wanted} shows on it (or null after a moment). */

@@ -771,6 +771,29 @@ private fun Composer(
             },
         )
         Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Claude Code's own Shift+Tab cycle, as a chip that sticks: what this session may do without
+            // asking. It goes on the command line the CLI is started with, in both views.
+            val snapshot by nav.remote.snapshot.collectAsState()
+            val session = snapshot?.takeIf { it.claudeMode && "sessionPermissions" in it.caps }?.session(key.removePrefix("agent:"))
+            if (session != null) {
+                val loose = session.permission == "bypassPermissions"
+                Row(
+                    Modifier.padding(start = 4.dp).height(30.dp).clip(RoundedCornerShape(9.dp))
+                        .background(if (loose) p.c(0xff2a2320) else p.c(0xff1c1c1c))
+                        .pressable(pressedScale = .95f) {
+                            nav.run("/v1/session/permission", JSONObject().put("id", session.id)
+                                .put("mode", dev.pointbridge.remote.net.Sessions.nextPermission(session.permission)), quiet = true)
+                        }.padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(if (session.permission == "plan") R.drawable.ic_list_tree else R.drawable.ic_lock,
+                        if (loose) p.amber else p.text3, 14.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Txt(dev.pointbridge.remote.net.Sessions.permissionLabel(session.permission), Size.small,
+                        if (loose) p.amber else p.text3, FontWeight.Medium)
+                }
+                Spacer(Modifier.width(2.dp))
+            }
             // Plan first: the next message runs in plan mode and comes back as a plan to approve.
             if (canPlan) {
                 val planning = nav.planFirst[key] == true
